@@ -126,6 +126,78 @@ window.addEventListener("unhandledrejection", function (e) {
   });
 });
 
+// ---------------------------------------------------------------------------
+// 卡顿埋点
+//
+// 目标：用户说「卡一下」时能答出「什么时候卡、卡多久、是主线程被占还是请求慢」，
+// 而不是靠回忆。记的东西直接进 <工作区>/.ai/runtime.log（走 rtLog）。
+//
+// 两个来源：
+//   ui.stall —— longtask（单次主线程任务 ≥300ms），能指出是主文档还是某个 iframe
+//   ui.frame —— rAF 相邻帧间隔 ≥400ms，用户真正"看得见"的卡顿
+// 后台标签页浏览器会主动限帧（甚至完全停 rAF），那不是卡，所以 hidden 时不报，
+// 切回前台时把 last 清零，避免把「后台待了两分钟」记成一次两分钟的卡顿。
+//
+// **前端必须自己限流**：后端 /api/log/client 对已登录请求照单全收
+// （见 web_agent._handle_client_log），一次拖窗口卡顿会连着触发几十条，
+// 反过来把 runtime.log 和 HTTP 面拖慢。
+// ---------------------------------------------------------------------------
+const RT_STALL_GAP = { hits: [], last: {} };   // hits=全局窗口，last=按 key 去重
+
+function rtStall(kind, msg, data) {
+  try {
+    const now = Date.now();
+    // 全局：60 秒内最多 8 条
+    RT_STALL_GAP.hits = RT_STALL_GAP.hits.filter(function (t) { return now - t < 60000; });
+    if (RT_STALL_GAP.hits.length >= 8) return;
+    // 同一个 (kind + 落点) 10 秒内只报一次
+    const key = kind + "|" + String((data && (data.path || data.name)) || "");
+    if (now - (RT_STALL_GAP.last[key] || 0) < 10000) return;
+    const keys = Object.keys(RT_STALL_GAP.last);
+    if (keys.length > 200) RT_STALL_GAP.last = {};   // 防字典无限长
+    RT_STALL_GAP.last[key] = now;
+    RT_STALL_GAP.hits.push(now);
+    rtLog(kind, msg, data);
+  } catch (e) { /* 埋点不能影响业务 */ }
+}
+
+try {
+  if (typeof PerformanceObserver === "function") {
+    const stallObs = new PerformanceObserver(function (list) {
+      const es = list.getEntries();
+      for (let i = 0; i < es.length; i++) {
+        const e = es[i];
+        if (!(e.duration >= 300)) continue;
+        rtStall("ui.stall", "主线程阻塞 " + Math.round(e.duration) + "ms", {
+          ms: Math.round(e.duration),
+          name: String(e.name || ""),
+          ctype: String(e.containerType || ""),
+          csrc: String(e.containerSrc || "").slice(0, 200),
+        });
+      }
+    });
+    stallObs.observe({ entryTypes: ["longtask"] });
+  }
+} catch (e) { /* 老浏览器不支持 longtask */ }
+
+(function () {
+  let last = 0;
+  function tick(ts) {
+    if (last && !document.hidden && ts - last >= 400) {
+      rtStall("ui.frame", "掉帧 " + Math.round(ts - last) + "ms", {
+        gap: Math.round(ts - last), hidden: false,
+      });
+    }
+    last = ts;
+    requestAnimationFrame(tick);
+  }
+  document.addEventListener("visibilitychange", function () {
+    // 切回前台的第一帧 gap 会是「后台待了多久」，那不是卡顿
+    last = 0;
+  });
+  requestAnimationFrame(tick);
+})();
+
 async function api(path, body, opts = {}) {
   // 每个请求都带上它属于哪个工作区（见 web_agent._resolver）。
   // opts.ws 显式给了就用它；否则用活动根 —— 老调用点一行都不用改。
@@ -145,6 +217,18 @@ async function api(path, body, opts = {}) {
   }
   // 记下发请求这一刻的鉴权代次，401 回来时用它判断是不是上一轮的旧请求。
   const epoch = S.authEpoch;
+  // 卡顿埋点用：本地回环上超过 1.5s 的请求本身就不正常，慢到这种程度
+  // 要么后端卡住、要么浏览器连接排队（TIME_WAIT 堆满时就是这样）。
+  // 只留路径部分，`?ws=` 那一串每个请求都一样，带上去只是噪声。
+  const apiT0 = Date.now();
+  const apiPath = String(path).split("?")[0];
+  const apiCost = function (status, errName) {
+    const ms = Date.now() - apiT0;
+    if (ms < 1500) return;
+    rtStall("api.slow", "请求慢 " + ms + "ms", {
+      path: apiPath, ms: ms, status: status || 0, err: errName || "",
+    });
+  };
   const init = { method: body === undefined ? "GET" : "POST", headers: {} };
   if (S.token) init.headers["Authorization"] = "Bearer " + S.token;
   if (body !== undefined) {
@@ -173,13 +257,18 @@ async function api(path, body, opts = {}) {
   let resp;
   try {
     resp = await fetch(path, init);
+    // 到这一步只拿到响应头，body 还没读 —— 对本地回环上的小 JSON 足够区分
+    // 「后端慢 / 连接排队」和「主线程被占」（后者由 ui.stall 记）。
+    apiCost(resp.status, "");
   } catch (e) {
     if (e && e.name === "AbortError") {
       if (opts && opts.signal) throw e;    // 用户主动停止，原样抛
+      apiCost(0, "timeout");               // 是我们自己的超时，说明确实慢
       const te = new Error("请求超时（" + Math.round(timeout / 1000) + "s），服务可能卡住了");
       te.timeout = true;
       throw te;
     }
+    apiCost(0, "net");
     const err = new Error("连不上本地服务（可能刚重启或没启动），请刷新页面重新登录");
     err.network = true;
     throw err;
@@ -411,6 +500,29 @@ const BOARD_CH = (typeof BroadcastChannel === "function")
   ? new BroadcastChannel("agent-board") : null;
 const BOARD_QUEUE_KEY = "agent_board_attach";
 const BOARD_QUEUE_MAX = 20;
+//: 任务台最后停在哪个会话。任务台切会话时写，主界面在任务台关掉时读一次。
+//: 存 localStorage 而不是只广播：关窗那一刻写才可靠，而"写"发生在切会话时，
+//: 窗口被强杀也能留下；主界面读它只需要一次，不需要常驻监听。
+const BOARD_LAST_KEY = "agent_board_last";
+
+/** 记下任务台当前选中的会话（切会话时调用，见 37-detached.js 的 dtSelect）。 */
+function boardLastSet(sel) {
+  try {
+    localStorage.setItem(BOARD_LAST_KEY, JSON.stringify({
+      ws: (sel && sel.ws) || "",
+      sid: (sel && sel.sid) || "",
+    }));
+  } catch (e) { /* 隐私模式写不进去：主界面就按后端 active 走，不算错 */ }
+}
+
+/** 读任务台最后停在哪个会话；没有或坏了都返回 null。 */
+function boardLastGet() {
+  try {
+    const o = JSON.parse(localStorage.getItem(BOARD_LAST_KEY) || "null");
+    if (!o || !o.sid) return null;
+    return { ws: o.ws || "", sid: String(o.sid) };
+  } catch (e) { return null; }
+}
 
 /**
  * 广播"模型变了"（模型是全局的，主窗口和任务台两个下拉是同一个设置）。
@@ -507,6 +619,21 @@ function applyUiScale(v) {
 }
 
 applyUiScale(UI_SCALE);
+
+/**
+ * 界面缩放系数（1 = 100%，见上面的 applyUiScale）。
+ *
+ * 为什么需要这个换算入口：`getBoundingClientRect()` 和 `MouseEvent.clientX/Y`
+ * 给的都是**视觉像素**（已经被 zoom 乘过一次），而写进 `style.width` /
+ * `style.height` / CSS 变量的 `px` 是**布局像素**（浏览器还会再乘一次 zoom）。
+ * 两者差一个 UI_SCALE —— 100% 时看不出问题，200% 时位移整体翻倍，
+ * 表现就是"拖拖动条、指针偏了一倍"（md/拖动条与界面缩放.md）。
+ *
+ * 所以规则只有一条：**量出来的尺寸、算出来的位移想落到样式上，先除 `uiScale()`**。
+ */
+function uiScale() {
+  return (UI_SCALE > 0) ? UI_SCALE : 1;
+}
 
 // passive:false 必须显式给：默认的 passive 监听里调不了 preventDefault，
 // 浏览器会照旧缩放整个站点，等于这段白写。

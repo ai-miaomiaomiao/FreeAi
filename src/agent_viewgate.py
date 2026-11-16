@@ -30,12 +30,24 @@
 调用方按"可见"处理。宁可多显示一个点进去没内容的图标，也不能因为一次
 网络抖动把用户正常要用的功能藏起来。
 
-## 缓存
+## 缓存：内存常驻 + 落盘
 
-结果按工作区缓存 `TTL` 秒。建目录、`git init` 这类事件改的是工作区的
-"类型"，不需要秒级准确；而切工作区是高频动作（见 20-workspace.js），
-每次切都重新扫盘 / 打 SSH 就白烧了。标记声明本身变了（插件改 detect）
-会按签名让整张缓存失效。
+结论按工作区**常驻**，不再过期。理由：一个目录是 git 仓库还是 gradle 工程，
+一天里几乎不会变；而切工作区是高频动作（见 20-workspace.js），每次切都重扫
+一遍 AOSP 那种几十万文件的树要几百毫秒，远程更是一整趟 SSH 往返。所以第一次
+算出来就记住 —— 和编辑器记住"每个文件夹打开过什么"是同一个取向。
+
+同时落盘到 `<项目根>/.ai/view_gate.json`：服务常改常重启，只放内存的话每次
+重启都要把所有工作区重扫一遍（远程那几个尤其贵）。装回内存的条目一样要过
+签名校验，插件改了 detect 声明 → 旧结论自动作废、当场重扫。
+
+那什么时候会「不再准确」？用户自己新建了 `.git`、给旧目录补了 `gradlew`。
+这类变化进程无从得知，所以要有一个手动入口：`/api/plugins/reload` 之后调
+`refresh()`。**这是刻意的取舍** —— 宁可让用户偶尔点一下重载，也不要每次
+切工作区都去遍历一遍磁盘。
+
+探测失败（返回 `None`）**不记也不落盘**：一次网络抖动不该把一个工作区的
+功能永久藏掉，下次切回来还要再试。
 """
 
 from __future__ import annotations
@@ -48,8 +60,11 @@ import time
 
 import ssh_workspace
 
-#: 探测结果缓存多久（秒）。
-TTL = 30.0
+#: 项目根（= src 的上一层）。和 web_agent 的 ROOT_DIR 同一个语义：
+#: 配置与 .ai 数据留在根上，不在 src 里。
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+#: 结论落盘位置。删掉它没有副作用，只是下次重启要重扫一遍。
+STORE = os.path.join(ROOT_DIR, ".ai", "view_gate.json")
 #: 单次探测的最长等待（秒）。超时 = 不确定 = 图标照常显示。
 PROBE_TIMEOUT = 20
 #: 插件没写 `depth` 时的默认层数：2 = 工作区根目录 + 它的一级子目录。
@@ -64,8 +79,80 @@ MAX_DEPTH = 4
 MAX_UP = 64
 
 _LOCK = threading.Lock()
-#: `{"sig": 标记签名, "data": {工作区: (时间戳, {view: bool})}}`
-_CACHE = {"sig": "", "data": {}}
+#: `{"data": {工作区: {"sig": 标记签名, "views": {view: bool}, "ts": 时间}}}`
+#: 常驻不过期（见模块头「缓存」一节）；`sig` 用来识别"插件改了 detect 声明"。
+_CACHE = {"data": {}}
+
+
+# ---------------------------------------------------------------------------
+# 落盘
+# ---------------------------------------------------------------------------
+def _snapshot() -> dict:
+    """拿一份可以 json 化的副本（调用方自己去写盘，不占着锁）。"""
+    with _LOCK:
+        return {k: {"sig": v.get("sig", ""),
+                    "views": dict(v.get("views") or {}),
+                    "ts": v.get("ts", 0)} for k, v in _CACHE["data"].items()}
+
+
+def _store_write() -> None:
+    """整张缓存原子写盘。
+
+    **失败一律忽略**：这只是省一次重扫的加速档，写不了（目录只读、磁盘满）
+    也必须照常返回结论 —— 不能让"记不住"升级成"图标全没了"。
+    """
+    snap = _snapshot()
+    tmp = STORE + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(STORE), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(tmp, STORE)          # 原子替换：读到半截文件的情况不会发生
+    except OSError:
+        pass
+
+
+def init() -> int:
+    """启动时把落盘结论装回内存，返回装入条数。
+
+    放在插件加载**之后**调：要校验签名就得先知道 `detect_marks()` 长什么样。
+    """
+    data = {}
+    try:
+        with open(STORE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if not isinstance(v, dict):
+                    continue
+                views = v.get("views")
+                if not isinstance(views, dict):
+                    continue
+                data[str(k)] = {"sig": str(v.get("sig") or ""),
+                                "views": {str(x): bool(y) for x, y in views.items()},
+                                "ts": float(v.get("ts") or 0)}
+    except (OSError, ValueError):
+        data = {}                       # 文件不在 / 写坏了：当空，下次查的时候重算
+    with _LOCK:
+        _CACHE["data"].update(data)
+    return len(data)
+
+
+def refresh(ws: str = "") -> int:
+    """扔掉某个（或全部）工作区的结论并同步落盘，返回清掉几条。
+
+    唯一的失效入口，`/api/plugins/reload` 之后调一次。用户新建了 `.git`、
+    给旧目录补了 `gradlew`，进程无从得知 —— 常驻的另一面就是"得有人告诉它变了"。
+    """
+    key = str(ws or "")
+    with _LOCK:
+        if key:
+            n = 1 if _CACHE["data"].pop(key, None) else 0
+        else:
+            n = len(_CACHE["data"])
+            _CACHE["data"] = {}
+    _store_write()
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -74,10 +161,16 @@ _CACHE = {"sig": "", "data": {}}
 def _norm(marks):
     """把 `{view: detect}` 摊平成 `[(view, name, depth, up)]`。
 
-    三个键 `files` / `dirs` / `any` 的语义只是**给写插件的人看的**：
+    几个键 `files` / `dirs` / `any` 的语义只是**给写插件的人看的**：
     判据统一是"工作区里存在这个名字的条目"。不做 file/dir 区分是因为
     实际仓库里不会同名歧义（`.git` 在 submodule / worktree 里是文件、
     在普通仓库里是目录，两种都得算命中 —— 真要区分反而会漏）。
+
+    `root_files` 是唯一**不吃 depth** 的键：depth 恒为 1，只认工作区根
+    （以及 `up` 的祖先）。为什么需要它：`gradlew` 出现在一级子目录里说明
+    **那一级**是个工程根，可以放心算命中；而 `build.gradle` / `settings.gradle`
+    在 AOSP 树的一级子目录里到处都是，按 depth:2 算就会把整棵树误判成
+    Gradle 工程（🐘 常显）。同一个视图里两种名字要求不同范围，只能分开声明。
 
     `up` = 还要往上找几层祖先目录。为什么必须有：SVN / Git 都是
     "从当前目录一路往上找 `.svn` / `.git`"，工作区常常选在工作副本的**子目录**
@@ -101,12 +194,39 @@ def _norm(marks):
         except (TypeError, ValueError):
             up = 0
         up = max(0, min(up, MAX_UP))
-        for key in ("files", "dirs", "any"):
+        for key in ("files", "dirs", "any", "root_files"):
+            # root_files 固定 depth:1（只认根）—— 见上面 docstring
+            d = 1 if key == "root_files" else depth
             for name in (det.get(key) or []):
                 name = str(name or "").strip()
                 if name and "/" not in name and "\\" not in name:
-                    items.append((view, name, depth, up))
+                    items.append((view, name, d, up))
     return items
+
+
+def _static(marks) -> dict:
+    """`{view: "local"|"remote"}` —— 只看工作区类型、不扫目录的那部分判据。
+
+    和 `_norm` 分开：`_norm` 摊平的是「要去找哪些名字」，这里摊平的是
+    「这个视图属于哪类工作区」。前者要遍历磁盘 / 走 SSH，后者纯属算术。
+
+    为什么要单独算：远程工作区上 📱 / 📋（adb 的设备文件与 Logcat）
+    永远没意义 —— 设备插在**本机**上，服务器上既没有 adb 服务也没有设备。
+    这个结论和「探测成不成功」无关，所以它必须在扫描之前就算出来，
+    并且**扫描失败也要生效**（以前失败 = 全显示，远程上的两个 adb 图标
+    会随着网络抖动时隐时现）。
+    """
+    out = {}
+    if not isinstance(marks, dict):
+        return out
+    for view, det in marks.items():
+        view = str(view or "").strip()
+        if not view or not isinstance(det, dict):
+            continue
+        scope = str(det.get("scope") or "").strip().lower()
+        if scope in ("local", "remote"):
+            out[view] = scope
+    return out
 
 
 def _sig(marks) -> str:
@@ -242,23 +362,42 @@ def detect(ws: str, marks: dict) -> dict | None:
     """`{view: 是否检测到}`；探测不确定时返回 None（调用方当"可见"）。
 
     `marks` 是 `{view_id: {"files": [...], "dirs": [...], "any": [...],
-    "depth": 2}}`，由 `agent_plugins.detect_marks()` 从各插件的 VIEWS 汇总。
+    "depth": 2, "scope": "local"}}`，由 `agent_plugins.detect_marks()` 从各
+    插件的 VIEWS 汇总（`same` 那一层已经在那里解析掉了）。
+
+    判据分两层，**先静态后扫描**：
+
+    - `scope`（本地 / 远程）不用扫一个文件，先算出来，得到 `hard_hide`；
+    - 名字列表才需要遍历目录（远程一趟 SSH），得到每个视图的命中与否。
+
+    顺序很重要：`hard_hide` 要在扫描失败、缓存命中两条早退路径上都生效。
     """
-    items = _norm(marks)
-    if not items or not ws:
+    ws = str(ws or "")
+    if not ws:
         return None
+    # 静态层：不属于本类工作区的视图直接判"没检测到"（False = 藏）。
+    # 注意 False 的语义是"没检测到"，不是"不要显示" —— 和扫描结果同一个字段。
+    scope = _static(marks)
+    is_remote = bool(ssh_workspace.is_remote(ws))
+    hard_hide = {v: False for v, s in scope.items()
+                 if (s == "local" and is_remote) or (s == "remote" and not is_remote)}
+
+    items = _norm(marks)
+    if not items:
+        # 只有静态判据（或压根没有声明）：不用扫盘也不用缓存 —— 0 成本
+        return dict(hard_hide)
 
     sig = _sig(marks)
-    key = str(ws)
-    now = time.time()
+    key = ws
     with _LOCK:
-        if _CACHE["sig"] != sig:
-            # 插件改了 detect：旧结果全作废，否则改完声明要等一个 TTL 才生效
-            _CACHE["sig"] = sig
-            _CACHE["data"] = {}
         got = _CACHE["data"].get(key)
-        if got and now - got[0] < TTL:
-            return dict(got[1])
+        # 签名一致 = 插件没改 detect 声明 → 这份结论一直有效（常驻不过期）。
+        # 不一致（插件加了标记名、改了 depth）说明旧结论是另一套判据算的，
+        # 不能说准，当场重扫覆盖。
+        if got and got.get("sig") == sig:
+            res = dict(got.get("views") or {})
+            res.update(hard_hide)       # 静态那半永远以当前算的为准
+            return res
 
     names = set()
     depth = 1
@@ -268,7 +407,7 @@ def detect(ws: str, marks: dict) -> dict | None:
         depth = max(depth, d)
         up = max(up, u)
 
-    if ssh_workspace.is_remote(ws):
+    if is_remote:
         cfg = ssh_workspace.target(ws)
         hits = _scan_remote(cfg, names, depth, up) if cfg else None
     else:
@@ -277,8 +416,12 @@ def detect(ws: str, marks: dict) -> dict | None:
         except OSError:
             hits = None
     if hits is None:
-        # 不确定：不缓存。下次切回来还要再试一次，别让一次抖动定死 30 秒
-        return None
+        # 不确定：不记也不落盘。下次切回来还要再试一次 —— 一次网络抖动
+        # 不该把一个工作区的功能永久藏掉（常驻缓存最怕的就是把失败也记住）
+        #
+        # 但静态那半仍然可信（和网络无关），要照常返回：远程工作区连不上时
+        # 📱 / 📋 还是得藏起来。没有静态结论时保持原样返回 None。
+        return dict(hard_hide) if hard_hide else None
 
     out = {}
     for view, name, d, u in items:
@@ -290,8 +433,12 @@ def detect(ws: str, marks: dict) -> dict | None:
         # 最后那个名字没命中就把前面命中的结果覆盖成 False 了。
         hit = _hit(hits.get(name) or (), d, u)
         out[view] = out.get(view, False) or hit
+    # 静态层覆盖：既声明了 scope 又声明了名字的视图，范围外一律算没命中
+    out.update(hard_hide)
     with _LOCK:
-        _CACHE["data"][key] = (now, dict(out))
+        _CACHE["data"][key] = {"sig": sig, "views": dict(out), "ts": time.time()}
+    # 落盘在锁外做（磁盘 IO 不该占着锁）；失败只影响"下次重启要重扫"
+    _store_write()
     return out
 
 

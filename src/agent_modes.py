@@ -12,6 +12,8 @@
       debug.json     调试：查证 → 改编译验（改代码 + 编译推送 + 实机验证合成一轮）→ 写文档
                      → 交付，直到问题消失
       design.json    设计：先方案后代码，改动落 .ai/md/（比任务多一步「改文档」）
+      yolo.json      永久：全工具 + 全权限（不弹确认卡）+ 不作停（内核三道刹车全免），
+                     唯一还生效的停止条件是用户自己点停止
 
 为什么是 json 而不是像插件那样的 `__init__.py`：模式**没有可执行逻辑**，
 它只是一组声明 —— 提示词、流程档位、工具白名单。能声明的东西就别给代码，
@@ -28,6 +30,23 @@
                         chat = 不出交付卡片、不做交付核对（见 agent_llm 的说明）
     prompt      str     追加到 system 末尾的提示词
     tools       list    工具名白名单；null / 省略 = 全部可用
+    drop_tools  list    工具名黑名单。裁剪的**最后一步**统一剔除，连 ALWAYS_TOOLS /
+                        阶段级强制注入的常驻工具也一起剔（`test` 模式靠它实现
+                        「全程无人值守」：`["handoff","ask_user"]`）。
+                        别把 `finish_stage` 放进去：少了它流程卡在第一步。
+    free_no_ask bool    这个模式下调 free **不弹确认卡片**（未登记的脚本也直接跑）。
+                        默认 false = 未登记的仍要人点一下（已登记的本来就免卡）。
+                        这是**模式级显式授权**，比
+                        "这一次点过允许"更强：它不依赖确认的时序，也不受阶段切换
+                        影响。只该给"用户已经全权交给 AI"的模式（如 `自由` / `永久`）。
+    no_confirm  bool    这个模式下 `run_command` 的 ASK 档（rm / reset --hard /
+                        revert 这类）**不弹五档确认卡**，直接执行。默认 false。
+                        和 free_no_ask 是同一类模式级授权，只是管的是另一道闸门：
+                        那个管 free 脚本，这个管危险命令。只该给"全权限"模式。
+    no_brake    bool    这个模式不作停：内核三道刹车（同一调用连续失败 / 空转额外
+                        轮次 / 交付核对退回）在本模式下不生效，模型可以一直重试到
+                        自己停下来。默认 false。**它只放开计数，不放开用户点停止**
+                        —— cancel 照样每步都查。别给有人看着的模式开这个。
     model       str     可选：这个模式固定用哪个模型，空 = 跟全局配置
     stages      list    流程编排（可选）。写了就是多步流程，没写就是老的单阶段行为。
                        **注意别和上面的 flow 混了**：flow 是"出不出卡片"的档位，
@@ -71,22 +90,23 @@ FLOWS = ("task", "chat")
 #: 拆成两个智能体，而不是让用户在一条消息里等十分钟。
 MAX_STAGES = 12
 
-#: 一条消息里最多跳多少次阶段（含回到自己）。
+#: 阶段跳转**不限次数**：一条消息里可以一直跳到模型自己停下来。
 #:
-#: 和 MAX_STAGES 分开是因为自循环：调试模式的「改编译验」（loop）一轮解决不了就
-#: next 指回自己，一轮一跳。用 MAX_STAGES 当跳转上限的话，
-#: 12 跳里还要扣掉查证、写文档、交付，剩不到十轮修复 ——
-#: 而修一个不好查的 bug 十几轮很正常。
-#: 仍然要有硬上限：模型原地打转时得有人踩刹车，不能靠它自觉。
-MAX_HOPS = 24
+#: 以前这里有 MAX_HOPS = 24 当刹车，实测代价是自循环模式（apply / loop）一轮修
+#: 不完就被硬切断，用户看到的是「还没改完就交付了」。刹车换成这三道，都是对
+#: 「真的做错了」才生效的，不按次数误杀：
+#:   · 用户点停止 / 断开连接（cancel 每步开始前都查）；
+#:   · 阶段的 need 闸门（该动手的阶段只交棒 → 退回重来，重试有上限）；
+#:   · 交付前核对（说法与记录对不上 → 退回重来，重试有上限）。
+#: 留这段说明是防止以后有人以为是漏写又加回去：加了就等于把长任务切碎。
 
 #: 阶段提示里最多回看前面几条结论。
 #: 自循环时这条链会一直长，全塞进去等于每轮都为已经不成立的老结论付费。
 #:
 #: 为什么是 20 而不是更小：apply 自循环后进「改文档」时，最早那几轮改了哪些文件
 #: 只存在于各自那一条 conclusion 里 —— 系统提示的「本轮实际改动」按行号游标只给
-#: 增量，doc 那次注入拿不到前面几轮的清单。8 条时 apply 循环 6 轮以上就会丢，
-#: 20 与跳转硬上限 MAX_HOPS = 24 基本齐平：极端 24 跳最多省 4 条，正常流程一条不丢。
+#: 增量，doc 那次注入拿不到前面几轮的清单。8 条时 apply 循环 6 轮以上就会丢。
+#: 跳转已经不设上限，所以 20 只是上下文保护，不再需要跟任何跳数上限对齐。
 MAX_NOTES = 20
 
 _lock = threading.Lock()
@@ -98,6 +118,15 @@ def _num(value, default=100.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _bool_strict(value):
+    """只认真 True 和字面 "true"（大小写不敏感）。
+
+    权限 / 刹车类的开关一律走这里：宁可少豁免，也不能因为字段写歪
+    （"1"、1、null）就静默放行。
+    """
+    return value is True or str(value or "").strip().lower() == "true"
 
 
 def _parse_stages(raw, mid):
@@ -136,7 +165,7 @@ def _parse_stages(raw, mid):
         elif nxt is not None:
             nxt = [str(x).strip() for x in (nxt or []) if str(x).strip()]
         #: need：这一步必须**真做过**什么，才允许 finish_stage。
-        #:   read = 至少一次只读取证（read_file / search_text / adb / probe …）
+        #:   read = 至少一次只读取证（read_file / search_text / list_dir / adb …）
         #:   work = 至少一次动手（写文件 / 跑命令 / gradle …）
         #:   verify = 至少真跑过一次验证（编译 / 测试 / 日志 / 静态检查）
         #:   ask = 至少调过一次 ask_user（把选择权真交给用户，见 ASK_TOOLS）
@@ -154,6 +183,14 @@ def _parse_stages(raw, mid):
                     "tools": tools,
                     "prompt": str(item.get("prompt") or "").strip(),
                     "need": need,
+                    # scope：覆盖 stage_block 自动生成的「写文件只在「X」」那句。
+                    # None = 不覆盖（沿用自动推断）；"" = 干脆不说；有值 = 原样用它。
+                    # 为什么需要：自动推断取的是**第一个**有写工具的阶段（见
+                    # stage_block 的 writers[0]），流程里有两个以上能写的阶段时
+                    # 后面那几个就会被指到第一个上（测试模式的「执行验收」要回写
+                    # plan.json，「写小结」要写 cases/*.md，指到「查用例」全是错的）。
+                    "scope": (str(item.get("scope")).strip()
+                              if isinstance(item.get("scope"), str) else None),
                     "next": nxt})
     if not out:
         return None
@@ -190,6 +227,21 @@ def _load_one(path, mid):
         if not tools:
             tools = None
 
+    # drop_tools：黑名单。空 / 没写都当"没东西要删" —— 跟 tools 的语义不同，
+    # 白名单空数组必须归一成 None（否则等于把工具全禁掉），黑名单空数组就是空集。
+    drop = data.get("drop_tools")
+    if isinstance(drop, list):
+        drop = [str(t).strip() for t in drop if str(t).strip()]
+    else:
+        drop = []
+
+    # free_no_ask / no_confirm / no_brake：只认真 True 和字面 "true"。写成别的
+    # （"1"、1、null）一律当没开 —— 这几道开关关掉的都是人工闸门或刹车，
+    # 宁可少豁免，也不能因为字段写歪就静默放行。
+    no_ask = _bool_strict(data.get("free_no_ask"))
+    no_confirm = _bool_strict(data.get("no_confirm"))
+    no_brake = _bool_strict(data.get("no_brake"))
+
     return {
         "id": mid,
         "name": str(data.get("name") or mid),
@@ -199,6 +251,10 @@ def _load_one(path, mid):
         "flow": flow,
         "prompt": str(data.get("prompt") or "").strip(),
         "tools": tools,
+        "drop_tools": drop,
+        "free_no_ask": no_ask,
+        "no_confirm": no_confirm,
+        "no_brake": no_brake,
         "model": str(data.get("model") or "").strip(),
         "stages": _parse_stages(data.get("stages"), mid),
     }
@@ -283,7 +339,8 @@ def get(mode_id):
     # 对不上会变成「id=standard、名字写着设计」。
     return {"id": DEFAULT_ID, "name": "标准", "icon": "", "desc": "",
             "order": 0, "flow": "task", "prompt": "", "tools": None,
-            "model": "", "stages": None}
+            "drop_tools": [], "free_no_ask": False, "no_confirm": False,
+            "no_brake": False, "model": "", "stages": None}
 
 
 def resolve(mode_id):
@@ -293,6 +350,16 @@ def resolve(mode_id):
 
 def flow_of(mode_id):
     return get(mode_id)["flow"]
+
+
+def no_confirm_of(mode_id):
+    """这个模式是否免掉 run_command 的危险命令确认卡。"""
+    return bool(get(mode_id).get("no_confirm"))
+
+
+def no_brake_of(mode_id):
+    """这个模式是否免掉内核三道刹车（同一调用失败 / 额外轮次 / 交付退回）。"""
+    return bool(get(mode_id).get("no_brake"))
 
 
 def prompt_block(mode_id):
@@ -341,7 +408,7 @@ READ_EVIDENCE_TOOLS = frozenset({
     # 这里的 "adb" 是**工具名**（白名单按名字比对），它同时是能力 device /
     # dumpsys 的提供者。插件哪天改工具名，这份白名单和 modes/*.json 要一起改；
     # 内核里按能力找工具的地方（agent_plugins.find_by_cap）不用动。
-    "adb", "diff_text",
+    "adb", "win", "diff_text",
     "ask_user",
     # svn status/diff/log 是"工作副本现在长什么样"的第一手证据，比翻源码准。
     # 归纳在 work 里会让 apply 蒙混过关，归纳在这里才对。
@@ -353,8 +420,13 @@ READ_EVIDENCE_TOOLS = frozenset({
 #: 动手类工具：满足「need=work」。
 WORK_TOOLS = frozenset({
     "write_file", "edit_file", "run_command", "run_script",
-    "gradle", "remote_push", "code_complete", "colorize",
+    "gradle", "remote_push", "code_complete",
 })
+# 这里**不能**写 "colorize"：实际工具名是 colorize_code / colorize_kotlin 两个，
+# 从来没有一个叫 colorize 的工具；而且染色是纯只读（不写盘），本就不该算动手。
+# 留着它的后果不是"多一个"而是"少一道闸"：哪天真给某阶段只配染色工具，
+# need=work 会被这个不存在的名字判成满足（_by_names 查不到就什么都不做），
+# 于是"一行没写"也能交棒。
 # 注意 svn **不算**动手：它 17 个 action 里只有 add/revert/commit/ignore/delete
 # 会改东西，status/diff/log/cat 全是只读。放进 WORK_TOOLS 的直接后果是
 # 「落代码」那一步只要跑一次 `svn status` 就过闸门 —— 零写入也能交棒，
@@ -365,9 +437,12 @@ WORK_TOOLS = frozenset({
 #: 静态检查。read_file / search_text 不在这里：再看一遍代码看出去的东西，
 #: 和上一步"我觉得没问题"是同一句话，验证的意义就在"不看代码也能判断"。
 VERIFY_TOOLS = frozenset({
-    "run_command", "run_script", "gradle", "adb", "probe", "check_files",
+    "run_command", "run_script", "gradle", "adb", "check_files",
     "svn",
 })
+# 这里**不能**写 "probe"：它早就不是工具了（采集降成 agent_actions._capture，
+# 入口是 handoff 的 capture 参数）。留在集合里同样是"少一道闸"——某阶段写
+# need=verify 又只给了 handoff，会被 _one_need 的兜底判成已满足且只打一行 warn。
 
 
 #: 「必须先问用户」类工具：满足「need=ask」。
@@ -396,7 +471,22 @@ ASK_TOOLS = frozenset({"ask_user"})
 #:     于是它每一轮都被裁掉：模型**根本看不见**这个工具，用户要的"AI 一边跑
 #:     一边喊人、人做完接着跑"从来就没成立过（它会退回 probe，或者干脆停下来
 #:     等）。它跟阶段无关，也不能靠某个模式临时打开 —— 用户随时可能派活。
-ALWAYS_TOOLS = ("finish_stage", "handoff")
+#:   · ffmpeg —— 音视频处理。同理：25 个阶段各有一份手写白名单，指望逐份补
+#:     必然漏（实测 gp 会话里 ffmpeg 一次没被调用，全去 run_command 拼剪映的
+#:     exe）。它本身只有一个 `args` 参数，schema 很短，常驻不心疼。
+#:     收尾步不给（见下面阶段级的条件）—— 交付那一步只该交棒。
+#:   · figma —— 设计稿 / 画布操作，理由同上：单 `args`、语法写在
+#:     md/Figma插件语法.md，逐份补 25 个阶段的白名单必然漏。没配 server 时
+#:     它自己会回一句"还没配 web/.ai/mcp.json"，不占额外判断。
+#:   · free —— `free/src` 下**已登记的复用脚本**的入口（一次性脚本走
+#:     `.ai/temp` + `run_command`，不进 free）。为什么也得常驻：它恰恰是
+#:     "现成工具不够用、而这段逻辑以后还要再跑"时的出路，那种时刻**哪一步
+#:     都可能发生**，靠阶段表逐个补必然漏掉最需要它的那一步。它自身带一道
+#:     闸：未登记的脚本 `action="run"` 前弹确认卡片（agent_actions._free_gate），
+#:     已登记的（`free/md/free_list.md` 表里有）直接跑。
+#:     例外：模式配置写了 `free_no_ask: true`（自由 / 永久模式）时这道闸不生效 ——
+#:     那个模式下用户已经把决定权交出去了，再逼他点一下等于没给。
+ALWAYS_TOOLS = ("finish_stage", "handoff", "ffmpeg", "figma", "free")
 
 
 def _one_need(need, stage, names) -> str:
@@ -428,7 +518,7 @@ def _one_need(need, stage, names) -> str:
         if names & READ_EVIDENCE_TOOLS:
             return ""
         return ("这一步（%s）要求先取证，但本阶段一次取证工具都没调"
-                "（read_file / search_text / adb / probe 都行）。"
+                "（read_file / search_text / list_dir / adb 都行）。"
                 "结论若只凭历史记忆写出来，行号一过时就全错。" % who)
     if need == "verify":
         if names & VERIFY_TOOLS:
@@ -540,10 +630,17 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
                    or "edit_file" in (x.get("tools") or [])]
         docer = next((x for x in allst if x["id"] == DOC_STAGE_ID), None)
         scope = []
-        if writers and writers[0]["id"] != st["id"]:
-            scope.append("写文件只在「%s」" % writers[0]["name"])
-        if docer and docer["id"] != st["id"]:
-            scope.append("写文档只在「%s」" % docer["name"])
+        if st.get("scope") is not None:
+            # 阶段自己声明了边界（见 _parse_stages 的 "scope"）：原样用，不推断。
+            # 自动推断只认「第一个」能写文件的阶段，流程里有第二个能写的步骤时
+            # 一定会指错，那种流程就该自己把这句写清楚。
+            if st["scope"]:
+                scope.append(st["scope"])
+        else:
+            if writers and writers[0]["id"] != st["id"]:
+                scope.append("写文件只在「%s」" % writers[0]["name"])
+            if docer and docer["id"] != st["id"]:
+                scope.append("写文档只在「%s」" % docer["name"])
         lines.append(
             "你现在在 %s「%s」。**后面几步各有各的活，这一轮一件都不要替它们做**——"
             "越界产出的东西不会被采纳（%s）。"
@@ -564,25 +661,54 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
     # 给我 adb / probe，我动不了手」然后反复重试交棒。工具表本身它看得到，
     # 但它会按"阶段名字"想象能力边界（"这一步叫复现，大概是只读的"）。
     # 把「给不给你看设备 / 能不能改代码」摊开说，这种自我设限就没借口了。
-    # 阶段没写 tools = 沿用模式级白名单（跟 filter_schemas:667 判 `is not None`
+    # 阶段没写 tools = 沿用模式级白名单（跟 filter_schemas 判 `is not None`
     # 是同一套语义）。**不在这里回落的话这段会误判**：读到的空集被当成"这一步
     # 一个工具都没有"，于是往提示词里写「别读文件、别跑命令」，可它实际有
     # adb / run_read —— 模型照着提示词自我设限，工具在表里也不敢调。
     _st_tools = st.get("tools")
     if _st_tools is None:
         _st_tools = get(mode_id).get("tools") or []
-    tools_set = {str(x) for x in _st_tools if x}
+    declared = {str(x) for x in _st_tools if x}
+    # ★ 能力必须按**补完常驻注入之后**的集合算，不能只看阶段表原值。
+    # filter_schemas 会悄悄并进 ALWAYS_TOOLS，这里要是照原值判，提示词就会和
+    # 工具表打架：阶段表没写 adb / write_file 时它说「只读查证」，下一句又说
+    # 「工具表里没有的才是真没有」，可模型手里明明还有 handoff 和 ffmpeg ——
+    # 越写越像在劝它别用，实测的自我设限就是这么来的。注入规则照抄
+    # filter_schemas 那几处，别在这里另立一套。
+    tools_set = set(declared)
+    if declared:
+        if get(mode_id).get("tools"):
+            tools_set.update(ALWAYS_TOOLS)
+        # 阶段级注入的条件与 filter_schemas 一致：只有阶段自己写了非空 tools
+        # 且不是收尾步（next == []）时才补 handoff / ffmpeg / figma / free。
+        if st.get("tools") is not None and st.get("next") != []:
+            tools_set.update(("handoff", "ffmpeg", "figma", "free"))
+        # 模式级黑名单（drop_tools）是在 filter_schemas 出口统一剔的，这里也要
+        # 跟一遍：测试模式 `"drop_tools": ["handoff","ask_user"]` 要全程无人值守，
+        # 少这一步，提示词就会对它说「你能派人干活」，而工具表里根本没有 handoff。
+        tools_set -= set(get(mode_id).get("drop_tools") or ())
     if tools_set:
         caps = []
-        if tools_set & {"adb", "probe", "image"}:
+        if tools_set & {"adb", "image"}:
             caps.append("看设备（adb / 截屏 / 时间线）")
+        if "win" in tools_set:
+            caps.append("操作本机电脑（win：列窗口 / 控件表 / 点按 / 截屏）")
         if tools_set & {"write_file", "edit_file"}:
             caps.append("改代码")
         if "gradle" in tools_set:
             caps.append("编译装包")
         if "run_command" in tools_set or "run_script" in tools_set:
             caps.append("跑命令")
+        if "ffmpeg" in tools_set:
+            caps.append("处理音视频（ffmpeg，参数原样透传）")
+        if "handoff" in tools_set:
+            caps.append("派人干活（人做完接着跑）")
+        if "free" in tools_set:
+            caps.append("跑 free/src 的复用脚本（free）")
         lines.append("这一步给你的能力：%s。别自己想象边界，工具表里没有的才是真没有。"
+                     "要查好几处就在同一条回复里发好几个调用（2-6 个，框架并发跑），"
+                     "别一轮一个 —— 每多一轮就是整段历史再发一次。"
+                     "只有一个要调就只发一个，别硬凑。"
                      % ("、".join(caps) if caps else "只读查证"))
     else:
         # 工具表为空（专指交付这种只交棒的步骤）：不点明的话，模型会照着自己
@@ -594,11 +720,15 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
     # 里那份。外置的收益是改一句话不用碰模式配置 —— 那份 json 同时写着工具表、
     # 跳转关系、闸门，为了调文案去动它，手滑一次整步流程就变了。
     #
-    # ★ 三层分工，改文案前先想清这句该放哪一层：
+    # ★ 四层分工，改文案前先想清这句该放哪一层：
     #   能力层 = 插件 SCHEMA 的 description：工具「做了什么、有什么客观后果」，
     #            例如日志落到哪个文件、哪个 action 会毁现场、两种取法差多少字节；
     #   纪律层 = 用户的记忆：跨工作区的长期约定，例如「日志先落盘再分析」；
-    #   判断层 = 这里：这一轮该不该动手、走哪条路、交棒给谁。
+    #   判断层 = 这里：这一轮该不该动手、走哪条路、交棒给谁；
+    #   原理层 = modeltips/system.json 的 framework_note（代码兜底见
+    #            agent_llm._FRAMEWORK_NOTE）：解释机制为什么这样设计，不下指令。
+    #            它跨全部阶段不变，所以进 system、不进这里 —— 塞进来就跟着
+    #            stage_note 每交一次棒重算，前缀缓存全断（实测命中率压到 25%）。
     #   以前把「怎么调 adb」抄进阶段提示，同一段话散在 7 处，还漏了没有 key 的
     #   standard.doc（它实际下发的是 modes/standard.json），改完照样漏一条。
     #   现在阶段提示只说「用 adb 拿证据」，具体调法一句「见 adb 工具描述」。
@@ -701,6 +831,10 @@ def filter_schemas(schemas, mode_id, stage_id=""):
     唯一例外是**没有流程**的模式（`stages` 为空，如自由 / 对话）：那里把
     `finish_stage` 摘掉 —— 没有阶段就没有"交棒"，留着它只会让模型空调一次
     （`_t_finish_stage` 只能回「这一轮没有启用多步流程」）。`handoff` 不摘。
+
+    模式可以用 `drop_tools` 把上面这两类（以及它自己不想要的任何工具）再剔掉，
+    剔除发生在**函数末尾**，连强制的 handoff 也拦得住 —— 测试模式要求全程
+    无人值守，就是靠这个把 handoff 和 ask_user 一起禁掉的。
     """
     kept = schemas
     allowed = get(mode_id).get("tools")
@@ -708,7 +842,8 @@ def filter_schemas(schemas, mode_id, stage_id=""):
         # 常驻工具无条件并进白名单（见 ALWAYS_TOOLS）：
         #   · finish_stage 只在有流程时才有意义，没有流程的话函数末尾会再摘掉；
         #   · handoff 跟流程无关 —— 它没写进任何 modes/*.json，不在这里补，
-        #     模型就永远看不见它，只能退回 probe 或干脆停下来等人。
+        #     模型就永远看不见它，只能退回 probe 或干脆停下来等人；
+        #   · ffmpeg 同理，理由见 ALWAYS_TOOLS 那段注释。
         allowed = list(allowed) + [n for n in ALWAYS_TOOLS if n not in allowed]
     if allowed:
         picked = _by_names(kept, allowed)
@@ -729,6 +864,11 @@ def filter_schemas(schemas, mode_id, stage_id=""):
         extra = ["finish_stage"]
         if st["tools"] and st.get("next") != []:
             extra.append("handoff")
+            # ffmpeg / figma / free 跟 handoff 同条件：干活阶段才给，收尾步
+            # （`tools: []` 或 `next: []`）不给 —— 交付那一步只该交棒。
+            for _n in ("ffmpeg", "figma", "free"):
+                if _n not in st["tools"]:
+                    extra.append(_n)
         picked = _by_names(kept, list(st["tools"])
                            + [n for n in extra if n not in st["tools"]])
         if picked:
@@ -736,6 +876,22 @@ def filter_schemas(schemas, mode_id, stage_id=""):
         else:
             print("[warn] 模式 %s 的阶段 %s 工具白名单没命中，退回智能体级"
                   % (get(mode_id)["id"], st["id"]))
+    # MCP 常驻：`.ai/mcp.json` 里写了 `"always": true` 的 server，其工具跟
+    # ALWAYS_TOOLS 同等待遇 —— 不写进任何白名单也常驻。位置必须在**阶段裁剪之后**：
+    # 标准模式的模式级 `"tools"` 是 null（不裁剪），靠阶段白名单吃饭，放在前面
+    # 就会被阶段那一刀切掉。收尾步（`"tools": []` / `"next": []`）不给：
+    # 交付那一步只该交棒，不该再去调外部 server。
+    if not (st and (st.get("tools") == [] or st.get("next") == [])):
+        try:
+            import mcp_client   # 放函数里：没接 MCP 的模式不必为它多一次导入
+            extra_mcp = mcp_client.always_tool_names()
+        except Exception:       # noqa: BLE001  配置坏了也不能让工具表消失
+            extra_mcp = set()
+        if extra_mcp:
+            have = {str((k.get("function") or {}).get("name") or "") for k in kept}
+            kept = kept + [s for s in schemas
+                           if str((s.get("function") or {}).get("name") or "")
+                           in extra_mcp - have]
     if not stages_of(mode_id):
         # 没有流程的模式（自由）：全量工具里那个 finish_stage 是纯噪音 ——
         # 模型会把它当"收尾动作"调一次，只能拿回一句"这一轮没有启用多步流程"，
@@ -743,4 +899,12 @@ def filter_schemas(schemas, mode_id, stage_id=""):
         # 老老实实把结论写在正文里。
         kept = [s for s in kept
                 if str((s.get("function") or {}).get("name") or "") != "finish_stage"]
+    # 出口统一剔 drop_tools（模式级黑名单）。为什么放在最末尾而不是拦那两处注入：
+    # handoff / ask_user 是**两处**注入的（模式级 ALWAYS_TOOLS、阶段级 extra），
+    # 逐个拦要改两处，以后多了第三处又会漏。放在出口一次过，谁注入的都能删掉。
+    # 测试模式「全程无人值守」就靠 `"drop_tools": ["handoff","ask_user"]` 成立。
+    drop = set(get(mode_id).get("drop_tools") or ())
+    if drop:
+        kept = [s for s in kept
+                if str((s.get("function") or {}).get("name") or "") not in drop]
     return kept

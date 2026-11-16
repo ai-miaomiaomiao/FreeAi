@@ -187,6 +187,22 @@
           </div>
         </div>
 
+        <div class="view hidden" id="viewDirsync">
+          <div class="view-bar">
+            <span id="dsSummary" style="font-size:11px;color:var(--muted)">未加载</span>
+            <span class="spacer"></span>
+            <!-- 交换左右只翻显示与统计（清单里的 rel 两侧一致），不重扫 -->
+            <button class="tbtn mini" id="dsSwap" title="交换左右（只影响显示和统计，不重扫）">⇄</button>
+            <button class="tbtn mini" id="dsOnly" title="点击切换：只看差异 → 只在左 → 只在右 → 内容不同 → 全部">只看差异</button>
+            <button class="tbtn mini" id="dsRescan" title="按当前的左右路径重新扫描">↻</button>
+            <!-- 收起：这个视图是按需显示的（图标默认不在活动栏上），收起时连 ⇄
+                 一起藏起来，下次右键「与他人比较」再出现。放最后，和 ↻（会重扫、
+                 会改清单）隔开一段，免得手滑 -->
+            <button class="tbtn mini" id="dsHide" title="收起对比视图（⇄ 图标一起藏起来，下次右键「与他人比较」再出现）">✕</button>
+          </div>
+          <div class="view-scroll" id="dsList"></div>
+        </div>
+
         <div class="view hidden" id="viewDevice">
           <div class="view-bar">
             <!-- value 必须显式写空：不写的话 option.value 就等于它的文字，
@@ -298,14 +314,6 @@
           <div class="ed-complete hidden" id="edComplete"></div>
           <!-- 按住 Ctrl 时给光标下的符号画一条下划线（提示"这里能点"） -->
           <div class="ed-goto-mark hidden" id="edGotoMark"></div>
-          <!-- 转到定义 / 查引用：多条结果时的 peek 浮层（对应 VS Code 的 peek）。
-               外面这层是半黑遮罩：铺满视口、用 flex 把框居中，点遮罩空白处关闭。
-               不用 left:50% + translate(-50%,-50%) 居中 —— 那个和框上的 resize:both
-               会打架：用户拖右下角时浏览器改的是 width/height，而居中靠 translate
-               补偿，一拖框就整体偏一下。 -->
-          <div class="ed-peek-mask hidden" id="edPeekMask">
-            <div class="ed-peek hidden" id="edPeek"></div>
-          </div>
           <!-- 查找的「当前命中」色块：焦点在查找框里时，浏览器不画 textarea 的选区，
                补一层色，否则按 Enter 只有数字在变、画面没有任何反馈（见 efMarkPaint） -->
           <div class="ed-find-mark hidden" id="edFindMark" aria-hidden="true"></div>
@@ -328,7 +336,10 @@
             </div>
           </div>
         </div>
-        <div class="md-view hidden" id="edPreviewBox"></div>
+        <!-- tabindex：点预览区后焦点落在这里，而不是退回 body。
+             退回 body 的话，下面 40-tree.js 的裸字符入口（焦点在 body 时打字母
+             就去文件树搜索）会把握键抢走；有焦点之后键盘滚动（方向键 / PgUp）也能用。 -->
+        <div class="md-view hidden" id="edPreviewBox" tabindex="0"></div>
 
         <!-- 对比面板：SVN 等插件把「仓库版本 ↔ 本地」画在这里（不是弹窗）。
              跟 Logcat 一样占住编辑区，标签条上有一个格子，点别的文件就切走。 -->
@@ -519,6 +530,20 @@
   <div class="task-box hidden" id="taskBox"></div>
 </div>
 
+<!-- 转到定义 / 查引用：多条结果时的 peek 浮层（对应 VS Code 的 peek）。
+     外面这层是半黑遮罩：铺满视口、用 flex 把框居中，点遮罩空白处关闭。
+     不用 left:50% + translate(-50%,-50%) 居中 —— 那个和框上的 resize:both
+     会打架：用户拖右下角时浏览器改的是 width/height，而居中靠 translate
+     补偿，一拖框就整体偏一下。
+     **必须挂在 body 层，不能塞进 #edStack**：对比模式 / Logcat 模式下
+     paintEditor 会给 #edStack 加 hidden（80-editor.js:1488 / :1469），
+     而 .hidden 是 display:none!important —— 浮层跟着整棵子树不渲染，
+     表现就是「Ctrl+点击之后什么都没弹出来」。遮罩本来就是 position:fixed，
+     挂在 body 上语义才对。 -->
+<div class="ed-peek-mask hidden" id="edPeekMask">
+  <div class="ed-peek hidden" id="edPeek"></div>
+</div>
+
 <!-- 通用弹窗 -->
 <div class="modal hidden" id="modal">
   <div class="card" id="modalCard">
@@ -536,6 +561,12 @@
 <div class="ctx hidden" id="ctx"></div>
 
 <script src="/html/js/00-core.js"></script>
+<!-- Markdown 渲染（纯函数，同时是 worker 脚本）+ mdAsync 调度。
+     必须在 30-chat / 37-detached / 80-editor 之前：那几个文件都调 mdToHtml。 -->
+<script src="/html/js/01-md-core.js"></script>
+<!-- 会话渲染引擎：把后端 segs 快照铺成 DOM，主界面和任务台共用。
+     必须在 30-chat / 37-detached 之前（两个文件都调 segsPainter）。 -->
+<script src="/html/js/02-segs-paint.js"></script>
 <script src="/html/js/10-login.js"></script>
 <script src="/html/js/20-workspace.js"></script>
 <script src="/html/js/25-tabs.js"></script>

@@ -17,8 +17,10 @@
    scrcpy 3.x 没有 `--adb` 选项，但它认 **`ADB` 环境变量**，所以用环境变量指过去。
 3. **多设备必须带 `-s`** —— 否则 scrcpy 只回一句 `Multiple devices` 就退出。
 
-另外 `resolve_bin` 自己按 PATH 解析**绝对路径**再交给 spawn（而不是把裸名丢过去）：
+另外 `resolve_bin` 交出去的一定是**绝对路径**（不是把裸名丢给 spawn）：
 便于把「到底用了哪个 scrcpy」写进日志，也避开 PATH 上同名的应用商店别名。
+查找顺序是「显式路径 → 项目根 `scrcpy/` 目录 → PATH」—— 项目自带的那份排在
+PATH 前面，投屏和注入才会用同一份 exe 和 server。
 """
 import os
 import re
@@ -28,6 +30,21 @@ DEFAULT_BIN = "scrcpy"
 
 #: Windows 上按这些后缀找；非 Windows 只认裸名
 WIN_EXTS = [".exe", ".cmd", ".bat"]
+
+#: 项目根目录。本文件在 `<根>/src/plugins/adb_tools/` 下，往上四层就是根。
+#: 为什么自己算、不 import 上层模块：这一层约定「不 import 本项目其它模块」，
+#: 纯函数才能脱开服务单独测。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+
+#: 项目自带的 scrcpy 目录名（相对 ROOT）。
+#: 为什么优先用它而不是系统 PATH：用户在 `web/scrcpy/` 放了一份随工程走的
+#: 5.0.1，把它拷到另一台机器/别的盘符都还是同一份；而 PATH 上那份可能是旧版，
+#: 也可能根本没有 —— 依赖环境变量就等于要求每台机器先手工配一遍。
+DEFAULT_DIR = "scrcpy"
+
+#: 安装目录里的可执行文件名（Windows 是 .exe，其它平台是裸名，两个都试）
+INSTALL_NAMES = ["scrcpy.exe", "scrcpy"]
 
 #: 输出缓冲保留行数（够定位问题，又不至于让日志爆炸）
 MAX_LINES = 60
@@ -70,18 +87,49 @@ def which(name, env=None):
     return ""
 
 
-def resolve_bin(cfg_path="", env=None) -> dict:
-    """决定用哪个 scrcpy。
+def install_dir(cfg_dir="") -> str:
+    """scrcpy 安装目录（绝对路径）。
+
+    配置里给了就用它（相对路径按 ROOT 解析，这样写 `scrcpy`、`tools/scrcpy`
+    都行，不受启动时 cwd 影响）；没给就是 `ROOT/scrcpy`。
+    """
+    d = str(cfg_dir or "").strip()
+    if d:
+        if not os.path.isabs(d):
+            d = os.path.join(ROOT, d)
+        return os.path.normpath(d)
+    return os.path.join(ROOT, DEFAULT_DIR)
+
+
+def resolve_bin(cfg_path="", env=None, dir_hint="") -> dict:
+    """决定用哪个 scrcpy（投屏和注入共用这一个入口）。
+
+    优先级：显式路径 → **项目内安装目录** → PATH → 裸名。
+    安装目录排在 PATH 之前，是为了「跟着工程走」的那份稳定压过机器上碰巧
+    装过的版本：注入要拿同目录的 `scrcpy-server`，两边版本不一致会直接报
+    `server version does not match the client`。
 
     返回 `{bin, source}` —— bin 可能仍是裸名（那时 spawn 会报找不到，
-    由上层提示用户去设置里填路径）。
+    由上层提示用户去设置里填路径）。`source` 会原样写进返回文案，
+    方便一眼看出「这次到底跑的是哪份 scrcpy」。
     """
     p = str(cfg_path or "").strip()
     if p:
+        # 相对路径按 ROOT 解析（用户写 `scrcpy/scrcpy.exe` 时 cwd 不可信）
+        if not os.path.isabs(p) and os.path.isfile(os.path.join(ROOT, p)):
+            p = os.path.normpath(os.path.join(ROOT, p))
         return {"bin": p, "source": "设置里指定"}
+    d = install_dir(dir_hint)
+    for name in INSTALL_NAMES:
+        full = os.path.join(d, name)
+        try:
+            if os.path.isfile(full):
+                return {"bin": full, "source": "项目内 scrcpy 目录"}
+        except OSError:
+            pass
     found = which(DEFAULT_BIN, env)
     if found:
-        return {"bin": found, "source": "PATH"}
+        return {"bin": found, "source": "PATH（项目内 scrcpy 目录里没找到）"}
     return {"bin": DEFAULT_BIN, "source": "未找到（将按裸名试一次）"}
 
 
@@ -155,15 +203,23 @@ def build_args(opts=None) -> list:
     return args
 
 
-def build_env(base_env=None, adb_path="") -> dict:
+def build_env(base_env=None, adb_path="", server_path="") -> dict:
     """scrcpy 的环境变量：把 `ADB` 指到我们解析出来的 adb（没给就原样返回）。
 
     这一步是「adb 版本对不上」的解法 —— scrcpy 3.x 没有 `--adb` 选项。
+
+    `server_path` 是给 `scrcpy_server` 填了配置的情况用的：scrcpy 默认取
+    自己 exe 同目录的 `scrcpy-server`，一旦用户把 jar 放到别处（或换了版本），
+    投屏推错 jar、注入又用另一份 → 两边版本打架。`SCRCPY_SERVER_PATH` 是
+    scrcpy 自己认的环境变量，一次指清。
     """
     env = dict(os.environ if base_env is None else base_env)
     p = str(adb_path or "").strip()
     if p:
         env["ADB"] = p
+    j = str(server_path or "").strip()
+    if j:
+        env["SCRCPY_SERVER_PATH"] = j
     return env
 
 

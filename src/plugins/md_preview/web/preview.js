@@ -8,6 +8,16 @@
 // 收起来就一直收着，不用每次进预览都再手动点一下。无痕模式下 localStorage
 // 会抛异常，兜住即可 —— 失败只是"记不住偏好"，目录本身照常工作。
 const MD_TOC_KEY = "mdTocPref";
+
+// 点了哪一节目录（-1 = 没锁，高亮按位置算）。为什么需要这把锁：高亮原来是纯粹
+// 从滚动位置反推「最后一个距顶部 ≤20px 的标题」，可点击跳转不一定能把目标顶到
+// 那条线 —— 文档尾部剩余内容不足一屏时浏览器会 clamp，页内又可能被重画打断，
+// 于是点第 N 节、亮的却是第 N-1 节。锁定期直接认用户点的那一条，用户自己滚
+// （wheel / 触摸 / 键盘）时解锁，恢复跟手。
+let mdxLock = -1;
+// 锁是跟着某个文件的：换文件还留着旧下标会亮错一条（有 clamp 不至于越界，
+// 但「点了 A 文档第 5 节、打开 B 文档亮第 5 节」同样是错的）。
+let mdxLockPath = "";
 function mdTocOpen() {
   try { return localStorage.getItem(MD_TOC_KEY) !== "0"; } catch (err) { return true; }
 }
@@ -35,6 +45,9 @@ function toggleMarkdownPreview() {
  *  悄悄落后，聊天面板和预览会渲染出两种结果。 */
 function mdPreviewRender(box, e) {
   if (!box || !e) return;
+  // 换了文件就把锁清掉（同一个文件反复重画要保住锁：保存 / 跳行都会重画，
+  // 清了的话用户刚点的那节又会亮回上一节）。
+  if (mdxLockPath !== e.path) { mdxLock = -1; mdxLockPath = e.path; }
   const html = mdToHtml(e.text || "");
 
   // 先解析到游离 div 上：既要数标题，又要拿元素算各自的滚动位置。
@@ -92,29 +105,53 @@ function mdPreviewRender(box, e) {
   let tick = 0;
   const mark = () => {
     tick = 0;
-    const at = art.getBoundingClientRect().top;
+    // 锁定期间直接认用户点的那一条，跳过位置判定（判据见下面注释）。
     let on = 0;
-    for (let i = 0; i < hs.length; i++) {
-      if (hs[i].getBoundingClientRect().top - at <= 20) on = i; else break;
+    if (mdxLock >= 0) {
+      on = Math.min(mdxLock, hs.length - 1);
+    } else {
+      const at = art.getBoundingClientRect().top;
+      for (let i = 0; i < hs.length; i++) {
+        if (hs[i].getBoundingClientRect().top - at <= 20) on = i; else break;
+      }
+      // 滚到底时最后一节可能还差几像素没过线，直接认它，否则底部那节永远
+      // 亮不起来，看起来像漏了一条。
+      if (art.scrollTop + art.clientHeight >= art.scrollHeight - 4) on = hs.length - 1;
     }
-    // 滚到底时最后一节可能还差几像素没过线，直接认它，否则底部那节永远
-    // 亮不起来，看起来像漏了一条。
-    if (art.scrollTop + art.clientHeight >= art.scrollHeight - 4) on = hs.length - 1;
+    // 只点亮目录项。正文标题的颜色是 CSS 恒定的（style.css `.md-view h1..h6`），
+    // 不跟着滚——在这里打 on 类既晚一拍又依赖这行 js 已刷新，白添一处时序。
     links.forEach((a, i) => a.classList.toggle("on", i === on));
   };
   // scroll 触发极密，用 requestAnimationFrame 合并成每帧最多一次排版读取。
   art.addEventListener("scroll", () => { if (!tick) tick = requestAnimationFrame(mark); });
   mark();
 
+  // 用户自己滚就解锁，恢复跟手高亮。**不能**在 scroll 上解锁 —— 点击跳转本身
+  // 也是通过改 scrollTop 完成的，那条 scroll 会把刚上好的锁立刻抹掉。
+  const unlock = () => {
+    if (mdxLock < 0) return;
+    mdxLock = -1;
+    if (!tick) tick = requestAnimationFrame(mark);
+  };
+  art.addEventListener("wheel", unlock, { passive: true });
+  art.addEventListener("touchstart", unlock, { passive: true });
+  box.addEventListener("keydown", unlock);   // 方向键 / PgUp 滚屏（焦点在侧栏或正文里）
+
   // 点击跳转：用 rect 差值算目标位置，**不用 scrollIntoView**。
   // scrollIntoView 会把外层容器（编辑区 / 整个页面）一起滚 —— .mdx-body 并不是
   // 页面上唯一的滚动容器，点第二节目录时编辑器整体上移，看着就像"点错了地方"。
   links.forEach((a) => {
     a.addEventListener("click", () => {
-      const h = hs[+a.dataset.i];
+      const i = +a.dataset.i;
+      const h = hs[i];
       if (!h) return;
+      // 先上锁再滚：目标多半顶不到 20px 那条线（尾部余量不足会被 clamp），
+      // 光靠位置判据会亮回上一节。
+      mdxLock = i;
       const at = art.getBoundingClientRect().top;
       art.scrollTop = Math.max(0, art.scrollTop + (h.getBoundingClientRect().top - at) - 4);
+      if (tick) { cancelAnimationFrame(tick); tick = 0; }
+      mark();
     });
   });
 

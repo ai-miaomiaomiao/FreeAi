@@ -193,6 +193,21 @@ async function loadCurrentSession() {
     // 对 `S.activeSid` 无条件 ensureTab，于是切走再切回来时又把关掉的标签
     // 凭空建了出来，看起来就是"我关掉的会话自己回来了"。没有标签就留空，
     // 标签栏会显示「＋ 新建会话」。
+    // 切工作区时**不该重铺**：这个工作区的会话面板一直挂在内存里
+    // （切走只是 display:none，见 25-tabs.js 的 hideTabsOfOtherWs），内容原样还在。
+    // 以前这里无条件重拉 /api/session 再 paintTail()，而 paintTail → renderMessages
+    // 会先 clearMessages() 把整个消息区清空重建 —— 几百条消息就是几百个节点重建
+    // 一遍，这才是"切完工作区点什么都没反应"的主因，跟读盘没关系。
+    // 命中条件：已铺过、面板还在文档里、属于当前工作区、没在生成回复。
+    {
+      const a = (S.activeSid && S.tabs[S.activeSid]) ? S.tabs[S.activeSid] : null;
+      if (a && !a.hidden && a.rendered && !a.lazy && !a.running
+          && a.box && a.box.isConnected
+          && (a.ws || "") === (S.workspace || "")) {
+        renderTabBar();
+        return;                       // 一次请求都不发
+      }
+    }
     let sid = S.activeSid;
     let t = (sid && S.tabs[sid]) ? S.tabs[sid] : null;
     if (!t) {
@@ -205,7 +220,10 @@ async function loadCurrentSession() {
       + "&tail=" + UI_TAIL_MESSAGES, undefined, { ws: t.ws });
     // 后端说这个 sid 已经不在了（别处删掉 / 索引重排）：关掉这个标签，别再
     // 拿后端回退的 active 开一个新的 —— 那等于把用户关掉的会话又捞回来。
-    if (r.id && r.id !== t.sid) {
+    // 两种表现都要认：老后端回退 active（r.id !== t.sid）；新后端改成
+    // fail-closed，回空历史 + not_found（r.id 仍是 t.sid，只比 id 认不出来，
+    // 标签会留着、点开一片空）。
+    if ((r && r.not_found) || (r.id && r.id !== t.sid)) {
       closeTab(t.key);
       return;
     }

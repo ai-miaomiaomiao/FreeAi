@@ -266,8 +266,13 @@ function renderTasks() {
 /**
  * 带进度的文件上传。走 XHR 是因为 fetch 拿不到上传进度。
  * 返回 { ok, status, data }，失败不抛异常（调用方据此继续处理下一个文件）。
+ *
+ * `opts.onProgress(loaded, total)`：自己接管进度（文件树拖进来是整批一个
+ * 任务，要按批次累计，见 40-tree.js 的 putOne）。不传就写到本任务的
+ * taskId 上，聊天区那种一个文件一条任务用的就是这条默认路。
  */
-function uploadWithProgress(file, dst, taskId) {
+function uploadWithProgress(file, dst, taskId, opts) {
+  const o = opts || {};
   return new Promise((res) => {
     const t = TASKS.find((x) => x.id === taskId);
     const xhr = new XMLHttpRequest();
@@ -280,7 +285,9 @@ function uploadWithProgress(file, dst, taskId) {
 
     if (xhr.upload) {
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) taskProgress(taskId, e.loaded, e.total);
+        if (!e.lengthComputable) return;
+        if (o.onProgress) o.onProgress(e.loaded, e.total);
+        else taskProgress(taskId, e.loaded, e.total);
       };
     }
     xhr.onload = () => {

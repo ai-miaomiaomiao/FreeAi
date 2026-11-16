@@ -241,7 +241,9 @@ def load_image(path: str, max_chars: int = 0) -> dict:
 
     # 10MB 以上的图连读都不读，防止一个 ISO 文件把内存吃光
     if size > 10 * 1024 * 1024:
-        raise ImageError("文件太大（%.1f MB），超过 10MB 上限" % (size / 1048576.0))
+        raise ImageError(
+            "文件太大（%.1f MB），超过 10MB 上限；可用 ffmpeg 缩小后再调 image"
+            "（-i in.png -vf scale=iw/2:-2 out.png）" % (size / 1048576.0))
 
     with open(path, "rb") as f:
         blob = f.read()
@@ -249,8 +251,11 @@ def load_image(path: str, max_chars: int = 0) -> dict:
     fmt, w, h = sniff(blob)
     if fmt not in _RASTER:
         if fmt in ("gif", "webp"):
-            raise ImageError("暂不支持 %s 格式，请转成 PNG/JPEG" % fmt.upper())
-        raise ImageError("不是能识别的图片（支持 PNG/JPEG/BMP）")
+            raise ImageError(
+                "暂不支持 %s 格式；可用 ffmpeg 转成 PNG 后再调 image"
+                "（-i in.%s -frames:v 1 out.png）" % (fmt.upper(), fmt))
+        raise ImageError("不是能识别的图片（支持 PNG/JPEG/BMP）；"
+                         "可用 ffmpeg 转成 PNG 后再调 image（-i in.xxx out.png）")
 
     b64 = base64.b64encode(blob).decode("ascii")
     mime = "image/jpeg" if fmt == "jpeg" else "image/" + fmt
@@ -287,8 +292,8 @@ def load_image(path: str, max_chars: int = 0) -> dict:
     return {
         "ok": True,
         "summary": "%s %dx%d，%.1f KB —— 体积超出 %d 字符上限，未附图片；"
-                   "需要看图请先缩小或裁切"
-                   % (fmt.upper(), w, h, size / 1024.0, max_chars),
+                   "可用 ffmpeg 缩小后再调 image（-i in.%s -vf scale=iw/2:-2 out.png）"
+                   % (fmt.upper(), w, h, size / 1024.0, max_chars, fmt),
         "too_big": True,
         "format": fmt, "width": w, "height": h, "bytes": size,
     }

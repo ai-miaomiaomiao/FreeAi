@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 import agent_tools
+import agent_modes    # 模式级开关（no_brake：这个模式不作停）
 import model_tips     # 系统提示里的固定段落可外置到 modeltips/system.json
 import ssh_workspace  # 已登记的远程工作区（要列进 system，见 _remote_targets_note）
 
@@ -44,7 +45,14 @@ DEFAULT_CONTEXT_TOKENS = 32000
 #: 1000000 都回 200 并正常流式到 [DONE]，所以 deepseek-v4.1-flash 在
 #: model_output 里直接给官方上限 393216，8192 只留给没验证过的模型。
 DEFAULT_MAX_OUTPUT = 8192
-COMPACT_TRIGGER_RATIO = 0.75  # 估算用量超过窗口的这个比例就触发压缩
+#: 估算用量超过窗口的这个比例就触发压缩。
+#:
+#: 2026-11-16 从 0.75 抬到 0.80：估算口径在上一轮校准过（`estimate_tokens`
+#: 补了 `tool_calls.arguments`、系数也调成贴近真实 `prompt_tokens`），同一份
+#: 历史的 `estimate_messages` 值比校准前高约 24%。实测 gp 的 s1 是 770713
+#: tokens / 1M 窗口 = 0.77 —— 按旧阈值每次发消息都要跑一遍 9 块分块摘要
+#: （几分钟），界面上就是「发出去没反应」。别拿校准前的估算直觉看这个数。
+COMPACT_TRIGGER_RATIO = 0.80
 # 消息数兜底：光看 token 比例在 1M 窗口的模型上等于永不触发（s1 攒到 468 条
 # 十几万 token 才 0.1 出头，压缩一次没跑过）。条数超了也压一次。
 COMPACT_TRIGGER_MESSAGES = 200
@@ -237,6 +245,22 @@ CONNECT_TIMEOUT = 15.0
 READ_TIMEOUT = 120.0
 #: 建连阶段（含重试）总共最多耗多久（秒）：上游真死时别让用户干等三轮。
 CONNECT_BUDGET = 180.0
+#: 永久模式（`no_brake`）下上面两项的放宽值：3 次 → 8 次、180 秒 → 600 秒。
+#:
+#: **仍然有上限，不是无限重试**。400 / 401 这类坏请求重试一万次也不会变好，
+#: 只会把用户的钱烧光；放宽要解决的是另一种形态 —— 上游抖动、网关排队久，
+#: 三次机会用完就被判成「上游故障」收尾，用户看到的是「永久模式自己停了」。
+#: 8 次 / 10 分钟足够熬过一次长时间抖动，又不至于真的卡在这一步出不来。
+UPSTREAM_RETRY_BRAKELESS = 8
+CONNECT_BUDGET_BRAKELESS = 600.0
+#: 永久模式下「一次上游调用彻底失败」之后，整轮还能重开几次请求。
+#:
+#: 和 `UPSTREAM_RETRY_BRAKELESS` 是两层：那一层管的是**同一次请求内部**的
+#: 连接重试（响应头都没拿到就失败了），这一层管的是「建连重试用光、真的抛出来了」
+#: 之后整轮要不要接着跑。以前只有前者，用光就直接交付「已中断」——
+#: 用户看到的就是「永久模式自己停了」。
+#: 仍然设上限（3 次）：上游真挂了，重开一万次也是同一个异常。
+MAX_UPSTREAM_RECOVER = 3
 #: 连续多久没有收到任何字节就认为上游已死（秒）。不应大于 READ_TIMEOUT，
 #: 否则实际生效的是读超时（连接先被掐掉）。
 _SSE_IDLE_LIMIT = 120.0
@@ -532,20 +556,41 @@ def _post_stream(cfg: dict, body: dict, timeout, should_stop=None):
     return box.get("resp")
 
 
-def _post_with_retry(cfg: dict, body: dict, should_stop=None):
+def _is_context_overflow(detail: str) -> bool:
+    """这段 400 报错是不是「上下文超长」。
+
+    各网关措辞不同（OpenAI「maximum context length」、Anthropic「prompt is
+    too long」、自建「context_length_exceeded」），按关键词认比按状态码认准。
+    """
+    d = (detail or "").lower()
+    return any(k in d for k in (
+        "maximum context length", "prompt is too long",
+        "context_length_exceeded", "context length exceeded",
+        "exceeds the maximum",
+    ))
+
+
+def _post_with_retry(cfg: dict, body: dict, should_stop=None,
+                     no_brake: bool = False):
     """带重试的上游建连。成功返回 200 的流式响应，其余情况抛异常。
 
     `should_stop`：可选的「该不该停」判断。必须一路传到 `_post_stream`，
     用户在**建连阶段**（等响应头）点停止才可能立刻生效。
+
+    `no_brake`：永久模式。把重试次数和总预算放宽到
+    `UPSTREAM_RETRY_BRAKELESS` / `CONNECT_BUDGET_BRAKELESS`，**不是取消上限**
+    （理由见那两个常量的注释）。默认 False = 其它模式行为完全不变。
     """
     global _PROXY_BROKEN
     last = None
     connect_timeout, read_timeout = _timeouts(cfg)
+    retry_n = UPSTREAM_RETRY_BRAKELESS if no_brake else UPSTREAM_RETRY
+    budget = CONNECT_BUDGET_BRAKELESS if no_brake else CONNECT_BUDGET
     started = time.time()
-    for attempt in range(UPSTREAM_RETRY):
+    for attempt in range(retry_n):
         if _hit_stop(should_stop):
             raise UpstreamCancelled("重试前用户已停止")
-        left = CONNECT_BUDGET - (time.time() - started)
+        left = budget - (time.time() - started)
         if left <= 1.0:
             break
         try:
@@ -579,7 +624,7 @@ def _post_with_retry(cfg: dict, body: dict, should_stop=None):
             # 连接超时 / 连接被重置 / DNS 抖动：一次就整轮终止太伤，
             # 用户看到的正是「跑了一步突然没了」。
             last = e
-            if attempt + 1 >= UPSTREAM_RETRY:
+            if attempt + 1 >= retry_n:
                 raise
             # 退避期间也要能被停止打断（见 `_wait_or_cancel`）。
             _wait_or_cancel(UPSTREAM_RETRY_BASE * (attempt + 1), should_stop)
@@ -591,25 +636,62 @@ def _post_with_retry(cfg: dict, body: dict, should_stop=None):
         detail = resp.text[:400]
         resp.close()
         err = RuntimeError(f"上游返回 {resp.status_code}: {detail}")
+        # 400 且是上下文超限：上游校验的是 messages + max_tokens ≤ 窗口
+        # （见 `_context_budget` 的说明），本地估算偏保守时就会挨这一下。
+        # 先把输出预留降到底重试一次 —— 8K 输出对一轮结论够用，而 384K
+        # 的预留会把本来装得下的历史顶出窗口。降到底还是超，说明 messages
+        # 本身就装不下，那是 `_context_budget` 该丢历史的地方，这里只负责
+        # 把话说清楚（比原样抛一个英文 400 有用）。
+        if resp.status_code == 400 and _is_context_overflow(detail):
+            _out = int(body.get("max_tokens") or 0)
+            if _out > DEFAULT_MAX_OUTPUT:
+                body["max_tokens"] = DEFAULT_MAX_OUTPUT
+                print("[upstream] 上下文超限，最大输出降到 %d 重试：%s"
+                      % (DEFAULT_MAX_OUTPUT, detail[:200]), flush=True)
+                last = err
+                continue
+            raise RuntimeError(
+                "上下文超出模型窗口（上游原文：%s）。已经压到最紧仍装不下 —— "
+                "请点「压缩上下文」，或者开一个新会话接着做。" % detail[:300])
         # 400 且是因为 `reasoning_effort` 被拒：去掉它重试一次再走后面的判据。
         # 不同网关的思考开关名字不一样，硬发会得到一个"参数不支持"的 400 ——
         # 那是"想看思考过程"反过来把整轮请求弄死，不能接受。
-        if resp.status_code == 400 and "reasoning_effort" in body:
+        # 判据必须是**报错正文**里提到它，不能是「请求体里有这个参数」：
+        # 后者会把任何 400（含上下文超限）都误判成「思考参数被拒」，去掉参数
+        # 重试一次仍然失败，最后把「上下文超限」当「思考参数不支持」抛出去。
+        if resp.status_code == 400 and "reasoning_effort" in detail:
             print("[upstream] 网关不接受 reasoning_effort，去掉该参数重试：%s"
                   % detail[:200], flush=True)
             body.pop("reasoning_effort", None)
             last = err
             continue
+        # 400 且是历史里的思考字段被拒（换了不带 thinking 的模型 / 网关不认这个
+        # 字段）：把 messages 里的 reasoning_content 全剥掉再重试一次。
+        # 顺手去掉 reasoning_effort —— 否则网关仍按 thinking 模式校验，剥了也白剥。
+        # 剥不出东西就不这么走，直接落到下面的判据报错，不会死循环。
+        if resp.status_code == 400 and "reasoning_content" in detail:
+            stripped = 0
+            for _m in body.get("messages") or []:
+                if isinstance(_m, dict) and "reasoning_content" in _m:
+                    stripped += len(str(_m.pop("reasoning_content") or ""))
+            if stripped:
+                print("[upstream] 网关拒绝 reasoning_content（%d 字符），"
+                      "剥掉后重试：%s" % (stripped, detail[:200]), flush=True)
+                body.pop("reasoning_effort", None)
+                last = err
+                continue
         # 400（上下文超长、参数错）重试没有意义，直接抛给上层去提示。
+        # 这一条**不吃 no_brake**：坏请求重试多少次都是同一个 400。
         if (resp.status_code != 429 and resp.status_code < 500) \
-                or attempt + 1 >= UPSTREAM_RETRY:
+                or attempt + 1 >= retry_n:
             raise err
         last = err
         _wait_or_cancel(UPSTREAM_RETRY_BASE * (attempt + 1), should_stop)
     raise last if last is not None else RuntimeError("上游调用失败")
 
 
-def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None):
+def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None,
+                 no_brake: bool = False):
     """一次上游调用。
 
     产出 ("delta", 文本) 若干次，最后产出 ("done", {content, tool_calls})。
@@ -623,6 +705,8 @@ def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None):
     这段由 `_post_with_retry` → `_post_stream` 负责，命中停止时抛
     `UpstreamCancelled`。这里不吞掉它 —— 原样冒泡给 `stream_agent`，
     由它走「用户主动中断」的出口。
+
+    `no_brake`：永久模式，只影响建连重试的次数与总预算（见 `_post_with_retry`）。
     """
     body = {"model": cfg["model"], "messages": messages, "stream": True}
     # max_tokens 必须显式给：不传时全靠网关默认值，而各家的默认值差异很大
@@ -633,6 +717,16 @@ def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None):
     body["max_tokens"] = output_limit(cfg)
     if tools:
         body["tools"] = _dedup_tools(tools)
+    else:
+        # 没有 tools 的请求，上游会**忽略** messages 里的 reasoning_content
+        # （官方文档：不带 tools 时无需回传，即使传了也不拼进上下文）。传了
+        # 纯属白占请求体积，发之前剥掉。必须逐条浅拷贝 —— body["messages"]
+        # 和 working 是同一个 list，原地 pop 会把这一轮的历史改坏。
+        body["messages"] = [
+            ({k: v for k, v in m.items() if k != "reasoning_content"}
+             if isinstance(m, dict) and "reasoning_content" in m else m)
+            for m in messages
+        ]
     # 思考（reasoning_content）**不是白给的**：同一个网关下，`deepseek-v4.1-flash`
     # 不带 `reasoning_effort` 时 reasoning_content 每一片都是空字符串 —— 字段在、
     # 值是空的，于是界面上的「思考过程」块永远不出现，看着像"又没有思考过程了"。
@@ -643,7 +737,28 @@ def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None):
     if effort and effort.lower() not in ("off", "none", "false", "0"):
         body["reasoning_effort"] = effort
 
-    resp = _post_with_retry(cfg, body, should_stop)
+    # thinking 模式下，历史里**任何一条**带 tool_calls 的 assistant 缺
+    # `reasoning_content` 就整轮 400（官方要求原样回传，空也算回传）。
+    #
+    # 判据必须是「这次请求有没有声明 thinking」（发没发 reasoning_effort），
+    # 不能是「模型那一轮有没有返回思考」—— 后者会漏：某次请求被 400 兜底
+    # 剥掉 reasoning_effort 重试（`_post_with_retry` 里那条），那一轮上游
+    # 不再回 reasoning，`round_reasoning` 就是空，于是留下一条缺字段的
+    # assistant；再下一轮重新带上 reasoning_effort 时，这条旧消息就把整轮
+    # 掐成 400，而 `:631` 那条「剥字段重试」也救不了（本来就没得剥）。
+    # 实测表现正是「前面几十步都好，最后交棒那一步突然中断」。
+    #
+    # 只在带 tools 时补：没 tools 的请求上游不校验这个字段（下面 `:684`
+    # 那段反而要剥掉）。逐条浅拷贝，别原地改 —— 这个 list 和 working 同一个。
+    if body.get("reasoning_effort") and body.get("tools"):
+        body["messages"] = [
+            ({"reasoning_content": "", **m}
+             if isinstance(m, dict) and m.get("role") == "assistant"
+             and "tool_calls" in m and "reasoning_content" not in m else m)
+            for m in body["messages"]
+        ]
+
+    resp = _post_with_retry(cfg, body, should_stop, no_brake=no_brake)
 
     content_parts = []
     reasoning_parts = []   # 模型的「思考」增量（reasoning_content）
@@ -710,7 +825,7 @@ def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None):
 
 
 def _stream_once_visible(messages: list, cfg: dict, tools=None,
-                         should_stop=None, known=None):
+                         should_stop=None, known=None, no_brake: bool = False):
     """包一层 `_stream_once`：把正文里手写的工具调用标记**流式阶段就吞掉**。
 
     为什么非得在这一层：`stream_agent` 收尾时确实会 `parse_text_tool_calls`
@@ -729,7 +844,8 @@ def _stream_once_visible(messages: list, cfg: dict, tools=None,
     pend = ""       # 还没发出去的尾巴：可能在拼一个跨 chunk 的标签
     hold = ""       # 命中标记起点之后扣住的正文
     holding = False
-    for kind, payload in _stream_once(messages, cfg, tools, should_stop=should_stop):
+    for kind, payload in _stream_once(messages, cfg, tools,
+                                      should_stop=should_stop, no_brake=no_brake):
         if kind == "reasoning":
             # 思考增量：原样透传。它不参与"手写工具标记"的嗅探（那是正文的事），
             # 所以先把挂起的正文结清，再直接发出去。
@@ -835,6 +951,20 @@ _TOOL_BLOCK_RE = re.compile(
 _BLOCK_PARAM_RE = re.compile(r'<parameters?\b[^>]*>(.*?)</parameters?>', re.S | re.I)
 _BLOCK_KV_RE = re.compile(r'<(\w+)\b[^>]*>(.*?)</\1\s*>', re.S | re.I)
 
+# 模型自创的「结果块」写法（实测见过）：
+#     <result>
+#       <name>finish_stage</name>
+#       <arguments>
+#         <parameter name="conclusion">…整篇结论…</parameter>
+#       </arguments>
+#     </result>
+# 外壳叫 result，内容其实是「一次调用」。它既没有 invoke 外壳、也没带 tool_
+# 前缀，上面那些正则一条都不认 —— 于是整段 XML 当正文发出去、工具压根没执行
+# （watchdog 日志里那句「阶段 apply 没有调用 finish_stage」就是它）。
+_RESULT_BLOCK_RE = re.compile(r'<result\b[^>]*>(.*?)</result\s*>', re.S | re.I)
+_RESULT_NAME_RE = re.compile(r'<name\b[^>]*>(.*?)</name\s*>', re.S | re.I)
+_RESULT_ARGS_RE = re.compile(r'<arguments?\b[^>]*>(.*?)</arguments?>', re.S | re.I)
+
 # "看起来是工具标记"的粗筛：宁可多一轮追问，也别把半截 XML 发给用户
 # （微信里非常难看，且任务实际没做）。但注意别误伤正文里"提到"标记的普通话：
 # 只认 tool_ 块标签、DSML 标记、或 invoke 包着已知工具名这三种硬特征。
@@ -848,11 +978,15 @@ def _tool_tag_re(known):
     为什么要单独弄一条：`_TOOL_BLOCK_RE` 只认 `tool_xxx` / `xxx_tools` 两种命名，
     而模型会直接拿工具名当标签。实测见过：
 
-        <adb><action>probe_start</action><cmd>echo ...</cmd></adb>
+         <adb><action>logcat_start</action><tag>AudioFlinger</tag></adb>
 
     它连"采集已经开始"都一起说了，但工具**压根没执行** —— 用户看到的是一段
     XML 加一句假汇报。旧的正则一条都不匹配，于是这段既没被解析、也没被识别成
     残留标记，原样当回答发了出去。
+
+    示例原写作 `<action>probe_start</action>`。probe 已并入 `handoff.capture`、
+    不进 enum，拿它当示例等于教模型去调一个不存在的 action；换成 enum 里的
+    `logcat_start`，同一个教训照旧成立。
     """
     names = sorted({str(n) for n in (known or ()) if str(n)}, key=len, reverse=True)
     if not names:
@@ -889,11 +1023,12 @@ def _markup_start_re(known):
 
 
 def _flat_tag_args(text: str, name: str) -> dict:
-    """解析 `<adb_action>probe_start</adb_action><adb_cmd>…</adb_cmd>` 这种**平铺**写法。
+    """解析 `<adb_action>logcat_start</adb_action><adb_tag>…</adb_tag>` 这种**平铺**写法。
 
     这是模型的第三种变形（前两种是 `<invoke name="x">` 和 `<adb>…</adb>` 嵌套）：
     它不嵌套，而是给每个参数套一个 `工具名_参数名` 的标签，全排在正文里。
     实测整段连"采集已经启动"一起说了，工具压根没执行。
+    （`adb_action` 的示例值原来写 probe_start —— 它已不在 enum 里，换成 logcat_start）
     """
     pat = re.compile(r"<" + re.escape(name) + r"_(\w+)>(.*?)</"
                      + re.escape(name) + r"_\1\s*>", re.S | re.I)
@@ -1105,6 +1240,7 @@ def parse_text_tool_calls(text: str, known=None) -> list:
     low = text.lower()
     if ("DSML" not in text and "<invoke" not in low and "<tool" not in low
             and "<parameters" not in low and "dsml" not in low
+            and "<result" not in low
             and not _has_tool_tag(low, known)
             and not any(("<" + str(n).lower() + "_") in low
                         for n in (known or ()))):
@@ -1119,11 +1255,48 @@ def parse_text_tool_calls(text: str, known=None) -> list:
         args = {}
         for pm in _PARAM_RE.finditer(m.group(2)):
             args[pm.group(1).strip()] = pm.group(2).strip()
+        # 块里明明有内容、却一个 <parameter> 都没解析出来：说明这次正文兜底只认
+        # 出了工具名，参数写在别的写法里。以前照样 append 一条 arguments="{}"，
+        # 执行器看到的就是「模型忘了传参数」，白驳回一次 —— finish_stage 的
+        # 「conclusion 不能为空」就是这么来的，模型正文里其实写了结论。
+        # 宁可这条不算数（交给后面几条兜底分支，或走「没调工具 → 追问」），
+        # 也不要造一条畸形的空参数调用。块里真没内容才算合法的零参调用。
+        if not args and m.group(2).strip():
+            continue
         calls.append({
             "id": f"txt_{uuid.uuid4().hex[:10]}",
             "name": name,
             "arguments": json.dumps(_canon_args(name, args), ensure_ascii=False),
         })
+
+    # <result><name>工具名</name><arguments><parameter name="x">v</parameter>
+    # </arguments></result> —— 外壳名字叫 result，内容是「一次调用」。
+    # 参数复用 _PARAM_RE（要求和 invoke 一样的 parameter name= 写法）。
+    if not calls:
+        for m in _RESULT_BLOCK_RE.finditer(norm):
+            inner = m.group(1)
+            mn = _RESULT_NAME_RE.search(inner)
+            if not mn:
+                continue
+            name = _canon_tool_name(mn.group(1).strip(), known)
+            if not name:
+                continue
+            args = {}
+            for pm in _PARAM_RE.finditer(inner):
+                args[pm.group(1).strip()] = pm.group(2).strip()
+            # 跟 _INVOKE_RE 那层同一个守卫：参数块里明明有内容、却一个
+            # <parameter name=> 都没解出来，说明写法不在这条正则的射程内。
+            # 这时候宁可这条不算数（交给后面几层兜底 / 走「没调工具就追问」），
+            # 也别造一条 arguments={} 的畸形调用 —— 执行器只会回一句
+            # 「conclusion 不能为空」，白烧一轮。
+            ab = _RESULT_ARGS_RE.search(inner)
+            if not args and ab and ab.group(1).strip():
+                continue
+            calls.append({
+                "id": f"txt_{uuid.uuid4().hex[:10]}",
+                "name": name,
+                "arguments": json.dumps(_canon_args(name, args), ensure_ascii=False),
+            })
 
     # 兜底：模型自创的单工具块（<tool_search>…</tool_search> 等）。
     # 只要块里能解析出有效工具名就收，避免模型没走标准格式时整轮作废。
@@ -1133,7 +1306,7 @@ def parse_text_tool_calls(text: str, known=None) -> list:
             if call:
                 calls.append(call)
 
-    # 最后一层：`<adb><action>probe_start</action>…</adb>` —— 标签名就是工具名
+    # 最后一层：`<adb><action>logcat_start</action>…</adb>` —— 标签名就是工具名
     if not calls:
         pat = _tool_tag_re(known)
         if pat is not None:
@@ -1164,13 +1337,15 @@ def strip_text_tool_calls(text: str, known=None) -> str:
         return ""
     low = text.lower()
     if ("DSML" not in text and "<invoke" not in low and "<tool" not in low
-            and "<parameters" not in low and not _has_tool_tag(low, known)):
+            and "<parameters" not in low and "<result" not in low
+            and not _has_tool_tag(low, known)):
         return text.strip()
     norm = _normalize_markup(text)
     before = norm
     norm = _WRAP_RE.sub("", norm)
     norm = _INVOKE_RE.sub("", norm)
     norm = _TOOL_BLOCK_RE.sub("", norm)   # 单工具块也要剥掉
+    norm = _RESULT_BLOCK_RE.sub("", norm)  # <result><name>…</name>…</result>
     pat = _tool_tag_re(known)             # `<adb>…</adb>` 这种
     if pat is not None:
         norm = pat.sub("", norm)
@@ -1212,7 +1387,9 @@ def _residual_markup_text(text: str) -> bool:
     if not text:
         return False
     return bool(re.search(
-        r"<\|*\s*DSML|<invokes?\b|<parameters?\b|<tool[_-]?\w+\b|</tool",
+        r"<\|*\s*DSML|<invokes?\b|<parameters?\b|<tool[_-]?\w+\b|</tool"
+        # <result> 必须紧跟 <name> 才算 —— 正文里单独提一句 <result> 不该被砍
+        r"|<result\b[^>]*>\s*<name\b",
         text, re.I))
 
 
@@ -2254,7 +2431,8 @@ def _audit(content, changed_files, cwd) -> dict:
 
 
 def _render_card(summary, tools, files, vcs=None, audit=None,
-                 total_calls=None, cancelled=False, reason="stop") -> str:
+                 total_calls=None, cancelled=False, reason="stop",
+                 reason_text="") -> str:
     """按三段渲染最终回复：工具调用 / 改动文件 / 总结。
 
     「改动文件」以**版本库**的答案为准（`git status` / `svn status`，含用户自己
@@ -2267,6 +2445,9 @@ def _render_card(summary, tools, files, vcs=None, audit=None,
     cancelled=True 是**被停止**的那一版：表头写「已停止（未完成）」，末尾是
     「停止前」而不是「总结」，也**不画核验**——没有交付物，核验栏只会是一句空话。
     但工具调用和改动文件照列：用户按下停止时最想知道的就是"它已经改了什么"。
+
+    reason_text 是被中断的**原因**（上游异常原文 / 上下文超限的说明），只取前
+    120 字铺在表头下面。以前卡片只有「已中断」四个字，用户只能问"是不是 bug"。
     """
     pairs = _count_tools(tools)
     files = [str(f) for f in (files or []) if str(f).strip()]
@@ -2288,6 +2469,9 @@ def _render_card(summary, tools, files, vcs=None, audit=None,
     tail_word = "中断前" if reason == "error" else "停止前"
     if cancelled:
         lines = ["**%s**（未完成，工具调用 %d 次）" % (stop_word, total)]
+        _rt = str(reason_text or "").strip().replace("\n", " ")
+        if _rt:
+            lines.append("原因：%s" % (_rt[:120] + ("…" if len(_rt) > 120 else "")))
     else:
         lines = ["**工具调用**（%d 次）" % total]
     lines += ["- `%s` × %d" % (n, c) for n, c in pairs] or ["（没有调用工具）"]
@@ -2344,11 +2528,19 @@ def _render_card(summary, tools, files, vcs=None, audit=None,
     return "\n".join(lines)
 
 
-#: 只读工具：同一批里全是它们时才并发。
-#: 写文件、跑命令必须串行 —— 几个 edit_file 打同一个文件、几个 gradle 抢一把
-#: 锁，并发只会把结果搞乱。
-#: 只读工具名单：整批都是这些时并发执行，省掉串行等待。
-#: 
+#: 只读工具名单。批内并发不再按「整批全只读」判，改成按**文件粒度**判冲突
+#: （见 `_task_resources` / `_res_conflict`）：读 A 和读 B 并行、写 A 和读 B
+#: 并行，只有「同一个文件被任一方写」才拆到两组。
+#:
+#: 这份名单现在还管两件事：① `_exec_with_timeout` 只给它们套超时；
+#: ② `_task_resources` 认它们是纯读。名单里没有的**不会**自动并行 ——
+#: 命令类（`run_command` / `run_read`）单独走 `_SHELL_TOOLS` 那一档按 cwd 判，
+#: 其余一律当独占。
+#:
+#: 只读工具里还有一类是**按目录整树读**的（见 `_DIR_READ_TOOLS`）：它们的读集
+#: 覆盖整棵子树，所以 `search_text(C:\a)` 和 `edit_file(C:\a\x.txt)` 必须串行，
+#: 否则会读到改了一半的内容。
+#:
 #: 这里漏一个的后果是「少并发、不变错」，所以宁可列全 —— 之前只列了 4 个，
 #: find_files / diff_text / image / list_dir 之外的只读工具全被挤到串行；
 #: 一次查 5 个文件就要等 5 个来回。
@@ -2356,6 +2548,196 @@ READ_ONLY_TOOLS = (
     "list_dir", "read_file", "search_text", "locate_symbol",
     "find_files", "diff_text", "image", "todo",
 )
+
+#: 只读工具里**按目录整树读**的那几个：它们的 `path` 是目录，读集要覆盖整棵
+#: 子树，这样「读 C:\a」才会和「写 C:\a\x.txt」判成冲突。其余只读工具
+#: （`read_file` / `diff_text` / `image`）针对单个文件，精确比路径就够。
+#:
+#: `list_dir` 实际只列一层，按整树判属**过度串行** —— 有意接受：宁可少并行，
+#: 换「不会读到写了一半的目录」这个确定性。
+_DIR_READ_TOOLS = ("list_dir", "search_text", "find_files", "locate_symbol")
+
+#: 从参数里取路径的字段名。所有文件类工具都用 `path`（见 agent_actions 的
+#: schema），`search_text` / `diff_text` 允许逗号分隔多路径。
+_PATH_KEYS = ("path",)
+
+#: 一次批内并发的线程上限。
+_BATCH_WORKERS = 10
+
+
+def _norm_path(p) -> str:
+    """把路径归一成可比较的键：解开 `..`、反斜杠、大小写、软链。
+
+    做的是「判断两个工具是不是在碰同一个文件」，不是真要打开它 —— 所以
+    文件不存在也不影响（`realpath` 对不存在的路径照样归一）。`ssh://` 开头的
+    是远程路径，本机 `realpath` 会把它当成相对路径搞乱，只做大小写归一。
+    """
+    s = str(p or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("ssh://"):
+        return os.path.normcase(s.replace("\\", "/")).rstrip("/")
+    try:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(s)))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(s))
+
+
+def _task_paths(args, is_dir: bool = False) -> set:
+    """从工具参数里取出它要碰的路径集合（逗号分隔的多路径会拆开）。
+
+    每项是 `(归一后的路径, 是否按整棵子树算)`。目录级读工具传 `is_dir=True`，
+    它的读集就覆盖整个子树；写工具和单文件读一律 `False`。
+    """
+    out = set()
+    for k in _PATH_KEYS:
+        v = (args or {}).get(k)
+        if not isinstance(v, str):
+            continue
+        for part in v.split(","):
+            n = _norm_path(part)
+            if n:
+                out.add((n, is_dir))
+    return out
+
+
+def _inside(p: str, root: str) -> bool:
+    r"""`p` 是不是 `root` 本身、或 `root` 子树里的路径（纯字符串前缀判断）。
+
+    `root` 先削掉尾部分隔符，否则 `C:\a\` + `\` 会拼成 `C:\a\\` 判不进；盘根
+    `C:\` 削完是 `C:`，再拼回 `C:\` 正好。三种分隔符都试 —— 本机是 `os.sep`，
+    `ssh://` 路径统一成 `/`。
+    """
+    r = str(root or "").rstrip("/\\")
+    if not r:
+        return False
+    if p == r:
+        return True
+    return any(p.startswith(r + sep) for sep in (os.sep, "/", "\\"))
+
+
+def _overlap(x, y) -> bool:
+    """两个资源项 `(路径, 是否目录)` 会不会碰到同一块地方。
+
+    文件 vs 文件：必须同一路径；任一方是目录：双向判子树包含。目录读与目录读
+    之间不走这个比较（`_res_conflict` 只拿写集去比读集），两个 `search_text`
+    查不同目录照样并行。
+    """
+    px, dx = x
+    py, dy = y
+    if px == py:
+        return True
+    if dx and _inside(py, px):
+        return True
+    if dy and _inside(px, py):
+        return True
+    return False
+
+
+#: 命令类工具：它们不针对某个文件，针对**一个目录**（cwd）。并发规则用 cwd
+#: 当「写集」—— 同 cwd 串行、不同 cwd 并行，直接复用 `_res_conflict`，
+#: 不引入新概念。`run_read` 是 `run_command` 的壳（见 agent_actions 的
+#: `_t_run_read`），里子完全一样，两者必须一视同仁。
+_SHELL_TOOLS = ("run_command", "run_read")
+
+
+def _shell_resources(args, mode: str = "", cwd: str = ""):
+    """命令类工具的资源：`(独占, 读集, 写集={(cwd, True)})`。
+
+    cwd 当**目录根**进写集 —— 它的子树全算被占，所以「`run_command` 在 C:\\a
+    跑」会和「`search_text(C:\\a\\b)`」「写 `C:\\a\\x`」都判成冲突。父 cwd 与
+    子 cwd 也因此串行（比只比精确路径保守，但命令到底会动哪些子路径猜不出来）。
+
+    退回独占的两种情况（都不猜它安全）：
+      · **真会弹确认卡** —— 两条需确认的命令并发 = 两张卡同时往 SSE 写，
+        同一条 wfile 会把事件撕成半截 JSON（`agent_actions._ask_confirm`）。
+        模式级全权（`no_confirm_of`）时不弹卡，就能并发。
+      · **走远程** —— `_rmt_run` 走 paramiko 连接、自有状态，不是线程安全的。
+        cwd 带 `ssh://`，或会话本身就在远程工作区，都算远程。
+
+    cwd 为空时用 `.` 当键：同一轮里两条没写 cwd 的命令默认落在同一个目录，
+    应该串行。
+    """
+    acwd = str((args or {}).get("cwd") or "")
+    if acwd.lower().startswith("ssh://") or (cwd and ssh_workspace.is_remote(cwd)):
+        return True, frozenset(), frozenset()
+    try:
+        level, _why = agent_tools.classify_command(str((args or {}).get("cmd") or ""))
+    except Exception:
+        return True, frozenset(), frozenset()
+    if level == "ask":
+        try:
+            auto = agent_modes.no_confirm_of(mode)
+        except Exception:
+            auto = False
+        if not auto:
+            return True, frozenset(), frozenset()
+    return False, frozenset(), frozenset({(_norm_path(acwd) or ".", True)})
+
+
+def _task_resources(name: str, args, mode: str = "", cwd: str = ""):
+    """算出一次工具调用占用的资源：`(独占, 读集合, 写集合)`。
+
+    四个档位：
+      · 写工具（`edit_file` / `write_file`）→ 写集合 = 它的 path；
+      · 只读工具 → 读集合 = 它的 path（`todo` 之类没有路径，空集）。其中
+        `_DIR_READ_TOOLS` 里那几个（`list_dir` / `search_text` / `find_files` /
+        `locate_symbol`）的 path 是**目录**，读集按整棵子树算，所以会和「写它
+        子文件」判成冲突；
+      · 命令类（`run_command` / `run_read`）→ 写集合 = 它的 cwd **当目录根**，
+        规则见 `_shell_resources`（同 cwd 串行 / 跨 cwd 并行 / 需确认或远程独占）；
+      · **其余一律独占** —— `adb` / `win` / `svn` / 插件 / MCP 各有各的全局
+        状态或外部设备、`ask_user` / `handoff` / `finish_stage` 直接往 SSE
+        写事件（同一条 wfile 并发写会撕成半截 JSON，见 agent_actions.py:4310、
+        4737）。名单外的工具宁可串行，也不猜它安全。
+    """
+    if name in _WRITE_TOOLS:
+        return False, frozenset(), frozenset(_task_paths(args))
+    if name in READ_ONLY_TOOLS:
+        return False, frozenset(_task_paths(args, name in _DIR_READ_TOOLS)), frozenset()
+    if name in _SHELL_TOOLS:
+        return _shell_resources(args, mode, cwd)
+    return True, frozenset(), frozenset()
+
+
+def _res_conflict(a, b) -> bool:
+    """两次调用能不能同时跑。
+
+    写集和「读集 ∪ 写集」有任何重叠就不行 —— 写 A + 读 A、写 A + 写 A 都串行；
+    读读、读不同文件、写不同文件都能并行。目录按整棵子树比，所以
+    `search_text(C:\\a)` 会和 `edit_file(C:\\a\\x.txt)` 冲突。
+    """
+    for res in (a, b):
+        if res[0]:
+            return True
+    _, ra, wa = a
+    _, rb, wb = b
+    return (any(_overlap(x, y) for x in wa for y in (rb | wb))
+            or any(_overlap(x, y) for x in wb for y in ra))
+
+
+def _group_by_resources(items: list, mode: str = "", cwd: str = "") -> list:
+    """贪心分组：能塞进已有组就塞，塞不进就新开一组。
+
+    `mode` / `cwd` 只透传给 `_task_resources`，用来判命令类工具是不是要退回
+    独占（模式级全权免确认、会话在远程）。
+
+    返回组的列表 —— **组间顺序执行、组内并行**。顺序保留原调用顺序，所以
+    回填（按 plan 原序）和界面上的展示顺序都不变。
+    """
+    groups, res = [], []
+    for p in items:
+        r = _task_resources(p["call"]["name"], p.get("args") or {}, mode, cwd)
+        for i, g in enumerate(res):
+            if not any(_res_conflict(r, o) for o in g):
+                g.append(r)
+                groups[i].append(p)
+                break
+        else:
+            res.append([r])
+            groups.append([p])
+    return groups
+
 
 #: 只读工具单次执行的超时（秒），可用 `agent_config.json` 的 `tool_timeout` 覆盖。
 #:
@@ -2599,6 +2981,21 @@ MIN_USEFUL_CHARS = 40
 #: 被措辞问题把额度吃光，等于最该它出场时它已经下班了。
 MAX_EXTRA_ROUNDS = 6
 
+#: 「征求许可」退回的硬上限，**不参与 no_brake 豁免**。
+#:
+#: 永久模式（no_brake）下 `_spend_extra` 永远批，而它同时把 ask_user 从工具表
+#: 里剔掉了（modes/yolo.json 的 drop_tools）—— 模型要是改用正文问「要我去查吗？」，
+#: 守卫会一直退回，它又没工具可用，于是无限全量请求打下去。别的守卫就算没上限
+#: 也有尽头（空转会被 MIN_USEFUL_CHARS 判掉），只有这一条是自己喂自己。
+#: 3 次够它改口：实测第一次退回就改的多，退到第三次还没改口，再退也是同一个结果。
+#:
+#: 永久模式放宽到 `MAX_PERMIT_RETRY_BRAKELESS`：用户要的是「别自己停」，
+#: 前四次退回就收尾会被当成 bug（上一轮就是这么被报的）。但**仍然留上限** ——
+#: 这一条是唯一「自己喂自己」的守卫，取消计数等于给了它一个无限循环的入口，
+#: 那不是「不停」而是「卡死」，比停下来更糟。
+MAX_PERMIT_RETRY = 3
+MAX_PERMIT_RETRY_BRAKELESS = 12
+
 #: 交付核对退回的次数上限，单独记账（`stats["delivery_retry"]`）。
 #:
 #: 2 次是实测上限：p60 那轮退过一次仍坚持同一个不存在的路径，退第二次
@@ -2765,15 +3162,24 @@ def _delivery_events(stats, trace_items, text, card=None) -> list:
     return out
 
 
-def _cancel_summary(changed_files) -> str:
-    """被停止的那一轮，**存进历史**的那句（不是卡片）。
+def _cancel_summary(changed_files, reason="stop", reason_text="") -> str:
+    """被中断的那一轮，**存进历史**的那句（不是卡片）。
 
     以前存的是模型最后流出来的那句旁白（"先核对一下这个 so……"），看起来像结论，
     其实什么都没交付。现在明确写"未完成"，外加框架记录的真实改动 —— 下一轮
     模型看到这句话就知道上一轮是被打断的，不会把半句话当依据。
+
+    reason 必须区分**是谁打断的**：`stop` 是用户按了按钮，`error` 是上游异常 /
+    上下文超预算。两者以前共用「（已停止，未完成）」这一句，用户看到的就是
+    「我根本没点停止，怎么会有个停止」—— 同一句话在两种场景下说，等于给
+    自己造了个假现场。`error` 还把原因抄进来，事后翻会话就知道是超时还是 400。
     """
     files = [str(f) for f in (changed_files or []) if str(f).strip()]
-    lines = ["（已停止，未完成）"]
+    _err = str(reason or "stop") == "error"
+    lines = ["（已中断，未完成）" if _err else "（已停止，未完成）"]
+    _rt = str(reason_text or "").strip().replace("\n", " ")
+    if _err and _rt:
+        lines.append("中断原因：%s" % (_rt[:160] + ("…" if len(_rt) > 160 else "")))
     if files:
         more = "…" if len(files) > 3 else ""
         lines.append("本轮已改动 %d 个文件：%s%s"
@@ -2801,7 +3207,8 @@ def _audit_and_vcs(body, changed_files, cwd) -> tuple:
 
 def _deliver(flow, content, stats, changed_files, cwd, trace_items,
              started, feed=None,
-             cancelled=False, reason="stop", carry=None) -> tuple:
+             cancelled=False, reason="stop", carry=None, no_brake=False,
+             reason_text="") -> tuple:
     """③ 交付：**唯一出口**。
 
     返回 `(events, done, body)`：`done=False` 表示核对没过、已经把问题喂回
@@ -2851,11 +3258,12 @@ def _deliver(flow, content, stats, changed_files, cwd, trace_items,
     if cancelled:
         if flow != TURN_TASK and not changed_files and not used:
             return (_delivery_events(stats, trace_items, body), True,
-                    _cancel_summary(changed_files))
+                    _cancel_summary(changed_files, reason, reason_text))
         card_text = _render_card(body, used, changed_files, vcs=None, audit=None,
                                  total_calls=calls_total,
-                                 cancelled=True, reason=reason)
-        summary = _cancel_summary(changed_files)
+                                 cancelled=True, reason=reason,
+                                 reason_text=reason_text)
+        summary = _cancel_summary(changed_files, reason, reason_text)
         return (_delivery_events(
                     stats, trace_items, card_text,
                     card={"tools": [[n, c] for n, c in _count_tools(used)],
@@ -2881,7 +3289,9 @@ def _deliver(flow, content, stats, changed_files, cwd, trace_items,
     problems = list(audit["problems"])
 
     retries = int(stats.get("delivery_retry") or 0)
-    if problems and retries < MAX_DELIVERY_RETRY:
+    # no_brake（永久模式）：不退额度，核对不过就一直退回重跑，直到模型自己改对
+    # 或者用户点停止。它会一直烧上游调用，是用户显式要的行为，别当 bug 修。
+    if problems and (no_brake or retries < MAX_DELIVERY_RETRY):
         # 退回额度独立记账（不走 MAX_EXTRA_ROUNDS）。原先还按"同一指纹出现几次"
         # 提前放行，但额度只有两次，同一种错误要反复出现才轮到那条分支 ——
         # 到不了，那套计数（problem_kinds / same_kind_giveup / delivery_forgave）
@@ -2926,7 +3336,8 @@ def _deliver(flow, content, stats, changed_files, cwd, trace_items,
 def stream_agent(messages: list, cfg: dict, tools, executor,
                  cancel=None, on_error=None, cwd: str = "", mode: str = "",
                  seed_files=None, inbox=None,
-                 carry=None, handoff=None, notes=None):
+                 carry=None, handoff=None, notes=None,
+                 mode_id: str = ""):
     """agent 循环：模型可以反复调用工具，直到给出最终回答。
 
     产出事件：
@@ -2975,8 +3386,17 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                为什么每步都取而不是只取一次：用户很可能在后面第几步才点
                「完成」，那一下必须能立刻被下一步看到，否则「人做完 AI 接着
                跑」就断在最后一步。
+    mode_id —— 当前**智能体（模式）**的 id（`standard` / `yolo` 这类），用来读
+               模式级开关。和上面的 `mode` 不是一回事：`mode` 是本轮的流程档位
+               （"chat" / 空串），这里要的是模式 id。不给 = 不认任何模式级豁免，
+               行为和以前完全一致。
     """
     working = [dict(m) for m in messages]
+
+    #: 这个模式是否不作停（`no_brake`，见 agent_modes 的字段表）。三道刹车都在
+    #: 这里读一次：同一调用连续失败计数、空转额外轮次额度、交付核对退回。
+    #: **用户点停止不在这三道里** —— cancel 照样每步都查。
+    no_brake = agent_modes.no_brake_of(mode_id)
 
     # tools 既可以是 schema 列表，也可以是「每步现取」的 callable。
     # 多步流程走的是后者：阶段推进时上层会换掉 ctx["stage"]，工具表跟着换，
@@ -3012,14 +3432,16 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         return names
 
     _cur_tools = _tools_now()
-    if not _cur_tools and tools_error:
-        # 空表 + 有错 = 配置坏了。这时候继续跑只会得到"模型写 DSML 文本、
-        # 一个工具都没执行"的假回答，不如立刻把原因交出去。
+    if not _cur_tools:
+        # 空表就是故障，不要求同时有异常：filter_schemas 裁完一个不剩会
+        # 退回原表，所以「0 个工具」只可能是配置校验失败 / 白名单没命中。
+        # 放过去 = 请求不带 tools = 模型写 DSML 文本或直接说「我没有工具」，
+        # 整轮静默失效。这句话必须交出去，不能降级成空表继续跑。
         yield {"type": "error",
-               "message": "工具表加载失败，本轮无法调用任何工具：" + tools_error}
+               "message": "工具表加载失败，本轮无法调用任何工具："
+                          + (tools_error or "工具表为空（配置校验没命中任何工具）")}
         return
-    if _cur_tools:
-        _inject_agent_hint(working)
+    _inject_agent_hint(working)
     known_names = _names_of(_cur_tools)
 
     stats = {
@@ -3027,6 +3449,10 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         "cache_hit": 0, "cache_miss": 0, "cache_write": 0,
         "reasoning_tokens": 0, "credit": 0.0,
         "rounds": 0, "tool_calls": 0,
+        #: 一批工具里的调用数 / 分成几组。**组数 < 调用数才是真并行** ——
+        #: 只记「一轮发了几个 tool_calls」不够：同样 3 个调用如果都写同一个
+        #: 文件，仍会被拆成 3 组串行跑。两个数一起看才判断得出。
+        "batches": 0, "groups": 0, "max_batch": 0,
     }
     trace_items = []          # 工具轨迹（按信息密度筛选后随 final 交出去）
     failures: dict = {}       # 调用指纹 -> 失败次数
@@ -3066,22 +3492,34 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
 
     def _apply_inbox(msgs) -> None:
         for t in msgs:
-            working.append({"role": "user", "content":
-                "【用户中途补充 · 立即生效】\n" + t +
-                "\n（这是用户在你这轮还在跑的时候插进来的话，优先级高于原任务书："
-                "与它冲突的地方以它为准。不用回头确认，接着往下做，"
-                "并把你因此改了什么在下一步里体现出来。）"})
+            # 形态而非措辞（2026-xx 改）：以前发 role=user + 一大段「不是重开
+            # 任务、做完的不用重做」的解释，但上游只看 role —— user 就等于
+            # 「用户发来一条新需求」，模型照样把已查实的结论推翻重查。改成
+            # assistant(tool_calls)+tool 后它读作**工具返回**（与 ask_user
+            # 同构），只作用于下一步、不动已完成的部分，解释性文字不再需要。
+            working.extend(_event_pair("inbox", str(t)))
             stats["inbox"] = int(stats.get("inbox") or 0) + 1
+            # 这里故意存**字符串**而不是 dict：没有 key，就不参与下面 dup 指纹
+            # 判重（插话本来就不该被"重复调用"挡掉）。代价是 trace_items 变成
+            # str / dict 混存 —— 任何按 dict 遍历它的地方都必须先 isinstance，
+            # 漏一处就是 AttributeError 把整轮打死（'str' object has no
+            # attribute 'get'），用户看到的是"插完话这轮就停了，还报错"。
             trace_items.append("用户中途插话：" + _one_line(t)[:80])
     #: 本轮真正写成功的文件（有序去重）。回答末尾那份「本次修改的文件」
     #: 由它生成，而不是靠模型自觉写 —— 见 _with_changed_files。
     #: 多步流程会把它前面几步的成果作为 `seed_files` 递进来：交付那一步
     #: 一个文件都不写，卡片却要报「这一轮一共改了哪些」。
     changed_files: list = [str(f) for f in (seed_files or []) if str(f or "").strip()]
-    #: 本轮模型的思考增量（reasoning_content）。只给界面看，**不进 content、
-    #: 不进历史、不发上游** —— 它的作用就是让用户看到"结论是怎么来的"。
-    #: 太长时只留尾部：思考中间那截通常是在试错，结论前的推理才有用。
+    #: 本轮模型的思考增量（reasoning_content）。给界面看，同时**要回传给上游**：
+    #: 上游进 thinking 模式后，请求里任一 assistant 消息缺 `reasoning_content`
+    #: 就整轮 400（`The reasoning_content in the thinking mode must be passed
+    #: back to the API`）。太长时只留尾部：思考中间那截通常是在试错，
+    #: 结论前的推理才有用。
     reasoning_text = ""
+    #: 最近一次上游调用的思考**原文**（不裁剪），即回传给上游的那一份。
+    #: 和 reasoning_text 分开：那个是界面展示，会被裁到 `_REASONING_KEEP`；
+    #: 回传的必须和上游发来的一模一样，否则下一轮照样可能被判非法。
+    round_reasoning = ""
     started = time.time()
 
     #: ① 分类：**网页端一律任务模式**（2026-10-22 改）。
@@ -3103,9 +3541,14 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
     extra_kinds: dict = {}
 
     def _spend_extra(kind: str) -> bool:
-        """申请一次额外请求的额度；用完返回 False。"""
+        """申请一次额外请求的额度；用完返回 False。
+
+        no_brake（永久模式）下**永远批**，但仍然计数：stats 里的
+        extra_rounds / extra_kinds 是排查「这一轮为什么跑了这么久」的唯一线索，
+        不限量不等于不记账。
+        """
         nonlocal extra_rounds
-        if extra_rounds >= MAX_EXTRA_ROUNDS:
+        if extra_rounds >= MAX_EXTRA_ROUNDS and not no_brake:
             return False
         extra_rounds += 1
         extra_kinds[kind] = extra_kinds.get(kind, 0) + 1
@@ -3140,7 +3583,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
     def _feed_delivery(problems) -> None:
         """交付核对没过：把**具体差额**作为一条新输入喂回去，然后重跑循环体。"""
         nonlocal content
-        working.append({"role": "assistant", "content": content or ""})
+        working.append(_assistant_msg(content, round_reasoning))
         working.append({"role": "user", "content":
             "【系统提示】交付前的核对没通过：\n- "
             + "\n- ".join(str(p) for p in problems) +
@@ -3168,6 +3611,17 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         if stopped():
             stats["elapsed_ms"] = int((time.time() - started) * 1000)
             stats["cancelled"] = True
+            # 这条路径以前**一条日志都没有**：界面出现「已停止（未完成）」，
+            # 而 .ai/log 和 runtime.log 里什么都查不到。记下当时的阶段和量，
+            # 跟 web_agent 那条 chat.cancel.set / chat.round.end 一起看就是完整链路。
+            try:
+                report("[stop] 循环顶检出停止：阶段=%s 轮次=%s 工具=%s 已改文件=%s"
+                       % (str(stats.get("stage") or ""),
+                          int(stats.get("rounds") or 0),
+                          int(stats.get("tool_calls") or 0),
+                          len(changed_files or ())), "stop")
+            except Exception:
+                pass
             # 停止也走交付出口，留一张「已停止」卡片：用户按下停止时最想知道的是
             # "它已经改了什么"。以前这里只 yield 一句 cancelled，落盘的是模型最后
             # 流出的半句旁白（p60 第 25 轮就是 19 轮 31 次工具调用，最后只存了
@@ -3178,7 +3632,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 cancelled=True, carry=carry)
             for ev in evs:
                 yield ev
-            yield {"type": "cancelled"}
+            yield {"type": "cancelled", "reason": "stop"}
             return
 
         # 用户在这期间插的话：挂到这一步请求的前面。
@@ -3209,6 +3663,16 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
 
         # 每步重取：阶段推进后工具表要跟着换（callable 现取才拿得到新的）
         _cur_tools = _tools_now()
+        if not _cur_tools:
+            # 循环内取表失败必须当场喊停 —— 和入口那处同一个理由（见
+            # _tools_now 的注释）：空表等于这一轮不带 tools 发请求，模型的
+            # 反应是把调用写进正文 / 直接宣称「我没有工具」。实测
+            # （ui/s1.json 的 apply 步）它据此写下「这一轮的工具表里只有
+            # finish_stage，只能交棒」，然后空转到下一阶段。
+            yield {"type": "error",
+                   "message": "工具表加载失败，本轮无法继续："
+                              + (tools_error or "工具表为空（配置校验没命中任何工具）")}
+            return
         known_names = _names_of(_cur_tools)
 
         # 发请求前给上下文称重：旧图全换占位、逼近上限时折叠旧的长结果。
@@ -3230,29 +3694,47 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         if _budget["saved_text_chars"]:
             stats["folded_result_chars"] = (stats.get("folded_result_chars") or 0) \
                 + _budget["saved_text_chars"]
+        if _budget["dropped_chars"]:
+            # 丢过最旧的历史：单独记账，排查「它怎么忘了我刚才说的」时看这里
+            stats["dropped_context_chars"] = \
+                (stats.get("dropped_context_chars") or 0) + _budget["dropped_chars"]
         stats["context_estimate"] = _budget["used"]
-        if _budget["used"] > _budget["limit"]:
+        if _budget["used"] > _budget["budget"]:
             # 压到底还是装不下：宁可现在说清楚，也不要发出去挨一个 400 ——
             # 那样界面只剩「已中断」，用户完全不知道自己该做什么。
+            # 上面已经做过紧急裁剪，走到这里说明连「需求 + 最近几步」都塞不进
+            # 窗口了，再丢就不是「失忆」而是「没有任务可做」，只能停。
+            # 两个数都要给：上游是按「窗口 = messages + 输出预留」算的，
+            # 只说「上限 100 万」用户会以为还能再塞 30 万。
             _msg = (
-                "上下文已经到约 %d token，超过模型上限 %d，再发出去也只会被上游拒绝。\n"
-                "已经自动省掉旧图片、折叠了旧的长工具结果，还是装不下 —— "
+                "上下文已经到约 %d token，超过可用预算 %d"
+                "（模型窗口 %d，本轮输出了预留 %d），再发出去只会被上游拒绝。\n"
+                "已经自动省掉旧图片、折叠了旧的长工具结果%s —— "
                 "多半是这一轮的排查记录太长了。\n"
                 "下一步：点「压缩上下文」（把前面几轮压成摘要），或者开一个新会话接着查。"
-                % (_budget["used"], _budget["limit"]))
+                % (_budget["used"], _budget["budget"], _budget["limit"],
+                   output_limit(cfg),
+                   "、丢掉了最旧的一部分历史" if _budget["dropped_chars"] else ""))
             report(_msg, "context")
             stats["elapsed_ms"] = int((time.time() - started) * 1000)
+            # 中断原因一并落进 stats（会被持久化进会话文件）：卡片上看得见一行，
+            # 事后回查会话也还有原文，不用再靠猜"那一次到底是超时还是 400"。
+            stats["abort_reason"] = _msg[:300]
             _evs, _d, _b = _deliver(
                 flow, content, stats, changed_files, cwd, trace_items,
                 started,
-                cancelled=True, reason="error", carry=carry)
+                cancelled=True, reason="error", carry=carry,
+                reason_text=_msg)
             for _ev in _evs:
                 yield _ev
-            yield {"type": "error", "message": _msg}
+            # reason 让上层能分辨「自己断的」和「用户停的」：两者都会产出一张
+            # 「未完成」卡片，混成一个字段就没法在界面上说清是谁干的。
+            yield {"type": "error", "message": _msg, "reason": "context"}
             return
 
         content = ""
         calls = []
+        round_reasoning = ""    # 本轮的思考原文：下面 done 分支里填
         truncated = False       # 本轮被 max_tokens 截断，需要续写
         # 本轮上游报了 finish_reason=length。和 truncated 分开记：truncated
         # 只覆盖「纯文本没说完、要自动续写」，而带 tool_calls 的截断不续写
@@ -3264,10 +3746,12 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         try:
             for kind, payload in _stream_once_visible(working, cfg, _cur_tools,
                                                       should_stop=stopped,
-                                                      known=known_names):
+                                                      known=known_names,
+                                                      no_brake=no_brake):
                 if kind == "reasoning":
-                    # 模型的思考过程：推给界面单独一块（不进 content、不进历史），
-                    # 同时攒一份给界面文件 —— 刷新后还能看这一轮是怎么想的。
+                    # 模型的思考过程：推给界面单独一块（不进 content —— 上游要求
+                    # 它待在 reasoning_content 字段里），同时攒一份给界面文件，
+                    # 刷新后还能看这一轮是怎么想的。
                     reasoning_text += payload
                     if len(reasoning_text) > _REASONING_KEEP:
                         reasoning_text = reasoning_text[-_REASONING_KEEP:]
@@ -3284,6 +3768,9 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 else:
                     content = payload["content"]
                     calls = payload["tool_calls"]
+                    # 思考原文：回传上游用（见 _assistant_msg）。裁剪过的
+                    # reasoning_text 不能拿来顶替，见它的注释。
+                    round_reasoning = payload.get("reasoning") or ""
                     _accumulate(stats, payload.get("usage"))
                     # length 不区分有没有 tool_calls：模型是在某个字符串参数
                     # 中间被切断的（长自由文本参数首当其冲），这一轮照样带
@@ -3300,7 +3787,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                     if (payload.get("finish_reason") == "length" and not calls
                             and _spend_extra("continuation")):
                         stats["continued_length"] = stats.get("continued_length", 0) + 1
-                        working.append({"role": "assistant", "content": content or ""})
+                        working.append(_assistant_msg(content, round_reasoning))
                         working.append({"role": "user", "content":
                             "【系统】你上一条回复因长度限制被截断在半句。"
                             "从截断处直接继续，不要重复已说过的内容，不要重新开头。"})
@@ -3325,7 +3812,31 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
             report(msg, "upstream")
+            # 永久模式：上游抖动 / 网关排队不该让整轮结束 —— 用户要的是「别自己停」。
+            # 回到循环顶部重开一次请求（而不是就地 sleep 循环：循环顶部的
+            # 上下文称重、插话、人工作业状态同步都要重新走一遍）。
+            #
+            # 三重上限，任何一条到头就真的交出去报错：
+            #   · MAX_UPSTREAM_RECOVER 次（不吃 no_brake，见常量注释）；
+            #   · 用户点停止（stopped 在循环顶部与 _post_stream 里都查）。
+            # 非永久模式：行为完全不变，立刻按「已中断」交付并报错。
+            if no_brake and not stopped():
+                _rec = int(stats.get("upstream_recover") or 0)
+                if _rec < MAX_UPSTREAM_RECOVER:
+                    stats["upstream_recover"] = _rec + 1
+                    # 退避期间仍然响应「停止」：这里不能用 `_wait_or_cancel`，
+                    # 它命中停止是**抛异常**，而在 except 块里抛出会越过主循环
+                    # 直接冒到调用方（那里没有「已停止」出口）。改成轮询后
+                    # `continue` —— 回到循环顶部，由标准出口收拾。
+                    _end = time.time() + UPSTREAM_RETRY_BASE * (_rec + 1)
+                    while time.time() < _end and not stopped():
+                        time.sleep(min(_SSE_POLL_SEC, 0.5))
+                    continue
             stats["elapsed_ms"] = int((time.time() - started) * 1000)
+            # 原因落在 stats 里（stats 事件会被前端写进会话文件），卡片上也铺一行。
+            # 以前这个 msg 只经 report() 推给前端回调，既不进 stats 也不进会话，
+            # 事后翻遍 .ai 也查不出那一轮是超时、400 还是网络断。
+            stats["abort_reason"] = msg[:300]
             # 已经进了任务流程（或跑过工具 / 改过文件）：先按「已中断」交付一张
             # 卡片，再报错。否则改了哪些文件、停在哪一步，历史里一个字都不留 ——
             # 用户重发一次还得重新猜。纯聊天出错才退回原来的"只报错"。
@@ -3333,12 +3844,13 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 evs, _d, _b = _deliver(
                     flow, content, stats, changed_files, cwd, trace_items,
                     started,
-                    cancelled=True, reason="error", carry=carry)
+                    cancelled=True, reason="error", carry=carry,
+                    reason_text=msg)
                 for ev in evs:
                     yield ev
             else:
                 yield {"type": "stats", "stats": stats}
-            yield {"type": "error", "message": msg}
+            yield {"type": "error", "message": msg, "reason": "error"}
             return
 
         if truncated:
@@ -3379,7 +3891,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                     if _spend_extra("residual_markup"):
                         stats["residual_markup_retry"] = int(
                             stats.get("residual_markup_retry") or 0) + 1
-                        working.append({"role": "assistant", "content": content or ""})
+                        working.append(_assistant_msg(content, round_reasoning))
                         working.append({"role": "user", "content":
                             "【系统提示】你刚才把工具调用写成了正文里的标记文本，但没有解析成功。"
                             "请改用标准的 function calling（tools 字段里的工具名）重新发起调用，"
@@ -3402,9 +3914,15 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 # 一遍「去」才算数。只读操作本来不需要点头，把话退回去让它做完。
                 # 三种毛病（许可 / 工具后走神 / 空转）分别记账，但共用
                 # MAX_EXTRA_ROUNDS 一份额度 —— 以前各给各的，叠起来没上界。
-                if (_asks_permission(content) and _spend_extra("permit")):
+                # 另外压一道 MAX_PERMIT_RETRY：永久模式里 _spend_extra 恒真，
+                # 而 ask_user 又已被 drop_tools 摘掉，模型改用正文问就会无限退回。
+                _permit_cap = (MAX_PERMIT_RETRY_BRAKELESS if no_brake
+                               else MAX_PERMIT_RETRY)
+                _permit_n = int(stats.get("permit_followup") or 0)
+                if (_asks_permission(content) and _permit_n < _permit_cap
+                        and _spend_extra("permit")):
                     stats["permit_followup"] = stats.get("permit_followup", 0) + 1
-                    working.append({"role": "assistant", "content": content or ""})
+                    working.append(_assistant_msg(content, round_reasoning))
                     working.append({"role": "user", "content":
                         "【系统提示】你在征求许可，但这件事你自己就能做。"
                         "只读操作（读文件 / 搜代码 / 列目录 / 看日志 / 查状态 / "
@@ -3442,7 +3960,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                     # 工具刚跑完，模型却停在一句开场白上。这时「请继续」太软 ——
                     # 它手里明明有结果，只是没往下走。直接把结果摆出来，要求二选一。
                     stats["tool_followup"] = stats.get("tool_followup", 0) + 1
-                    working.append({"role": "assistant", "content": content or ""})
+                    working.append(_assistant_msg(content, round_reasoning))
                     working.append({"role": "user", "content":
                         "【系统提示】上面的工具已经执行完毕，结果就在那条 tool 消息里。"
                         "你现在只回了一句「我先…/我来…」这类开场白，任务并没有结束。"
@@ -3459,7 +3977,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                     _names = sorted(known_names)
                     _tool_line = ("现在可用的工具是：" + "、".join(_names)
                                   + "。请立刻从中选一个发起调用。") if _names else ""
-                    working.append({"role": "assistant", "content": content or ""})
+                    working.append(_assistant_msg(content, round_reasoning))
                     working.append({"role": "user", "content":
                         "【系统提示】你上一条回复只有一句话就停了，既没有调用工具，"
                         "也没有给出结论。" + _tool_line +
@@ -3471,13 +3989,23 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                     continue
                 # 用户在这期间插了话：先吸收再结算。交付是这一轮的唯一出口，
                 # 在出口处吞掉用户刚说的话，用户只会觉得「我说了它没理」。
+                #
+                # **这里绝不能作废 content**：走到这一格说明模型已经把这一轮跑完、
+                # 答案都写出来了，只是还没来得及交付。以前照抄循环体顶部那套
+                # （content="" + reset_text）等于把刚写完的整段话丢掉重跑 ——
+                # 前端收到 reset_text 直接清空正文，用户看到的就是「一插话回答
+                # 整段消失、从头开始」，实测被报成「插入会停掉会话」。
+                # 正确做法：把已完成的回答当作 assistant 消息留在 working 里
+                # （它写完的内容 + 它跑过的工具都保住），再挂上插话继续跑，
+                # 让模型在已有结论的基础上补一句即可。
                 _said = _drain_inbox()
                 if _said:
+                    if (content or "").strip():
+                        working.append(_assistant_msg(content, round_reasoning))
+                        content = ""
                     _apply_inbox(_said)
                     for _t in _said:
                         yield {"type": "inbox", "text": _t}
-                    content = ""
-                    yield {"type": "reset_text", "text": ""}
                     continue
 
                 # ---- ③ 交付（唯一出口）----
@@ -3504,7 +4032,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 evs, done, _body = _deliver(
                     flow, content, stats, changed_files, cwd,
                     trace_items, started,
-                    feed=_feed_delivery, carry=carry)
+                    feed=_feed_delivery, carry=carry, no_brake=no_brake)
                 # 顺序：**先**把 _deliver 带出来的事件发完（校验 → 卡片），
                 # **最后**才点「交付」。前端 stages 是按到达顺序追加的，
                 # 一旦 deliver 抢在 verify 前面，任务台就画成
@@ -3526,6 +4054,9 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         working.append({
             "role": "assistant",
             "content": content or "",
+            # 思考原文必须跟着这条带 tool_calls 的 assistant 一起回传：
+            # 它就是"这一批调用为什么这么发"的那段推理，缺了下一轮直接 400。
+            **({"reasoning_content": round_reasoning} if round_reasoning else {}),
             "tool_calls": [
                 {"id": c["id"], "type": "function",
                  "function": {"name": c["name"], "arguments": c["arguments"]}}
@@ -3534,7 +4065,8 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         })
 
         # ---- 1. 先把这一批调用报给前端、解析参数、决定谁该跑 ----
-        seen = {it.get("key") for it in trace_items if it.get("key")}
+        seen = {it.get("key") for it in trace_items
+                if isinstance(it, dict) and it.get("key")}
         plan = []
         for c in calls:
             stats["tool_calls"] += 1
@@ -3554,15 +4086,27 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 # 然后连着重试烧掉三轮。
                 cut = len_cut or _looks_cut(raw_args, e)
                 if cut:
-                    hint = (f"工具 {c['name']} 的参数在输出长度限制处被"
-                            "截断了（finish_reason=length），**不是**格式写错。")
+                    # 文案必须带上「当前模型」和「生效上限」这两个事实：
+                    # 上限是按模型名精确匹配 model_output 的，换个模型（比如切到
+                    # 自定义端点的 deepseek-flash）没登记就静默回落到 8192，
+                    # 而用户以为自己配的是 393216 —— 只说「被截断」根本看不出
+                    # 是配置没命中，实测就被追问过「我明明配了 39 万」。
+                    _why = ("finish_reason=length" if len_cut
+                            else "上游未报 length，按参数尾部被切断判定")
+                    _lim = output_limit(cfg)
+                    _model = str(cfg.get("model") or "?")
+                    hint = (f"工具 {c['name']} 的参数在输出长度限制处被截断了"
+                            f"（{_why}），**不是**格式写错。当前模型 {_model}，"
+                            f"生效输出上限 {_lim} tokens"
+                            f"（model_output 没登记这个模型时回落到 {DEFAULT_MAX_OUTPUT}）。")
                     if c["name"] == "finish_stage":
                         hint += ("把 conclusion 压到 400 字以内再交棒，"
                                  "细节写进 md 文件后引用路径。")
                     else:
                         hint += "把长参数（正文 / 大段代码）先写进文件，参数里只留路径。"
                     result = {"ok": False,
-                              "summary": f"工具参数因输出长度限制被截断：{e}",
+                              "summary": (f"工具参数因输出长度限制被截断"
+                                          f"（{_model} / {_lim} tokens）：{e}"),
                               "content": hint + "原始内容：" + raw_args[:300]}
                 else:
                     result = {"ok": False, "summary": f"参数解析失败：{e}",
@@ -3579,7 +4123,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
             key = c["name"] + "\x00" + json.dumps(args, sort_keys=True, ensure_ascii=False)
             dup = key in seen
             seen.add(key)
-            if failures.get(key, 0) >= MAX_SAME_FAILURE:
+            if failures.get(key, 0) >= MAX_SAME_FAILURE and not no_brake:
                 plan.append({"call": c, "kind": "blocked", "key": key, "dup": dup,
                              "brief": brief,
                              "result": _blocked_result(c["name"], brief)})
@@ -3587,7 +4131,16 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 plan.append({"call": c, "kind": "run", "key": key, "dup": dup,
                              "brief": brief, "args": args})
 
-        # ---- 2. 执行：整批都只读就并发，否则按顺序（写操作不能并发）----
+        # ---- 2. 执行：按文件资源分组，组间串行、组内并行 ----
+        #
+        # 并发判据从「整批全只读」放宽到「同一个文件不被同时写」：
+        # 写 A + 读 B 可以同跑，写 A + 写 B 也行（不同文件），但写 A + 写 A、
+        # 写 A + 读 A 必须分到两组。命令类（run_command / run_read）按 cwd 判：
+        # 同 cwd 串行、跨 cwd 并行，真会弹确认卡或走远程时才退回独占（见
+        # `_shell_resources`）。其余独占类工具（adb / win / svn / 插件 / MCP /
+        # ask_user / handoff / finish_stage …）自己一组 —— 它们要么有全局
+        # 状态或外部设备，要么往 SSE 里写事件（同一条 wfile 并发写会把事件
+        # 撕成半截 JSON，见 agent_actions.py:4310、4737）。
         #
         # 取消点：以前 stopped() 全循环只在上面的 `while True` 顶部看一次，
         # 而一批工具可能是 4 个 search_text 并发跑满几十秒 —— 用户点了停止，
@@ -3595,47 +4148,51 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         # 才退出。这里把检查点下沉到**每个工具开跑之前**：正在跑的 C 层调用
         # 中断不了（没法插进去），但还没开始的绝不该再起。
         runnable = [p for p in plan if p["kind"] == "run"]
-        parallel = (len(runnable) > 1
-                    and all(p["call"]["name"] in READ_ONLY_TOOLS for p in runnable))
-        if parallel:
+        _groups = _group_by_resources(runnable, mode, cwd)
+        # 一批 ≥2 个调用才谈得上并行；组数 < 调用数说明真的并发了。
+        if len(runnable) > 1:
+            stats["batches"] = int(stats.get("batches") or 0) + 1
+            stats["groups"] = int(stats.get("groups") or 0) + len(_groups)
+            stats["max_batch"] = max(int(stats.get("max_batch") or 0),
+                                     len(runnable))
+        for group in _groups:
             go = []
-            for p in runnable:
+            for p in group:
                 if stopped():
                     p["result"] = _stopped_result()
                 else:
                     go.append(p)
-            if go:      # 全被停止时不起线程池（max_workers 不能是 0）
-                with ThreadPoolExecutor(max_workers=min(4, len(go))) as pool:
-                    # 一律走 _exec_with_timeout：只读工具自带超时兜底（见那里
-                    # 的注释），写工具它内部直接透传给 _safe_exec 不套超时。
-                    futures = [pool.submit(_exec_with_timeout, executor,
-                                           p["call"]["name"], p["args"], report,
-                                           cfg)
-                               for p in go]
-                    for p, fut in zip(go, futures):
-                        # fut.result() 自己也会抛：Future 被取消、或者线程里
-                        # 冒出越过 _safe_exec 的 BaseException（例如插件在
-                        # 线程启动阶段 sys.exit）。不包的话，一次异常掀掉
-                        # 整批并发，其余工具的结果全丢 —— 它们明明跑完了。
-                        # 这里仍然不传 timeout：等的是「_exec_with_timeout 有
-                        # 了结论」，而它自己最多耗 TOOL_TIMEOUT 就返回，
-                        # 不会无限等下去。
-                        try:
-                            p["result"] = fut.result()
-                        except KeyboardInterrupt:
-                            raise
-                        except BaseException as e:
-                            msg = f"{type(e).__name__}: {e}"
-                            p["result"] = {
-                                "ok": False, "summary": msg,
-                                "content": f"工具执行异常：{msg}"}
-        else:
-            for p in runnable:
-                if stopped():
-                    p["result"] = _stopped_result()
-                    continue
+            if not go:          # 这一组全被停止
+                continue
+            if len(go) == 1:    # 单任务不值得起线程池
+                p = go[0]
                 p["result"] = _exec_with_timeout(executor, p["call"]["name"],
                                                  p["args"], report, cfg)
+                continue
+            with ThreadPoolExecutor(max_workers=min(_BATCH_WORKERS, len(go))) as pool:
+                # 一律走 _exec_with_timeout：只读工具自带超时兜底（见那里
+                # 的注释），写工具它内部直接透传给 _safe_exec 不套超时。
+                futures = [pool.submit(_exec_with_timeout, executor,
+                                       p["call"]["name"], p["args"], report,
+                                       cfg)
+                           for p in go]
+                for p, fut in zip(go, futures):
+                    # fut.result() 自己也会抛：Future 被取消、或者线程里
+                    # 冒出越过 _safe_exec 的 BaseException（例如插件在
+                    # 线程启动阶段 sys.exit）。不包的话，一次异常掀掉
+                    # 整批并发，其余工具的结果全丢 —— 它们明明跑完了。
+                    # 这里仍然不传 timeout：等的是「_exec_with_timeout 有
+                    # 了结论」，而它自己最多耗 TOOL_TIMEOUT 就返回，
+                    # 不会无限等下去。
+                    try:
+                        p["result"] = fut.result()
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException as e:
+                        msg = f"{type(e).__name__}: {e}"
+                        p["result"] = {
+                            "ok": False, "summary": msg,
+                            "content": f"工具执行异常：{msg}"}
 
         # ---- 3. 按原顺序回填：working / 轨迹 / 失败计数 / 事件 ----
         for p in plan:
@@ -3736,29 +4293,29 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         # 两遍，进度条卡在"第 2/4 步"，用户看到的是"交棒了还在第一步"）。
         # 交棒是确定性事实，不该再让模型用一次请求去"确认"它：直接按 chat
         # 的出口形状收尾（stats → trace → final），正文取它这一轮说的话。
+        _stop_now = False
         if handoff is not None:
             try:
-                _handed = bool(handoff())
+                _stop_now = bool(handoff())
             except Exception as _e:      # 判据出错不能把整轮打掉
-                _handed = False
                 if on_error is not None:
                     try:
                         on_error("交棒判据出错：" + f"{type(_e).__name__}: {_e}",
                                  "flow")
                     except Exception:
                         pass
-            if _handed:
-                stats["flow"] = TURN_CHAT if mode == TURN_CHAT else TURN_TASK
-                stats["elapsed_ms"] = int((time.time() - started) * 1000)
-                # 正文要过 _strip_dsml_artifacts：`_deliver` 里 `body` 就是这么
-                # 清的（见那里 2657 行）。以前这里直接用原始 content，模型这轮
-                # 若带出 `<|DSML|invoke …>` 之类残渣就会原样发给前端 —— 中间步
-                # 没人细看正文，chat 的最后一步却是用户读的交付正文，藏不住。
-                for ev in _delivery_events(
-                        stats, trace_items,
-                        _strip_dsml_artifacts((content or "").strip())):
-                    yield ev
-                return
+        if _stop_now:
+            stats["flow"] = TURN_CHAT if mode == TURN_CHAT else TURN_TASK
+            stats["elapsed_ms"] = int((time.time() - started) * 1000)
+            # 正文要过 _strip_dsml_artifacts：`_deliver` 里 `body` 就是这么
+            # 清的（见那里 2657 行）。以前这里直接用原始 content，模型这轮
+            # 若带出 `<|DSML|invoke …>` 之类残渣就会原样发给前端 —— 中间步
+            # 没人细看正文，chat 的最后一步却是用户读的交付正文，藏不住。
+            for ev in _delivery_events(
+                    stats, trace_items,
+                    _strip_dsml_artifacts((content or "").strip())):
+                yield ev
+            return
 
 
 
@@ -3766,17 +4323,28 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
 # token 估算
 # ---------------------------------------------------------------------------
 
-#: 代码块里大致 2.5 字符 1 token（缩进、短标识符、括号都比英文散文"贵"）
-CODE_CHARS_PER_TOKEN = 2.5
+#: 代码块里大致 2.2 字符 1 token（缩进、短标识符、括号都比英文散文"贵"）
+#:
+#: 校准依据（2026-11-16 实测）：gp `ui/s1.json` idx 187 的 `context_estimate`
+#: 是 56.6 万，同一轮上游真实 `prompt_tokens` 是 69.5 万 = **0.81**，本地估算
+#: 整体偏低 19%。原来 3.5 / 2.5 是「别把预算算太紧」的保守值，方向反了 ——
+#: 低估 → 裁剪判据不触发 → 每轮全量重发 → 反而更贵（20.5% cache miss）。
+#: 按实测往回校到 2.9 / 2.2（加权约 +19%），宁可略高：略高只会早裁一点，
+#: 略低会整轮 400。
+CODE_CHARS_PER_TOKEN = 2.2
 
 #: 围栏代码块；末尾那个 ``` 允许缺失（流式截断时常见）
 _CODE_FENCE_RE = re.compile(r"```.*?(?:```|$)", re.S)
 
 
 def _prose_tokens(text: str) -> int:
-    """散文 / 中文：中文 1 字 1 token，英文与符号 3.5 字符 1 token。"""
+    """散文 / 中文：中文 1 字 1 token，英文与符号 2.9 字符 1 token。
+
+    分母从 3.5 收到 2.9 见 `CODE_CHARS_PER_TOKEN` 的校准依据：标点、路径、
+    中英混排的 JSON 都比纯英文散文"贵"，按 3.5 算会低估近两成。
+    """
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return int(cjk + (len(text) - cjk) / 3.5) + 1
+    return int(cjk + (len(text) - cjk) / 2.9) + 1
 
 
 def _code_tokens(text: str) -> int:
@@ -3836,6 +4404,22 @@ def estimate_messages(messages) -> int:
         content = m.get("content")
         total += estimate_tokens(_content_text(content))
         total += estimate_tokens(str(m.get("trace") or ""))
+        # 思考原文也要算：它每轮都要**原样回传**（上游硬要求，不能删不能截），
+        # 体积又最大，漏算就等着吃 `400 prompt is too long`。
+        total += estimate_tokens(str(m.get("reasoning_content") or ""))
+        # 工具调用的**参数**也要算，而且必须算 —— `edit_file` 的 old_str/new_str、
+        # `write_file` 的整篇正文、`run_command` 的长命令全都存在 `arguments` 里，
+        # 一条就是几千到几十万字符，而且 `_shrink_old_results` 折不到它
+        # （它只折 role=tool 的 content），会一直躺在历史里。
+        #
+        # 漏算的代价实测过（2026-11-16）：s1.json 里 65 轮那条，
+        # `context_estimate` 15.5 万，而同轮真实 `prompt_tokens` 平均 22.3 万
+        # = **0.70**，越长的会话偏得越多 —— 估算够不到 budget，裁剪永不触发。
+        # 按代码密度算（JSON 参数几乎全是 ASCII 标点，比英文散文"贵"）。
+        for _c in (m.get("tool_calls") or []):
+            if isinstance(_c, dict):
+                total += _code_tokens(str(_c.get("name") or ""))
+                total += _code_tokens(str(_c.get("arguments") or ""))
         if isinstance(content, list):
             total += IMAGE_TOKEN_ESTIMATE * sum(
                 1 for p in content
@@ -4002,35 +4586,159 @@ def _shrink_old_results(working: list, tail: int = 4, cap: int = 3000) -> int:
     return saved
 
 
+def _blocks(messages: list) -> list:
+    """把消息切成「不可拆的块」：assistant(tool_calls) 和它的 tool 结果同生共死。
+
+    上游要求 `assistant.tool_calls` 与随后的 `role=tool` 一一配对，少一条直接
+    400。所以丢弃历史时只能整块丢，不能只删中间某一条。
+    """
+    out = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        m = messages[i]
+        ids = set()
+        if isinstance(m, dict):
+            for c in (m.get("tool_calls") or []):
+                cid = str((c or {}).get("id") or "")
+                if cid:
+                    ids.add(cid)
+        block = [i]
+        if ids:
+            j = i + 1
+            while j < n and isinstance(messages[j], dict) \
+                    and messages[j].get("role") == "tool" \
+                    and str(messages[j].get("tool_call_id") or "") in ids:
+                block.append(j)
+                j += 1
+        out.append(block)
+        i = block[-1] + 1
+    return out
+
+
+#: 紧急裁剪时保留了哪些东西的说明，插在原始需求后面。
+_TRIM_NOTE = ("（更早的一部分中间过程因为上下文超限已被丢弃。文件路径、行号、"
+              "命令输出这类细节如果需要，请重新用工具核对一遍。）")
+
+
+def _trim_oldest(working: list, limit: int, keep_tail: int = 6) -> int:
+    """紧急裁剪：从最旧的历史开始整块丢，直到估算值降回 `limit` 之内。
+
+    `limit` 由调用方给，**通常不是 budget 本身，而是 budget 的 65%**
+    （见 `_context_budget` 的调用处）：一次裁够，后面几轮涨几万都不用再动，
+    缓存前缀才稳得住；裁到「刚好不超」会每轮都动一次 messages 头部，
+    整段前缀缓存反复作废。
+
+    只在「永久模式 + 压到底还超限」这一格用（见 `_context_budget` 的
+    `no_brake`）。丢的是已经发生过的过程记录，模型会短暂失忆；代价比
+    「整轮被上游 400 掐断」小得多 —— 后者连已经做完的活都保不住。
+
+    保留：第 1 块（原始需求）+ 最近 `keep_tail` 块。返回丢掉的字符数。
+    """
+    before = estimate_messages(working)
+    if before <= limit:
+        return 0
+    blocks = _blocks(working)
+    if len(blocks) <= 2:
+        return 0                     # 只有「需求 + 当前这一步」，没东西可丢
+    tail_n = min(keep_tail, len(blocks) - 1)
+    middle = blocks[1:len(blocks) - tail_n] if tail_n else blocks[1:]
+    drop = set()
+    cand = working
+    for b in middle:                 # 从最旧开始丢
+        drop.update(b)
+        cand = [m for i, m in enumerate(working) if i not in drop]
+        if estimate_messages(cand) <= limit:
+            break
+    if not drop:
+        return 0
+    # 丢过东西就往原始需求后面挂一句说明：否则模型会以为「我根本没搜过」，
+    # 把已经查实的结论重新查一遍，白烧一整圈。
+    if len(cand) > 1 and isinstance(cand[0], dict) \
+            and cand[0].get("role") == "user":
+        # 判重：这条说明已经挂过就别再挂第二条。它紧跟在原始需求后面，
+        # 反复裁剪时会被留下来，不判重就会攒成好几条一模一样的话 ——
+        # 既占 token，又让模型以为"丢过好几次"。
+        _prev = cand[1] if isinstance(cand[1], dict) else {}
+        if _prev.get("content") != _TRIM_NOTE:
+            cand = cand[:1] + [{"role": "user", "content": _TRIM_NOTE}] + cand[1:]
+    working[:] = cand
+    return before - estimate_messages(working)
+
+
+def _assistant_msg(content: str, reasoning: str = "") -> dict:
+    """组装一条要回给上游的 assistant 消息。
+
+    `reasoning_content` 必须原样带回去：上游进了 thinking 模式后，请求里
+    任一 assistant 缺它就整轮 400（`The reasoning_content in the thinking
+    mode must be passed back to the API`）——「想看思考过程」反过来把整轮请求
+    弄死，不能接受。没有思考（模型没进 thinking / 网关不返回）就不加这个字段，
+    免得给不认它的网关塞一个空串。
+    """
+    msg = {"role": "assistant", "content": content or ""}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    return msg
+
+
 def _context_budget(working: list, cfg: dict,
                     keep_turns: int = KEEP_IMAGE_TURNS) -> dict:
     """发请求前给上下文称重，能压就压。
 
-    返回 `{used, limit, saved_image_chars, saved_text_chars}`。
+    返回 `{used, limit, budget, saved_image_chars, saved_text_chars, dropped_chars}`：
+    `limit` 是模型窗口，`budget` 是**扣掉输出预留后**真正能放 messages 的量，
+    一切「要不要压 / 要不要丢」都按 `budget` 判，`limit` 只用于报错文案。
 
     keep_turns 用来区分「这批图还没给模型看过」（传 1）和「都已经看过了」
     （用默认值 0）：前者一张都不能换，后者一张都不留。
+
+    **思考原文一个字都不动**：thinking 模式下上游要求每一轮的
+    `reasoning_content` 完整回传，删一条 / 截一句都整轮 400（见
+    `_assistant_msg`）。所以常规手段（换图占位、折叠旧结果）压完仍然超限时，
+    改为**整块丢最旧的历史** —— 丢的是「当年的过程」而不是「当前的结论」，
+    而且 `_blocks` 按 tool_call 配对整块丢，不会把一次调用和它的结果拆开。
 
     为什么必须在**发之前**做这件事：上游对超长请求只回一句
     `400 prompt is too long`，那一轮就白跑了 —— 用户看到的是「已中断」，
     还可能连带一张「未完成」卡片。本地先量一次，成本是几毫秒。
     """
     limit = context_limit(cfg)
+    # **可用预算要扣掉本次请求的输出预留**：上游校验的是 messages +
+    # max_tokens ≤ 窗口，不是 messages ≤ 窗口。不扣就会出「只超了 87 token
+    # 整轮报废」这种事 —— 1M 窗口 + 384K 输出时，messages 攒到 61.5 万本地
+    # 还认为只用了 61%，实际已经 100 万+，一次都没折叠就发出去了。
+    #
+    # 下限 `limit // 4`：输出预留配得离谱（等于甚至大于窗口）时，别把预算
+    # 压成负数 —— 那种模型本来就发不出去，留 1/4 让它至少能跑一轮。
+    budget = max(limit - output_limit(cfg), limit // 4)
     used = estimate_messages(working)
-    saved_img = 0
-    saved_txt = 0
     # 图片无论超没超都沉淀：它是唯一「看一次就作废」的东西，
     # 留在历史里每轮都要重新付一次全价。
     saved_img = _settle_images(working, turns=keep_turns)
     if saved_img:
         used = estimate_messages(working)
-    if used > limit * 0.9:
+    saved_txt = 0
+    if used > budget * 0.9:
         saved_txt = _shrink_old_results(working)
         if saved_txt:
             used = estimate_messages(working)
-    return {"used": used, "limit": limit,
-            "saved_image_chars": saved_img, "saved_text_chars": saved_txt}
-
+    dropped = 0
+    if used > budget:
+        # 裁到 budget 的 65%，**不是**刚好卡在 budget 下面。
+        #
+        # 裁到「刚好不超」的话，下一轮涨几万又超，再裁一块 —— 每轮都动
+        # messages 靠前的位置，整段前缀缓存全作废。gp 实测：这种裁法下
+        # cache_miss 20.5%，而另一条从不触发裁剪的会话只有 0.4%（差 50 倍）。
+        # 「一次裁够、后面几轮都不用再动」缓存才稳得住。
+        #
+        # 0.65 是下限：再往下压，模型会在长任务中途丢掉早先的结论，
+        # 表现成「反复重查同一个东西」，省下的 token 又吐回去。
+        dropped = _trim_oldest(working, int(budget * 0.65))
+        if dropped:
+            used = estimate_messages(working)
+    return {"used": used, "limit": limit, "budget": budget,
+            "saved_image_chars": saved_img, "saved_text_chars": saved_txt,
+            "dropped_chars": dropped}
 
 
 # ---------------------------------------------------------------------------
@@ -4076,6 +4784,12 @@ def _merge_into(prev: dict, item: dict) -> None:
     b = str(item.get("trace") or "")
     if a or b:
         prev["trace"] = (a + "\n\n" + b) if a and b else (a or b)
+    # 思考原文：两条 assistant 合并成一条时也要接上，否则运行期 append 出来的
+    # 那条带 reasoning_content、载入后又变回缺字段，下一轮就 400。
+    a = str(prev.get("reasoning_content") or "")
+    b = str(item.get("reasoning_content") or "")
+    if a or b:
+        prev["reasoning_content"] = (a + "\n\n" + b) if a and b else (a or b)
     # 每轮用量：合并后两轮的数字必须都在，否则统计行只报最后一轮
     if isinstance(prev.get("stats"), dict) or isinstance(item.get("stats"), dict):
         prev["stats"] = _merge_stats(prev.get("stats"), item.get("stats"))
@@ -4086,7 +4800,8 @@ def _merge_into(prev: dict, item: dict) -> None:
         prev["card"] = (ca + "\n\n" + cb) if ca and cb else (ca or cb)
     # images 等附件：合并成列表，不要静默丢掉
     for key, val in item.items():
-        if key in ("role", "content", "trace", "stats", "card"):
+        if key in ("role", "content", "trace", "stats", "card",
+                   "reasoning_content"):
             continue
         if key not in prev:
             prev[key] = val
@@ -4130,10 +4845,18 @@ def _model_msg(m: dict) -> dict:
     ui_hidden 也要留：压缩摘要那条在界面上不显示，但模型必须读它。
     """
     out = {"role": m.get("role"), "content": m.get("content")}
+    # reasoning_content 必须落盘：它下一轮要回传上游，缺了整轮 400。
+    # 和 ui 那份 `reasoning` 不是一回事 —— 那个是裁剪过的展示文本。
+    if m.get("reasoning_content"):
+        out["reasoning_content"] = m["reasoning_content"]
     if m.get("trace"):
         out["trace"] = m["trace"]
     if m.get("ui_hidden"):
         out["ui_hidden"] = True
+    # kind 必须落盘：载入时 merge_adjacent 靠它决定"这条不许和用户的话合并"，
+    # 界面也靠它把回执画成灰字事件。丢了就会在重启后被并进用户消息里。
+    if m.get("kind"):
+        out["kind"] = m["kind"]
     return out
 
 
@@ -4168,7 +4891,9 @@ def merge_adjacent(history) -> list:
             if card:
                 item["content"] = body
                 item["card"] = card
-        if out and out[-1].get("role") == role:
+        # 带 kind 的（人工作业回执）不参与合并：规则同 Session.append。
+        if (out and out[-1].get("role") == role
+                and not item.get("kind") and not out[-1].get("kind")):
             _merge_into(out[-1], item)
             continue
         out.append(item)
@@ -4240,7 +4965,10 @@ _TITLE_EMPTY = "新会话"
 _TITLE_AUTO_RE = re.compile(r"^会话\s*\d*$")
 #: 这些前缀是框架注入的旁白（不是用户主动说的话），不能拿来当会话名，
 #: 否则左栏会一整排都是「【系统…」。
-_TITLE_SKIP_PREFIX = ("【系统", "【用户中途补充")
+#:
+#: 「人工作业回执」是 `_handoff_resume_text` 拼的那条续跑触发消息，用户没说过
+#: 这句话；漏了它对勾完人工作业就把会话名改成「【人工作业回执】你派…」。
+_TITLE_SKIP_PREFIX = ("【系统", "【用户中途补充", "【人工作业回执")
 
 #: 框架拼在用户消息**前面**的占位块（附件 / 编辑器选区 / 目录 / 图片 / 提示语）。
 #:
@@ -4261,7 +4989,8 @@ _TITLE_JUNK_RE = re.compile(
 #: 存盘里已经被写坏的会话名（早期直接拿 content 开头取名，于是名字是
 #: 「[本轮附带 1 张…」）。被 `_TITLE_MAX` 截断过以后没有收尾的 `]`，上面
 #: 那个精确正则匹配不上，所以判断「名字脏不脏」单用这个宽松的头部探测。
-_TITLE_JUNK_HEAD_RE = re.compile(r"^\s*(?:\[本轮附带|<file\b|<dir\b|上面只记了路径)")
+_TITLE_JUNK_HEAD_RE = re.compile(
+    r"^\s*(?:\[本轮附带|<file\b|<dir\b|上面只记了路径|【人工作业回执|【系统|【用户中途补充)")
 
 
 def _strip_title_junk(text: str) -> str:
@@ -4328,6 +5057,14 @@ class Session:
 
         self.created = time.time()
         self.updated = self.created
+        #: **用户最后一次点发送**的时刻（秒）。任务台的左列表只按它排序。
+        #:
+        #: 为什么不能直接用 `updated`：那个值在 append 里无差别刷新，模型回复
+        #: 落库（assistant 也走 append）会把它变成"回复结束的时刻"，于是列表
+        #: 在用户根本没说话的时候自己往上跳。用户要的规则只有一句 —— **只有点
+        #: 发送才记时间**，所以单独记一份，只有 role == "user" 才推进。
+        #: 0 表示这个会话还从没被用户发送过（新建的空会话），排序时当最旧。
+        self.sent = 0.0
         self.history: list = []          # [{"role": "user"/"assistant", "content": str}]
         #: **只给界面**的那份历史，独立落盘到 `sessions/ui/<sid>.json`。
         #:
@@ -4367,7 +5104,8 @@ class Session:
 
     def append(self, role: str, content: str, trace: str = "",
                stats: dict | None = None, card: str = "",
-               segs: list | None = None, reasoning: str = "") -> None:
+               segs: list | None = None, reasoning: str = "",
+               reasoning_content: str = "", kind: str = "") -> None:
         """追加一条消息：`history`（给模型）和 `ui`（给界面）各记一条。
 
         segs 是这一轮界面**真实渲染过的节点序列**（分段正文 + 每一步工具行），
@@ -4393,6 +5131,21 @@ class Session:
         一次，被中断或重试又 append 一次，成对关系彻底错乱）。
         合并规则：紧挨着同角色就把 content 用空行接上，trace 也接上。
 
+        `kind` 是**框架事件**标记（现在只有 "handoff"：人工作业回执）。带它的
+        条目和用户自己说的话不是一回事，所以三件事都不做：
+          · 不参与同角色合并 —— 否则回执会被接到用户上一句话后面，界面上一坨，
+            前端还分不出哪句是人说的；
+          · 不更新会话名（回执里全是「你派的那件活」，当名字毫无意义）；
+          · 不推进 `sent` —— 用户只是点了「完成」，并没有发消息，任务台列表
+            不该为它把项目跳到最前面。
+        它照样进 history（模型要知道人做完了），但正文只写事实：指令类的
+        话只在**那一轮**的请求里出现（见 build_payload 的 turn_text）。
+
+        `reasoning` 和 `reasoning_content` 是两回事，别混：
+          · `reasoning` 只进界面文件，且已裁到 `_REASONING_KEEP`（给用户看）；
+          · `reasoning_content` 进**模型历史**，下一轮要原样回传上游 ——
+            上游进 thinking 模式后缺它整轮 400，所以它必须落盘、必须合并保留。
+
         角色只认 user / assistant（2026-xx 修）：以前 append 不做任何校验，
         `system` / `tool` / `USER` / 空串都能塞进 history，然后被 build_payload
         原样发给上游 —— 一份请求里出现两个 system（真 system_prompt 一个、
@@ -4402,22 +5155,30 @@ class Session:
         role = str(role or "").strip().lower()
         if role not in ("user", "assistant"):
             raise ValueError("会话历史只接受 user / assistant，收到 %r" % (role,))
+        kind = str(kind or "").strip()
         with self.lock:
             last = self.history[-1] if self.history else None
-            merged = isinstance(last, dict) and last.get("role") == role
+            merged = (isinstance(last, dict) and last.get("role") == role
+                      and not kind and not last.get("kind"))
             if merged:
                 _merge_into(last, {"role": role, "content": content,
                                    **({"trace": trace} if trace else {}),
                                    **({"stats": dict(stats)} if stats else {}),
-                                   **({"card": card} if card else {})})
+                                   **({"card": card} if card else {}),
+                                   **({"reasoning_content": reasoning_content}
+                                      if reasoning_content else {})})
             else:
                 item = {"role": role, "content": content}
+                if kind:
+                    item["kind"] = kind
                 if trace:
                     item["trace"] = trace
                 if stats:
                     item["stats"] = dict(stats)
                 if card:
                     item["card"] = card
+                if reasoning_content:
+                    item["reasoning_content"] = reasoning_content
                 self.history.append(item)
             # 会话名跟着**最新一条用户消息**走。
             #
@@ -4425,21 +5186,27 @@ class Session:
             # 之后永不更新，任务台左栏一排会话 1/2/3 完全分不清谁是谁。
             # 只在 user 上改，assistant 一侧不动（模型的长回复当名字没意义）；
             # `_auto_title` 返回空串时保留原名，不会出现空白标题。
-            if role == "user" and self.title_auto:
+            if role == "user" and not kind and self.title_auto:
                 t = _auto_title(content)
                 if t:
                     self.title = t
             # 界面那份同步追加：两条流水必须一一对应（同角色一起合并）
             self._push_ui(role, content, card=card, stats=stats,
                           trace=trace, segs=segs, reasoning=reasoning,
-                          merge=merged)
+                          merge=merged, kind=kind)
             self._version += 1
             self.updated = time.time()
+            # 任务台排序只看这个：**只有用户点发送那一刻才推进**。
+            # assistant（模型回复、工具轮的中途落库）一律不动它 —— 否则
+            # 一轮回复结束列表就跳一次，用户什么都没做却看到项目在换位置。
+            if role == "user" and not kind:
+                self.sent = self.updated
             self.dirty = True
 
     def _push_ui(self, role: str, content: str, card: str = "",
                  stats=None, trace: str = "", segs=None,
-                 reasoning: str = "", merge: bool = False) -> None:
+                 reasoning: str = "", merge: bool = False,
+                 kind: str = "") -> None:
         """往界面流水里追加一条（只给界面，永不进模型上下文）。
 
         `segs` 是这一轮真实渲染过的节点序列
@@ -4449,6 +5216,9 @@ class Session:
         传不进来（老路径 / 非流式）就退回按 content+trace 渲染，和以前一样。
         """
         rec = {"role": role, "content": str(content or "")}
+        # 界面靠它分支渲染（"handoff" → 一行灰字事件，不占用户气泡）。见 append。
+        if kind:
+            rec["kind"] = str(kind)
         if card:
             rec["card"] = str(card)
         if stats:
@@ -4459,7 +5229,9 @@ class Session:
             rec["reasoning"] = str(reasoning)[-_REASONING_KEEP:]
         if segs:
             rec["segs"] = [dict(s) for s in segs if isinstance(s, dict)][-_UI_SEGS_MAX:]
-        if merge and self.ui and self.ui[-1].get("role") == role:
+        if (merge and not kind and self.ui
+                and self.ui[-1].get("role") == role
+                and not self.ui[-1].get("kind")):
             _merge_ui(self.ui[-1], rec)
         else:
             self.ui.append(rec)
@@ -4486,6 +5258,9 @@ class Session:
                 "title_auto": self.title_auto,
                 "created": self.created,
                 "updated": self.updated,
+                # 用户最后发送时刻：任务台左列表的唯一排序依据（见 __init__）。
+                # 必须落盘，否则重启后排序退回 updated，列表自己就乱了。
+                "sent": self.sent,
                 "history": [_model_msg(m) for m in self.history],
                 "compact_count": self.compact_count,
                 "compact_saved": self.compact_saved,
@@ -4503,6 +5278,10 @@ class Session:
         s = cls(str(data.get("id") or ""), str(data.get("title") or ""))
         s.created = float(data.get("created") or time.time())
         s.updated = float(data.get("updated") or s.created)
+        # 老会话（没有 sent 字段）用 updated 兜底一次，之后只由 user 的
+        # append 推进 —— 兜底而不是置 0，是为了升级后第一次打开列表不至于
+        # 把几十个会话全部压成"从没发送过"。
+        s.sent = float(data.get("sent") or s.updated)
         s.history = merge_adjacent(data.get("history") or [])
         # 会话名：老文件（没有 title_auto）一律按名字样式推断，推断成自动名的
         # 就用最后一条用户消息重算 —— 「会话 1/2/3」这类存盘里的历史名字，
@@ -4750,6 +5529,12 @@ class SessionStore:
         # 再自动建一个就是"删了又冒出来"。删到空之后 current() 只读不建，
         # 由前端点「＋ 新建会话」显式发起（那时 create 会把它清掉）。
         self.allow_empty = False
+        # 「最近用过这个工作区」的时刻（秒，**单调不减**）。任务台左列表用它
+        # 给工作区分组排位（见 37-detached.js 的 dtPaintList 的 score）。
+        # 为什么单独存一份：这个值不能由「组内会话 updated 的最大值」现算 ——
+        # 删掉最新那个会话就会让它回退，整组往下沉，而用户删会话只是在收拾
+        # 列表，不代表"我最近没来过这个项目"。所以它只增不减、落进索引。
+        self.seen = 0.0
 
     # ---- 载入 / 保存 ----
     def _read_session(self, sid: str) -> "Session | None":
@@ -4828,6 +5613,32 @@ class SessionStore:
             elif not self.active:
                 self.active = self.order[0]
 
+            # 排序基线：索引里有就用它（单调不减，删过会话也不会变小）；
+            # 老索引没有这个字段时用现有会话的最新时刻兜底 —— 升级那一刻
+            # 各工作区的相对位置保持原样，不会整体重排一遍。
+            seen = 0.0
+            try:
+                seen = float(data.get("seen") or 0.0)
+            except (TypeError, ValueError):
+                seen = 0.0
+            if seen <= 0:
+                # 兜底同样只看**聊过**的会话（history 非空）。load 时若一个会话
+                # 都没有，会顺手自动建一个空的，它的 updated 就是现在 —— 算进去
+                # 的话，任何工作区只要被打开过一次就自动排到最前面，等于
+                # "没聊过也算最近用过"。规则必须和 save() 里的推进保持一致。
+                for s in self.sessions.values():
+                    if not s.history:
+                        continue
+                    u = float(getattr(s, "sent", 0) or 0)
+                    if u > seen:
+                        seen = u
+            self.seen = seen
+
+    def seen_time(self) -> float:
+        """「最近用过这个工作区」的时刻（秒）。任务台排序用，见 __init__。"""
+        with self.lock:
+            return float(self.seen or 0.0)
+
     def _recover_orphans(self) -> dict:
         """把 `sessions/` 下有文件、索引里却没有的会话挂回来。
 
@@ -4867,6 +5678,8 @@ class SessionStore:
             "active": self.active,
             "next_index": self.next_index,
             "order": [sid for sid in self.order if sid in self.sessions],
+            # 排序基线（秒）。只增不减，删会话也不会回退 —— 见 __init__。
+            "seen": self.seen,
         }
         # empty=true：用户主动删光了全部会话。load() 见到它就**不再**兜底
         # 新建一个，否则「删完 → 重启 → 又冒出会话 1」。
@@ -4945,7 +5758,8 @@ class SessionStore:
         if (disk.get("order") != payload["order"]
                 or disk.get("active") != payload["active"]
                 or disk.get("next_index") != payload["next_index"]
-                or bool(disk.get("empty")) != bool(payload.get("empty"))):
+                or bool(disk.get("empty")) != bool(payload.get("empty"))
+                or float(disk.get("seen") or 0.0) != float(payload.get("seen") or 0.0)):
             try:
                 agent_tools.write_json(idx_path, payload)
             except Exception as e:
@@ -4959,6 +5773,26 @@ class SessionStore:
             # 索引和会话文件必须在同一把锁里写完再对账 —— 以前先写索引、
             # 再逐个写会话，中途失败/被杀就只剩一份自相矛盾的磁盘状态。
             try:
+                # 排序基线先推进再写索引：取所有会话里最新的时刻，和已有的
+                # seen 取 max。**只增不减**是这里的关键 —— 删会话只会让
+                # 会话集合变小，已经记下的时刻不会被抹掉，任务台里这个
+                # 工作区的位置就不会因为删会话而回退。
+                #
+                # 只有**真聊过**的会话才算「用过这个工作区」：`history` 为空说明
+                # 这个会话从头到尾没落过一句对话（新建的空会话 updated=created=now）。
+                # 不排除它的话，光点一次「＋ 新建会话」就会把工作区顶到最前面 ——
+                # 那只是开了个空页面，不是"我最近在这个项目干活"。
+                # 删除会话不经过这里（删掉的会话已不在 self.sessions 里），
+                # 所以删会话天然不会推动也不会回退基线。
+                for s in list(self.sessions.values()):
+                    if not s.history:
+                        continue
+                    # 用 sent（用户最后发送时刻）而不是 updated：assistant 回复
+                    # 也会刷新 updated，拿它推进基线等于"模型回一句话就把这个
+                    # 工作区顶到最前"，和用户定的规则冲突。
+                    u = float(getattr(s, "sent", 0) or 0)
+                    if u > self.seen:
+                        self.seen = u
                 agent_tools.write_json(self.path, self._payload())
                 for s in list(self.sessions.values()):
                     if s.dirty:
@@ -5182,7 +6016,10 @@ class SessionStore:
                 "id": sid,
                 "title": s.title,
                 "messages": len(hist),
+                # 任务台左列表按 `sent` 排（只有用户点发送才推进），
+                # `updated` 保留给"最后活动时刻"这类不参与排序的场景。
                 "updated": s.updated,
+                "sent": float(getattr(s, "sent", 0) or 0),
                 "active": is_active,
                 # 会话列表里也要带上：前端打开某个会话时靠它把选择器
                 # 拨回这个会话用的模式，否则一律显示默认值。
@@ -5258,7 +6095,76 @@ def _split_for_summary(text: str, limit: int) -> list:
     return [c for c in chunks if c.strip()]
 
 
-def summarize(transcript: str, cfg: dict, log=print) -> str:
+# ---------------------------------------------------------------------------
+# 分块摘要的断点续做
+# ---------------------------------------------------------------------------
+# 为什么要这个：原文超长时一次压缩要跑 9~12 个**串行**的摘要请求，几分钟
+# 量级。这期间进程被看门狗杀掉 / 用户点停止 / 重启，已经花掉的块全白跑 ——
+# 2026-11-16 实测 gp 的 s1 连跑两次，两次都生成了一模一样的 700969 字节
+# 归档（同一份原文从头摘要两遍），一块都没留住。断点就是为此：每块完成
+# 立刻落盘，下次进来跳过已完成的块。
+
+def _ckpt_path(history_dir: str, sid: str) -> str:
+    """断点文件路径：``<ai_dir>/<sid>.compact.json``（与 ``history/`` 同级）。
+
+    不放 history/ 里：那个目录是给用户翻的归档 md，混一个 json 进去会被
+    当成一次压缩记录。
+    """
+    if not history_dir or not sid:
+        return ""
+    return os.path.join(os.path.dirname(history_dir), sid + ".compact.json")
+
+
+def _ckpt_key(text: str) -> str:
+    """原文指纹。原文一变（切分范围不同、期间又添了消息）旧断点必须作废，
+    否则会把上次那份摘要当成本次的第 N 块，摘要直接串味。"""
+    return "%d-%s" % (
+        len(text), hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16])
+
+
+def _ckpt_load(path: str, key: str) -> dict:
+    """读断点；文件不存在 / 坏了 / 指纹不符，一律当「没有断点」。"""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(state, dict) or state.get("key") != key:
+        return {}
+    done = state.get("done")
+    return done if isinstance(done, dict) else {}
+
+
+def _ckpt_save(path: str, key: str, total: int, done: dict) -> None:
+    """每块摘要完成立刻落盘，进程被 kill 也留得住。
+
+    不做原子替换（tmp + rename）：这是**缓存**，最坏情况是被 kill 在写一半、
+    下次读不出来 → 当没有断点、整轮重跑，和没有这个机制时一样。为它引入
+    rename 的复杂度不划算。
+    """
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"key": key, "total": total, "done": done},
+                      f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def _ckpt_clear(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def summarize(transcript: str, cfg: dict, log=print,
+              ckpt: str = "") -> str:
     """让模型把一段对话压成摘要。
 
     以前是 ``transcript[:SUMMARY_INPUT_LIMIT]`` 一刀切 —— 待压内容超过
@@ -5268,6 +6174,14 @@ def summarize(transcript: str, cfg: dict, log=print) -> str:
 
     现在按块切分、逐块摘要、再汇总成终版。块数有上限：消息特别多时
     先把中间部分合并压一遍，宁可粗一点，也不发上百个请求。
+
+    ``ckpt`` 非空时给分块循环加断点续做（见上面 ``_ckpt_*`` 那组）：每块
+    摘要完成立刻写盘，下次进来跳过已完成的块。空串 = 不落盘，行为与以前
+    完全一致（单块路径本来也不需要断点）。
+
+    中间那段「合并压一遍」没有断点保护 —— 它只在块数超过
+    ``MAX_SUMMARY_CHUNKS``(12) 时才走，而走到那一档说明原文已经离谱到
+    该由用户手工处理了，不值得为它再加一层状态。
     """
     text = (transcript or "").strip()
     if not text:
@@ -5293,19 +6207,36 @@ def summarize(transcript: str, cfg: dict, log=print) -> str:
         chunks = head + (["\n".join(merged)] if merged else []) + tail
 
     log("[compact] 原文超长，分 %d 块摘要" % len(chunks))
+    # 断点：同一份原文（指纹相同）上次没跑完的块直接复用，只补剩下的。
+    # 单块路径（上面那个 return）不进断点 —— 一次请求没有「续做」可言。
+    key = _ckpt_key(text)
+    done = _ckpt_load(ckpt, key)
+    if done:
+        log("[compact] 断点续做：已有 %d/%d 块，跳过它们"
+            % (len(done), len(chunks)))
     parts = []
     for i, chunk in enumerate(chunks, 1):
-        try:
-            got = _summarize_chunk(chunk, cfg, part="%d/%d" % (i, len(chunks)))
-        except Exception as e:
-            # 单块失败不拖垮整体：记下继续压后面的，原文已归档可查
-            log("[compact] 第 %d/%d 块摘要失败：%s" % (i, len(chunks), e))
-            got = ""
+        slot = str(i)
+        if slot in done:
+            got = done[slot]
+        else:
+            try:
+                got = _summarize_chunk(chunk, cfg, part="%d/%d" % (i, len(chunks)))
+            except Exception as e:
+                # 单块失败不拖垮整体：记下继续压后面的，原文已归档可查
+                log("[compact] 第 %d/%d 块摘要失败：%s" % (i, len(chunks), e))
+                got = ""
+            if got:
+                done[slot] = got
+                _ckpt_save(ckpt, key, len(chunks), done)
         if got:
             parts.append(got)
 
     if not parts:
         return ""
+    # 全部块都拿到才删断点：中途有块失败时留着，下次只补失败的那几块。
+    if len(done) >= len(chunks):
+        _ckpt_clear(ckpt)
     if len(parts) == 1:
         return parts[0]
 
@@ -5475,7 +6406,8 @@ def maybe_compact(session: Session, cfg: dict, log=print, force: bool = False,
     log(f"[compact] 触发压缩：{len(old)} 条 / 约 {before} tokens → 生成摘要中…")
 
     try:
-        summary = summarize(transcript, cfg, log=log)
+        summary = summarize(transcript, cfg, log=log,
+                            ckpt=_ckpt_path(history_dir, session.id))
     except Exception as e:
         log(f"[compact] 摘要失败，跳过本次压缩：{e}")
         _set_skip_reason("summary_failed", f"摘要请求失败：{type(e).__name__}: {e}")
@@ -5718,15 +6650,81 @@ def _user_content(text: str, images):
     return parts
 
 
+#: 人工作业回执在历史里的开头（见 `web_agent._handoff_stored_text`）。
+_HANDOFF_NOTE_HEAD = "【人工作业回执】"
+
+
+def _strip_handoff_note(text: str) -> str:
+    """把历史里的回执压回一句事实：只留开头那一行，后面的全丢。
+
+    2026-xx 修：回执曾经整段入库 —— 「不要调用 finish_stage」「接着把这一步
+    做完」这些是**写给模型当轮**的指令，时间线摘要更是半窗内容。落进历史就
+    等于之后每一轮请求都在重发它们：模型永远觉得自己停在「上一轮刚交完结论、
+    不在流程里」的那一刻，于是反复撞流程闸门、反复确认，怎么修那几处症状都
+    不改观 —— 污染源一直躺在会话里。新写入的回执只落事实，这里负责把旧会话
+    里已经落盘的那批洗干净（回执若被同角色合并进了用户原话，原话保留）。
+    """
+    s = str(text or "")
+    i = s.find(_HANDOFF_NOTE_HEAD)
+    if i < 0:
+        return s
+    first = s[i:].split("\n", 1)[0].strip()[:300]
+    before = s[:i].strip()
+    return (before + "\n\n" + first).strip() if before else first
+
+
+#: 框架事件（插话 / 人工回执）在上游消息里借用的工具名。
+#:
+#: 复用真实存在的 `ask_user`，不新造名字：部分网关会校验历史 tool_calls 的
+#: name 在不在本次 tools 列表里，用真名零风险；日志里也看着像一次正常提问。
+_EVENT_TOOL = "ask_user"
+
+
+def _event_pair(kind: str, body: str) -> list:
+    """把一个「框架事件」折成一对 assistant(tool_calls) + tool 消息。
+
+    为什么不能发成 user 消息：上游语义里 `role=user` 就是"用户又发了一条需求"，
+    模型于是重新规划 —— 实测插一句"是 p60 不是 jv"，它会把已有结论整段推翻
+    重查；人点个「完成」，它当成新要求再来一遍。ask_user 效果好，靠的就是
+    **形态**：模型把它读作"工具给我回了一条信息"，只作用于下一步，不动已经
+    做完的事。改措辞治不了，因为传达语义的是 role 本身。
+
+    返回**两条**，不能拆开用：上游要求 tool_call 与 tool 结果严格配对，缺一条
+    直接 400。`_blocks()` 正好按这个结构整块丢，压缩历史时不会拆散。
+
+    kind 只用来拼一个看得懂的 tool_call_id，不影响语义。
+    """
+    cid = "call_evt_%s_%s" % (kind or "event", uuid.uuid4().hex[:12])
+    args = {
+        "question": "（这不是你发起的提问，是框架送进来的一条用户侧消息）",
+        "options": ["知道了，按这个继续"],
+        "multi": False,
+    }
+    return [
+        {"role": "assistant", "content": "",
+         "tool_calls": [{
+             "id": cid,
+             "type": "function",
+             "function": {"name": _EVENT_TOOL,
+                          "arguments": json.dumps(args, ensure_ascii=False)},
+         }]},
+        {"role": "tool", "tool_call_id": cid, "content": str(body or "")},
+    ]
+
+
 def _history_messages(history) -> list:
     """会话历史 -> 上游消息。带 trace 的 assistant 项把轨迹并回正文。
 
     trace 只在这里出现：存的时候是独立字段（前端不显示），发请求时才拼进
     assistant 内容。这样模型能记住"上一轮查过什么"，界面上又不会看到它。
+
+    `kind` 条目（用户中途插话 / 人工作业回执）**不走 user 形态**，展开成
+    `_event_pair()` 的 assistant(tool_calls)+tool —— 理由见那里。
     """
     out = []
     for m in history or []:
         item = dict(m)
+        kind = str(item.pop("kind", "") or "")
         trace = item.pop("trace", "")
         # 每轮统计只给界面画那行「⏱ … · tokens」，上游不认识这个字段 ——
         # 原样发过去会被 OpenAI 兼容接口判成非法消息（400）。
@@ -5737,7 +6735,13 @@ def _history_messages(history) -> list:
         # 压缩留下的界面标记（摘要 / 占位回复不显示在界面上）—— 上游不认识，
         # 发过去只会被当成非法字段。
         item.pop("ui_hidden", None)
+        # kind 在循环体开头就摘下来了（上面 `dict(m)` 那一步）：它是界面分支
+        # 标记（"handoff" → 灰字事件行），上游不认识这个字段，原样发过去是
+        # 非法消息（400）。摘下来的值决定这条消息**用哪种形态**发给上游。
         body = item.get("content")
+        if isinstance(body, str) and _HANDOFF_NOTE_HEAD in body:
+            body = _strip_handoff_note(body)
+            item["content"] = body
         # 老会话的正文里可能已经混进 <trace> 块（模型照抄 / 旧版本写进去的）：
         # 不剥的话下面再拼一份轨迹就重复了，模型也会继续学着往外抄
         if isinstance(body, str) and "<trace" in body.lower():
@@ -5748,6 +6752,10 @@ def _history_messages(history) -> list:
                 item["content"] = (body + "\n\n" + str(trace)).strip()
             else:
                 item["content"] = str(trace)
+        # 框架事件换成**工具返回**的形态再发（见 _event_pair）。
+        if kind in ("inbox", "handoff"):
+            out.extend(_event_pair(kind, str(item.get("content") or "")))
+            continue
         out.append(item)
     return out
 
@@ -5772,6 +6780,13 @@ _LOCAL_DIR_NOTE = (
 )
 
 #: 工具使用约定（工具描述之外再强调一遍：模型经常不看 schema 就上手）
+#
+# ★ 这份只是**兜底**：真生效的是 `src/modeltips/system.json` 的 `tool_rules`
+#   （调用点 `:6072` 的 `model_tips.text(..., _TOOL_RULES)` 是「JSON 有值就完全
+#   覆盖本常量」）。**改文案必须改 JSON** —— 只改这里等于没改。
+#   实测踩过：本常量里有「第三方工具走名录」那条，JSON 里没有，于是模型整轮
+#   都没见过这句话，一直用 run_command 拼剪映安装目录的 ffmpeg.exe。
+#   不删这份的原因：JSON 被删/写坏时会退化成空工具约定，比文案陈旧更糟。
 _TOOL_RULES = (
     "===== 工具使用约定 =====\n"
     # 第一条必须是这条，实测它是最高频的毛病：模型分析完就把决定权上缴，
@@ -5793,6 +6808,17 @@ _TOOL_RULES = (
     "- **工具表是按步骤给的**：只发当前这一步能用的工具。表里没有的，就是"
     "这一步不该做的事（例如改文件要等交付到改代码那一步）—— 按提示用 "
     "finish_stage 交棒，不要拿 run_command 拼命令绕过去，也不要假装调用过。\n"
+    # 早期这条写的是「第三方工具走名录」：ffmpeg 不在工具表上，只能靠
+    # third_party_read / third_party_write 两跳。实测 gp 会话里 ffmpeg 被调了
+    # 40 次、全部是 run_command 拼剪映安装目录下的 exe，名录一次没用上 ——
+    # 多两跳的间接层模型按成本算就是不走。现在 ffmpeg 改成常驻工具，名录整条
+    # 拆掉，只留「能用工具就别拼 exe 绝对路径」这句，理由不变。
+    "- **外部程序优先用工具**：工具表里有的（ffmpeg 这类）就别用 `run_command` / "
+    "`run_read` 拼 exe 的绝对路径 —— 那种写法绑死某台机器的安装目录，"
+    "换个工作区、换台机器就断。`adb shell` 里绕出去调外部程序同理。\n"
+    "- **`run_read` 是 `run_command` 的只读版，上面所有针对 `run_command` 的"
+    "约定同样适用**：它收紧的只有写盘，不是「另一条更安全的路」。"
+    "别拿它跑外部 exe，也别拿它跑 grep / findstr 遍历工程。\n"
     # 这条以前写的是「该用户拍板就用 ask_user：凡是要在几个方案里挑一个，"
     # 就弹卡片」——"该用户拍板"没定义，模型把所有不确定都算进去，于是连
     # 「要不要按这个改」也弹卡；而 ask_user 最少要 2 个选项，它只能把一个问题
@@ -5818,6 +6844,37 @@ _TOOL_RULES = (
     "- **交付前自检**：说「已生成 / 已写入 X」必须是本轮真写过的文件；数字带单位"
     "（帧 ≠ 字节）；引用上一轮结论要本版本重新定位行号，找不到就写明沿用自哪个版本。\n"
     "===== 约定结束 ====="
+)
+
+
+#: 框架原理（解释层，不是纪律层）。
+#
+# 为什么要单独一段：上面 _TOOL_RULES 全是「这么做」的指令，模型知道要交棒、
+# 知道结论要短，但不知道**为什么** —— 于是规则一换情况就失效（例如它会在正文
+# 里把上一步的原文重贴一遍、或者把上一步读过的文件再读一次，因为在它的视角里
+# 「没读过就等于不知道」）。这些因果链以前只写在 agent_modes.stage_block 等函数
+# 的 docstring 里，模型根本读不到。
+#
+# 只放**跨模式、跨阶段都成立**的机制解释。判断层的东西（这一轮该走哪条路）
+# 仍归 stages.json，别往这里堆。
+_FRAMEWORK_NOTE = (
+    "===== 这套流程为什么这么设计 =====\n"
+    "- **工具表是按阶段裁剪的**：不是限制你，而是这一步的活本来就只需要这些工具。"
+    "发现缺工具、硬做要绕路（拼命令、假装调用），就说明这一步该收了 —— 按提示交棒，"
+    "下一步的工具表才是对的。\n"
+    "- **当前步骤提示挂在最后一条 user 消息尾部，不进 system**：system 后面还排着"
+    "整段对话历史，它一旦前移，每交一次棒，前面几万 token 的历史前缀缓存全部作废。"
+    "所以提示的位置是固定的，不要因为「看起来更靠前更权威」就要求把它挪进 system。\n"
+    "- **上一步只传来结论（几百字）+ 它真正取到的工具结果原文**：前面几步的完整"
+    "调用过程留在界面上给人看，对你只是噪音。原文已经在手边了 —— 不要重读上一步"
+    "读过的文件，也不要在正文里重贴大段原文。\n"
+    "- **最后一步（交付）不塞原文**：它只负责汇总结论，塞进去只会把结论挤出窗口。\n"
+    "- **每一步都有实质动作闸门**：这一步该做的实质动作没做，会被退回重来（最多退 "
+    "2 次，退完仍不做才放行）。所以结论里写「做了 X」必须真做过 —— 闸门按真实调用"
+    "记录判，不是按你的说法判。\n"
+    "- **后面几步看不到你的执行过程，只看 conclusion**：结论必须能独立成立，"
+    "写清改了哪个文件、哪一行、下一步走哪。\n"
+    "===== 原理结束 ====="
 )
 
 
@@ -5926,9 +6983,22 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     # 工具使用约定：光写进工具描述模型经常不看，顺手就用 run_command 跑
     # findstr 遍历整个工程（远程共享上几万个文件，直接卡到超时）。
     # 位置固定，上面那些前缀不变，上游的 prompt 缓存照样命中。
-    # 文案可以从 modeltips/system.json 改，改完下一轮就生效。
+    # 文案在 `src/modeltips/system.json` 的 `tool_rules`（下一轮生效）；这里的
+    # `_TOOL_RULES` 只是 JSON 缺失时的兜底 —— 两份不同步时以 JSON 为准，
+    # 所以改文案改 JSON 那份，改常量等于没改（实测踩过，见 `_TOOL_RULES` 上方注释）。
     system = (f"{system}\n\n" if system else "") + model_tips.text(
-        "system", "tool_rules", _TOOL_RULES)
+        "system", "tool_rules", _TOOL_RULES).strip()
+
+    # 框架原理（解释层）：放在工具约定之后、模式说明之前。
+    # 位置固定是为了前缀缓存稳定 —— 它跨阶段不变，挪位置就等于全量 miss。
+    # 这一段只解释机制（为什么工具表按阶段裁剪、为什么结论要短），
+    # 不下指令；指令仍在上面那段的纪律层和各阶段提示里。别往这里堆判断层内容。
+    #
+    # 两处都 .strip()：model_tips 的文案存在 JSON 里，改的人很容易在末尾留个
+    # 换行（system.json 的 tool_rules 就留了），叠上这里补的 "\n\n" 会变成
+    # 三连空行 —— 不致命，但每次请求都白付这几个字符，且看着像 bug。
+    system = (f"{system}\n\n" if system else "") + model_tips.text(
+        "system", "framework_note", _FRAMEWORK_NOTE).strip()
 
     # 智能体（模式）提示词：放在工具约定**之后**、历史**之前**的最后一段。
     # 位置固定 → 前缀缓存照常命中；放最后 → 切模式只影响这一段，前面
@@ -5955,15 +7025,19 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     # 缓存也不吃亏：分歧点就在最后一条 user 上，它后面（assistant 回复 + 下一轮）
     # 本来就要重算，前面的历史逐字节不变。
     main_text = (turn_text or "").strip()
-    if main_text and history and history[-1].get("role") == "user":
+    # 最后一条也可能是 `tool`：回执被折成工具返回（见 _event_pair），而"完整版
+    # 指令"必须替换掉它 —— 只认 user 的话，回执轮那句指令压根发不出去。
+    if main_text and history and history[-1].get("role") in ("user", "tool"):
         history[-1] = dict(history[-1], content=main_text)
     # 图片是 data URL，只挂在**这一轮**最后一条 user 消息上，不进 history。
     if images and history and history[-1].get("role") == "user":
         history[-1] = dict(history[-1],
                            content=_user_content(history[-1].get("content") or "",
                                                  images))
-    elif not history or history[-1].get("role") != "user":
-        # 兜底：调用方没 append（历史为空 / 最后一条不是 user）时才自己补一条
+    elif not history or history[-1].get("role") not in ("user", "tool"):
+        # 兜底：调用方没 append（历史为空 / 最后一条不是 user）时才自己补一条。
+        # 最后一条是 tool 时也跳过：那是框架事件（见 _event_pair），再补一条
+        # user 等于把同一件事当"用户发言"又发一遍。
         history.append({"role": "user",
                         "content": _user_content(main_text or user_text, images)})
     messages.extend(history)
@@ -5979,7 +7053,9 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     tail = "\n\n".join(x for x in ((edit_note or "").strip(),
                                    (stage_note or "").strip()) if x)
     if tail:
-        if messages and messages[-1].get("role") == "user":
+        # tool 也拼：回执轮的最后一条是工具返回，另起一条 user 会把「这一轮的
+        # 阶段提示」伪装成用户发言（历史里并没有这条）。
+        if messages and messages[-1].get("role") in ("user", "tool"):
             last = dict(messages[-1])          # 复制：别改到 session 里那份
             content = last.get("content")
             if isinstance(content, list):

@@ -1,0 +1,115 @@
+{
+  "name": "测试",
+  "icon": "🧪",
+  "desc": "按 md 用例不停跑：备环境 → 执行并验收 → 每条例写小结 → 汇总成一份报告交付（全程无人值守，驱动器跨消息续跑）",
+  "order": 25,
+  "flow": "task",
+  "tools": null,
+  "drop_tools": [
+    "handoff",
+    "ask_user"
+  ],
+  "prompt": "你处于测试模式：目标是**把一份 md 里的用例一条条真跑一遍并验收**，不是给建议。\n- **全程无人值守**：本模式没有 handoff、也没有 ask_user（工具表里根本没有这两个，别想调）。所有缺的信息自己查、自己解；解不了的把这条记 fail 并写清卡在哪，接着跑下一条，**不许停下来等人**。\n- **执行阶段（test）不直接操作设备**：那一步工具表里没有 adb / gradle / svn，只有读 / 写 / `run_command` / `run_script` / `image`。碰设备靠脚本内部的 HTTP 调用（`POST /api/plugin/adb_tools/<fn>`）：优先直接 `run_command` 跑 python 测试脚本，需要留复跑入口时才包 `t_<用例号>_<动作>.bat`。脚本自己判完把 `VERDICT=` 写进 `.ai/test/logs/` 的日志（名字里带用例号，`.txt` / `.log` 都认），AI 只跑脚本、读落盘日志。所以 prepare 那一步要把脚本写好、把 HTTP 通道自检通。\n- 每条用例都要有设备上的证据（logcat 原文 / ui 控件表 / 截图结论）；没跑过就照实写没跑过。\n- 验收优先级写死：**logcat > ui > 截图**。\n- 进度一律落在 `.ai/test/plan.json`，**下一轮从它续跑**（一条消息最多跳 24 次阶段，跑不完全部用例，靠它接力）。",
+  "stages": [
+    {
+      "id": "prepare",
+      "name": "备环境",
+      "need": "read",
+      "scope": "写文件只写测试进度 `.ai/test/plan.json` 和测试脚本目录下的 `t_*.bat`，不改被测工程的代码",
+      "next": [
+        "test",
+        "deliver"
+      ],
+      "tools": [
+        "list_dir",
+        "read_file",
+        "search_text",
+        "find_files",
+        "diff_text",
+        "write_file",
+        "edit_file",
+        "check_files",
+        "todo",
+        "adb",
+        "win",
+        "free",
+        "gradle",
+        "image",
+        "run_read",
+        "run_command",
+        "run_script"
+      ],
+      "prompt": "准备这一轮测试的**环境和计划**：读用例 md 拆成清单落进 `.ai/test/plan.json`，并把跑之前必须就位的东西备好（装包 / push / 清日志 / 写脚本）。已有 plan.json 就直接读它续跑，不重拆。"
+    },
+    {
+      "id": "test",
+      "name": "执行验收",
+      "need": "work+verify",
+      "scope": "写文件只写进度文件 `.ai/test/plan.json` 和测试脚本目录下的 `t_*.bat`，写文档只在「写小结」，不改被测工程的代码",
+      "next": [
+        "doc",
+        "test",
+        "deliver"
+      ],
+      "tools": [
+        "list_dir",
+        "read_file",
+        "search_text",
+        "find_files",
+        "diff_text",
+        "write_file",
+        "edit_file",
+        "check_files",
+        "run_read",
+        "run_command",
+        "run_script",
+        "todo",
+        "image"
+      ],
+      "prompt": "执行下一条 pending 用例：**优先复用现成脚本，直接用 `run_command` / `run_script` 跑它、看输出**。本阶段没有 adb / gradle / svn / web 工具（工具表里根本没有，别想调）——碰设备靠脚本内部的 HTTP 调用（`POST /api/plugin/adb_tools/<fn>`），需要留复跑入口时才包一层 `t_<用例号>_<动作>.bat`。脚本的日志落到 `.ai/test/logs/`，**文件名里要带用例号**（`case_01.log`、`01-launch_speed.txt` 都认，后缀 `.txt` / `.log` 均可），末行必须打印 `VERDICT=PASS|FAIL|SKIP 原因`（python 直接 print，不必包 bat）；驱动器每轮结束按这些文件自动回写 plan.json 的状态，你只需补一句 `note`。只打了 `===== case NN end rc=` 却没打 VERDICT 的会按 fail 落账。一轮尽量多跑几条，跑不动就交棒。"
+    },
+    {
+      "id": "doc",
+      "name": "写小结",
+      "need": "work",
+      "scope": "写文件只写 `测试结果/cases/` 下的小结，不改被测工程的代码",
+      "next": [
+        "test",
+        "deliver"
+      ],
+      "tools": [
+        "list_dir",
+        "read_file",
+        "search_text",
+        "find_files",
+        "diff_text",
+        "write_file",
+        "edit_file",
+        "run_read",
+        "check_files",
+        "image",
+        "todo"
+      ],
+      "prompt": "给刚跑完的一条用例写小结（`测试结果/cases/NN-*.md`），并把 plan.json 的 summary 指过去。只写 md，不执行测试、不改业务代码。失败用例的原始日志驱动器已经归档到 `测试日志/<用例集>/<YYYYMMDD>/`，写证据时引用那个路径。"
+    },
+    {
+      "id": "deliver",
+      "name": "汇总交付",
+      "need": "work",
+      "next": [],
+      "tools": [
+        "list_dir",
+        "read_file",
+        "search_text",
+        "find_files",
+        "diff_text",
+        "write_file",
+        "edit_file",
+        "run_read",
+        "check_files",
+        "todo"
+      ],
+      "prompt": "全部用例走完了：把 `测试结果/cases/` 下的各条小结汇总成 `测试结果/<用例集>_<年>_<月日>_<时分>测试结果.md`（例 `测试结果/KC1J0101-V80_2026_1105_1740测试结果.md`，时分取当前时间 —— 同一天多轮各存一份；同一分钟内重跑才同名、那时才**追加** `## R2` 段，不要覆盖前几轮）交给用户，不要再碰设备。失败清单里的日志证据指向归档目录 `测试日志/<用例集>/<YYYYMMDD>/` 下的 `<用例号>-*.txt`。"
+    }
+  ]
+}

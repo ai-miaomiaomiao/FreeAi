@@ -853,64 +853,74 @@ function entryFile(entry) {
   return new Promise((res, rej) => entry.file(res, rej));
 }
 
-/** 传一个 File 到 dir 下。返回 {ok, bad, over}。 */
-async function putOne(file, dir) {
+/**
+ * 传一个 File 到 dir 下。返回 {ok, bad, over}。
+ *
+ * `io` 是这一批的上下文 `{taskId, loaded, total, stop}`：进度要按**整批**
+ * 累计，而他那边（XHR）只报当前这一个文件的字节数，所以这里是
+ * `前面已传完的 + 本文件已传的`。用 fetch 拿不到上传进度，走的是
+ * 35-task.js 的 uploadWithProgress（XHR）。
+ */
+async function putOne(file, dir, io) {
   const dst = joinPath(dir, file.name);
-  try {
-    const res = await fetch("/api/fs/upload?path=" + encodeURIComponent(dst)
-                            + "&overwrite=1&ws=" + encodeURIComponent(S.workspace || ""), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        Authorization: "Bearer " + S.token,
-      },
-      body: file,
-    });
-    if (res.status === 401) { logout("登录已失效，请重新输入密码"); return { ok: 0, bad: 1, over: 0 }; }
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      toast("复制 " + file.name + " 失败：" + (d.error || ("HTTP " + res.status)), true);
-      return { ok: 0, bad: 1, over: 0 };
-    }
-    const d = await res.json();
-    return { ok: 1, bad: 0, over: d.overwritten ? 1 : 0 };
-  } catch (e) {
-    toast("复制 " + file.name + " 失败：" + e.message, true);
+  const base = io.loaded;          // 本批次里这个文件之前的字节数
+  const r = await uploadWithProgress(file, dst, io.taskId, {
+    onProgress: (loaded) => taskProgress(io.taskId, base + loaded, io.total),
+  });
+  io.loaded = base + (file.size || 0);   // 这个文件算传完了（失败也跳过它，否则进度卡住）
+
+  if (r.status === 401) {
+    logout("登录已失效，请重新输入密码");
+    io.stop = true;                // 整批停掉：后面每个都会 401
     return { ok: 0, bad: 1, over: 0 };
   }
+  if (r.status === -1) { io.stop = true; return { ok: 0, bad: 0, over: 0 }; }  // 用户点了取消，别报错
+  if (!r.ok) {
+    const msg = (r.data && r.data.error) || ("HTTP " + r.status);
+    toast("复制 " + file.name + " 失败：" + msg, true);
+    return { ok: 0, bad: 1, over: 0 };
+  }
+  return { ok: 1, bad: 0, over: r.data.overwritten ? 1 : 0 };
 }
 
-/** 递归处理拖进来的一个条目（文件或整个目录）。 */
-async function walkEntry(entry, dir) {
+/**
+ * 递归收集拖进来的一个条目，展开成 `out` 里的 `{file, dir}`，返回累计字节数。
+ *
+ * 为什么收集和上传要分成两步：进度条需要一个总大小做分母。边传边发现新
+ * 文件的话分母一直在涨，百分比就会往回跳。
+ * reader 是一次性的（`readEntries` 读到空数组就废了），所以收集阶段用完
+ * 就不再碰 entry，上传阶段直接用手里这些 File。
+ */
+async function collectEntry(entry, dir, out) {
   if (entry.isFile) {
     try {
-      return await putOne(await entryFile(entry), dir);
+      const f = await entryFile(entry);
+      out.push({ file: f, dir });
+      return f.size || 0;
     } catch (e) {
-      return { ok: 0, bad: 1, over: 0 };
+      out.push({ file: null, dir });   // 读不出来的也算一个失败，别静默丢掉
+      return 0;
     }
   }
-  if (!entry.isDirectory) return { ok: 0, bad: 0, over: 0 };
+  if (!entry.isDirectory) return 0;
 
   const sub = joinPath(dir, entry.name);
   // 建目录。已存在会报错 —— 那是正常情况（拖一份新的进去覆盖旧的），忽略。
   // 空目录靠这一句建出来；有文件的目录后面写文件时也会自动建父目录。
   try { await api("/api/fs/mkdir", { path: sub }); } catch (e) { /* 已存在 */ }
 
-  let ok = 0, bad = 0, over = 0;
+  let size = 0;
   const reader = entry.createReader();
   for (;;) {
     // readEntries 一次最多给 100 条，必须一直读到返回空数组为止
     const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
     if (!batch.length) break;
-    for (const e of batch) {
-      const r = await walkEntry(e, sub);
-      ok += r.ok; bad += r.bad; over += r.over;
-    }
+    for (const e of batch) size += await collectEntry(e, sub, out);
   }
-  return { ok, bad, over };
+  return size;
 }
 
-/** 把这次拖进来的东西复制到 dir。 */
+/** 把这次拖进来的东西复制到 dir（带进度条）。 */
 async function uploadInto(dir, dt) {
   if (!dir) { toast("还没有工作区", true); return; }
 
@@ -924,15 +934,29 @@ async function uploadInto(dir, dt) {
   const plain = entries.length ? [] : Array.from((dt && dt.files) || []);
   if (!entries.length && !plain.length) return;
 
-  toast("正在复制到 " + (baseName(dir) || "工作区根") + " …");
+  const where = baseName(dir) || "工作区根";
+  toast("正在复制到 " + where + " …");
+
+  // 一、先收集：进度条要总大小做分母
+  const jobs = [];
+  let total = 0;
+  for (const en of entries) total += await collectEntry(en, dir, jobs);
+  for (const f of plain) { jobs.push({ file: f, dir }); total += f.size || 0; }
+
+  // 只拖了一个空文件夹：目录已经建好了，没有文件要传
+  if (!jobs.length) { await loadTree(); return; }
+
+  // 二、整批一条任务。逐文件建任务的话，拖一个目录进来左下角会被刷屏。
+  const nm = (jobs.length === 1 && jobs[0].file) ? jobs[0].file.name : jobs.length + " 个文件";
+  const tid = taskStart("复制 " + nm + " 到 " + where, "upload");
+  const io = { taskId: tid, loaded: 0, total, stop: false };
 
   let ok = 0, bad = 0, over = 0;
-  for (const en of entries) {
-    const r = await walkEntry(en, dir);
-    ok += r.ok; bad += r.bad; over += r.over;
-  }
-  for (const f of plain) {
-    const r = await putOne(f, dir);
+  for (const j of jobs) {
+    // 用户在左下角点了取消：任务已经被移出 TASKS，别再往下传
+    if (io.stop || !TASKS.some((t) => t.id === tid)) break;
+    if (!j.file) { bad++; continue; }
+    const r = await putOne(j.file, j.dir, io);
     ok += r.ok; bad += r.bad; over += r.over;
   }
 
@@ -941,6 +965,10 @@ async function uploadInto(dir, dt) {
   if (ok) expanded.add(dir);
   if (ok) notifySvnFsChanged(dir);   // 拖进来一批文件：都是 `?`
   await loadTree();
+
+  if (bad) taskFail(tid, ok ? ok + " 个成功，" + bad + " 个失败" : "全部失败");
+  else taskDone(tid, humanBytes(total));
+
   if (!ok && !bad) return;
   toast("已复制 " + ok + " 个文件"
         + (over ? "（覆盖 " + over + " 个同名文件）" : "")
@@ -1272,6 +1300,11 @@ const ctxEl = $("ctx");   // 名字别叫 ctx：25-tabs.js / 30-chat.js 里 ctx 
 //: 二级菜单（SVN ▸ / SSH ▸）靠它贴到主菜单右边展开。
 var CTX_LAST_RECT = null;
 
+//: 触发子菜单的那个**一级菜单项**的矩形（`SVN ▸` / `Git ▸` 那一行）。
+//: 二级菜单的垂直位置按它定：贴着触发它的那一项，而不是永远对齐菜单顶边 ——
+//: 菜单一长（文件树右键二十来项），子菜单挂到最上面就看着像"跑到别处去了"。
+var CTX_LAST_ITEM_RECT = null;
+
 //: 当前打开的二级菜单（双栏级联）：{ box, close }
 var CTX_SUB = null;
 
@@ -1321,6 +1354,62 @@ function ctxSubClosed(box) {
 }
 
 /**
+ * 二级菜单摆哪儿：贴主菜单右侧，**一级菜单原地不动、不被压住**。
+ *
+ * 以前每个插件各写一份，而且「右边放不下」时的处理都是翻到主菜单左侧
+ * （`left = max(8, base.left - 宽 - 2)`）。主菜单本身已经贴着屏幕右缘时，
+ * 那个 `max(8, …)` 会把它按到 8px，于是浮层整个横在一级菜单上面 ——
+ * 鼠标扫过 `Git ▸` / `SVN ▸` 时看到的就是"一级菜单被盖住 / 像消失了"。
+ *
+ * 所以现在：右侧宽度不够就**限宽**（`max-width` + 自动换行）继续贴右边，
+ * 只有连限宽都窄到没法读（<160px，主菜单已经顶到屏幕最右）才整体挪到
+ * 左侧，并且同样限宽到「左侧可用宽度」，保证两块不重叠。
+ */
+function ctxSubPlace(box) {
+  const PAD = 8;
+  const GAP = 2;
+  const MIN_W = 160;
+  const base = (typeof CTX_LAST_RECT !== "undefined" && CTX_LAST_RECT) || null;
+  const fallbackLeft = (parseFloat(ctx.style.left) || 120) + 6;
+
+  // 先压高度：内容超长时 overflow 才生效，下面量到的 height 才是真实占位
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  box.style.maxHeight = (vh - PAD * 2) + "px";
+
+  let r = box.getBoundingClientRect();
+  const right = base ? (base.right + GAP) : fallbackLeft;
+  const avail = Math.max(0, vw - PAD - right);
+
+  let left = right;
+  if (r.width > avail) {
+    if (avail >= MIN_W) {
+      // 右侧放得下一栏，只是比菜单窄：限宽换行，位置不动
+      box.style.minWidth = "0";
+      box.style.maxWidth = avail + "px";
+    } else {
+      // 主菜单已经顶到屏幕右缘：挪到它左边，宽度按左边那点地方限住
+      const room = base ? (base.left - GAP - PAD) : (vw - PAD * 2);
+      box.style.minWidth = "0";
+      box.style.maxWidth = Math.max(MIN_W, room) + "px";
+      r = box.getBoundingClientRect();
+      left = Math.max(PAD, (base ? base.left : fallbackLeft) - r.width - GAP);
+    }
+  }
+
+  // 纵向：贴着**触发它的那一项**居中。以前一律取主菜单顶边（base.top），
+  // 菜单项一多（文件树右键二十来项），点下面的 `SVN ▸` 时子菜单却从最上沿弹出，
+  // 看着就像挂错了地方。取当前项的中心再居中，最接近原生级联菜单的手感。
+  const h = box.getBoundingClientRect().height;
+  const itemRect = (typeof CTX_LAST_ITEM_RECT !== "undefined" && CTX_LAST_ITEM_RECT) || null;
+  const top = itemRect
+    ? (itemRect.top + itemRect.height / 2 - h / 2)
+    : (base ? base.top : (parseFloat(ctx.style.top) || 120));
+  box.style.left = left + "px";
+  box.style.top = Math.max(PAD, Math.min(top, vh - h - PAD)) + "px";
+}
+
+/**
  * 点一项（或悬停触发）。
  *
  * 末尾带 `▸` 的项开的是二级菜单：**主菜单留着**，做成双栏级联；普通项
@@ -1329,12 +1418,14 @@ function ctxSubClosed(box) {
  * 为什么不给 menuRegister 加 `submenu: true`：`SVN ▸` 是插件注册的，内核
  * 拿不到"这一项有没有子菜单"；label 末尾的 `▸` 本来就是"我有下级"的约定。
  */
-function ctxRunItem(label, fn) {
+function ctxRunItem(label, fn, btn) {
   if (/▸\s*$/.test(label || "")) {
     // 主菜单还开着：现量一次最准（hideCtx 记的那份可能是上一次菜单的）
     if (!ctx.classList.contains("hidden")) {
       CTX_LAST_RECT = ctx.getBoundingClientRect();
     }
+    // 触发项也现量：菜单收起后按钮就量不到了，而子菜单的纵向位置全靠它
+    CTX_LAST_ITEM_RECT = btn ? btn.getBoundingClientRect() : null;
     closeCtxSub();                 // 换项开新的之前，先把旧的收掉
     fn();
     return;
@@ -1350,7 +1441,7 @@ function ctxHoverSub(btn, label, fn) {
   btn.addEventListener("mouseenter", () => {
     clearTimeout(timer);
     // 停一下再开：斜着划过一排菜单项时，不该每一项都闪一下
-    timer = setTimeout(() => ctxRunItem(label, fn), 140);
+    timer = setTimeout(() => ctxRunItem(label, fn, btn), 140);
   });
   btn.addEventListener("mouseleave", () => clearTimeout(timer));
 }
@@ -1373,7 +1464,7 @@ function remoteNodeMenu(x, y, en) {
   const item = (label, fn) => {
     const b = document.createElement("button");
     b.textContent = label;
-    b.addEventListener("click", () => ctxRunItem(label, fn));
+    b.addEventListener("click", () => ctxRunItem(label, fn, b));
     ctxHoverSub(b, label, fn);     // 带 ▸ 的停一下就展开（主菜单留着）
     ctx.appendChild(b);
   };
@@ -1432,6 +1523,16 @@ function remoteNodeMenu(x, y, en) {
     item("SSH ▸", () => remoteSshSubmenu(en.path, curWs));
   }
 
+  // 插件项：远程文件和目录也走和本地一样的槽位机制（dirsync 的「与他人比较」等）。
+  // 以前这里没有任何 menuRender 调用 —— 远程节点右键只能看到内核那几项，
+  // 插件根本没机会往里加东西。
+  menuRender(en.is_dir ? "remote.dir" : "remote.file",
+    { path: en.path, name: en.name, isDir: !!en.is_dir }, {
+      item: (label, fn, danger) => item(label, fn, danger),
+      sep: () => ctx.appendChild(
+        Object.assign(document.createElement("div"), { className: "sep" })),
+    });
+
   ctx.classList.remove("hidden");
   const r = ctx.getBoundingClientRect();
   ctx.style.left = Math.min(x, window.innerWidth - r.width - 8) + "px";
@@ -1472,8 +1573,10 @@ async function uploadBundledRg(ws) {
  * 远程目录右键的二级菜单（`SSH ▸`），和 svn_tools 的 `SVN ▸` 一个做法。
  *
  * 内核的菜单只支持一级（remoteNodeMenu / openContextMenu 里都是平铺的
- * item()），所以这里自己起一个 `.ctx` 浮层，贴主菜单右边展开。位置沿用主
- * 菜单收起前的 left/top —— hideCtx 只加 hidden，那两个值还在。
+ * item()），所以这里自己起一个 `.ctx` 浮层，贴主菜单右边展开。位置交给
+ * 内核的 `ctxSubPlace`：横向按 `CTX_LAST_RECT` 贴主菜单右边（右侧放不下
+ * 就限宽而不是翻到左边压住一级菜单），纵向按 `CTX_LAST_ITEM_RECT` 贴着
+ * 触发它的那一项居中。
  */
 function remoteSshSubmenu(path, ws) {
   const box = document.createElement("div");
@@ -1558,18 +1661,8 @@ function remoteSshSubmenu(path, ws) {
 
   document.body.appendChild(box);
 
-  // 贴主菜单右侧展开（和 SVN ▸ 一样是真级联）；右边放不下就翻到左侧
-  const base = CTX_LAST_RECT;
-  const l = parseFloat(ctx.style.left) || 120;
-  const t = parseFloat(ctx.style.top) || 120;
-  const r = box.getBoundingClientRect();
-  let left = base ? (base.right + 2) : (l + 6);
-  if (left + r.width > window.innerWidth - 8) {
-    left = Math.max(8, (base ? base.left : l) - r.width - 2);
-  }
-  const top = base ? base.top : t;
-  box.style.left = left + "px";
-  box.style.top = Math.max(8, Math.min(top, window.innerHeight - r.height - 8)) + "px";
+  // 贴主菜单右侧展开（真级联），位置算法收在内核里，别处不再各写一份
+  ctxSubPlace(box);
 
   function closeSub() {
     box.remove();
@@ -1592,6 +1685,9 @@ function hideCtx() {
     CTX_LAST_RECT = ctx.getBoundingClientRect();
   }
   closeCtxSub();                   // 主菜单收了，挂在外面的二级菜单也一起收
+  // 触发项位置跟着主菜单一起失效：下次开的菜单项不同，留着上一份会把子菜单
+  // 挂到上一项的高度上（比"没有"更糟 —— 它会指向一条已不存在的菜单项）
+  CTX_LAST_ITEM_RECT = null;
   ctx.classList.add("hidden");
 }
 document.addEventListener("click", hideCtx);
@@ -1650,7 +1746,7 @@ function openContextMenu(x, y, en, parentPath, refresh) {
     const b = document.createElement("button");
     b.textContent = label;
     if (danger) b.style.color = "var(--danger)";
-    b.addEventListener("click", () => ctxRunItem(label, fn));
+    b.addEventListener("click", () => ctxRunItem(label, fn, b));
     ctxHoverSub(b, label, fn);     // 带 ▸ 的停一下就展开（SVN ▸ 就是走这里）
     ctx.appendChild(b);
   }
@@ -1825,6 +1921,10 @@ async function toggleTreeHidden() {
   paintTreeHidden();
   // 记住这个选择：它跟"这个工作区怎么摆"是一类，跟 .ai/save.json 走
   try { await api("/api/state", { showHidden: S.showHidden }); } catch (e) { /* 记不住不算事 */ }
+  // 内存快照跟着改：切走再切回来要看到这个开关的新值（不然会退回去）
+  if (typeof wsSnapPatch === "function") {
+    try { wsSnapPatch({ showHidden: S.showHidden }); } catch (e) { /* 忽略 */ }
+  }
   // 先试缓存里**另一种开关**那份：同一棵树按开关存了两份变体（见 treeSlotKey），
   // 大部分情况点一下就换过去、一次盘都不列。没有那份才 loadTree 重列。
   //
@@ -2082,6 +2182,12 @@ function treeFindClose() {
     if (act && act !== document.body && act !== document.documentElement) return;
     if (!treeBox.offsetParent) return;             // 文件视图没在显示
     if (!$("modal").classList.contains("hidden")) return;
+    // 编辑器正处在预览态（Markdown / 图片 / PDF / xml）：正文是渲染出来的 HTML，
+    // 不在 textarea 里 —— 编辑器的查找条够不着它。这里接管只会打开「文件树搜索」，
+    // 正文一个字都搜不到，看起来就是"预览里不能搜"。
+    // 放行：不 preventDefault，让浏览器自己弹原生查找条（搜当前可见文本）。
+    const pv = $("edPreviewBox");
+    if (pv && !pv.classList.contains("hidden")) return;
     e.preventDefault();
     e.stopPropagation();
     treeFindOpen("");

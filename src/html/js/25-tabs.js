@@ -101,72 +101,87 @@ function ensureTab(sid, title, ws) {
     agent: "",
   };
   S.tabs[key] = t;
+  // 容器反查标签：`scrollBoxToEnd` 排的两帧 rAF 要在这两帧之间读一次
+  // 「用户这期间上翻了吗」（见 30-chat.js 的 go），只有容器在手，没有标签。
+  box._tab = t;
   if (!S.tabOrder.includes(key)) S.tabOrder.push(key);
   if ((ws || "") === (S.workspace || "")) persistOpenTabs();   // 开着的标签变了 → 记盘
 
-  // 「还在不在底部」只在帧内算一次。
-  // 直接写在 scroll 回调里的话，一次滚动会触发十几个 scroll 事件、每个都读
-  // scrollHeight/clientHeight（强制同步布局），滚动期间每帧都被拉回主线程算一遍，
-  // 手指/滚轮连续划动时就会一顿一顿的。rAF 合并之后一帧最多量一次。
-  // 「这一脚是谁踢的」不能靠几何推断，只能看输入源。
+  // 跟随开关 `t.autoScroll` 只有三个写入点，**不再反推「这一脚是谁踢的」**：
   //
-  // 以前只看几何（离底 < 80px 就算跟随），于是所有**程序性**滚动都被判成
-  // 「用户上翻」：`scrollBoxToEnd` 的双 rAF 第二脚（30-chat.js 的 scrollBoxToEnd）、
-  // `forceScrollToBottom` 的 ResizeObserver 补滚，都发生在 `_progTop` 握手被
-  // 消费之后 —— 此时 _progTop 已经是 null，就直接按几何判 → autoScroll 永久
-  // false → 下一轮流式输出整段不跟随。
+  //   ① 人手上翻（scrollTop 变小，且离底还有 80px 以上可滚）→ 关
+  //   ② 人手滚回底部（离底 < 80px）→ 开
+  //   ③ 切会话（30-chat.js 的 forceScrollToBottom）→ 无条件置 true
   //
-  // 现在改成「只看真实输入」：wheel / touchmove / pointerdown（拖滚动条）/
-  // 翻页键 打一个时间戳，只有**打点后 250ms 内**出现的 scroll 才拿去重算
-  // autoScroll；其余滚动一律视为程序性的，不动跟随态。`_progTop` 握手保留
-  // 作二重保险（紧邻的那一脚，连 250ms 都不用等）。
+  // 程序性滚动（贴底补齐、ResizeObserver 补滚、视野还原）**完全不参与判定**，
+  // 它只让 `_lastTop` 跟着走；方向永远由「真实输入之后的那次 scroll」量出来。
+  // 以前靠 `_progTop` 值握手 + `_progAt` 400ms 时间窗去猜谁踢的这一脚 ——
+  // 猜漏一脚就永久丢跟随，而且思考期间时间窗被 reasoning 增量反复续期，
+  // 用户的滚轮压根进不到主判据（症状：思考中怎么滚都上不去）。
+  //
+  // 往上翻要求「真实输入」（250ms 内 wheel / touchmove / 拖滚动条 / 翻页键
+  // 打过点），往下到底则是无条件的 —— 详见下面 scroll 监听里的两条判据。
   const USER_SCROLL_WINDOW = 250;
-  const markUserScroll = () => {
-    t._userScrollAt = (typeof performance !== "undefined" && performance.now)
-      ? performance.now() : Date.now();
+  const nowP = () => (typeof performance !== "undefined" && performance.now)
+    ? performance.now() : Date.now();
+
+  // `dy`：这次输入本身知不知道方向 —— -1 上、1 下、0 不知道（触摸 / 拖滚动条
+  // 只打点，方向等紧随其后的 scroll 事件里量）。
+  //
+  // 上滚要**当场**关跟随：wheel 先于 scroll 触发，同一帧里 30-chat.js 的贴底
+  // 可能排在本次 scroll 之前，等 scroll 才关就还是会拽回去一下。
+  // 已经在底部时不当场关 —— 那里没有可滚空间，滚不出 scroll 事件，
+  // 没人能把这个 false 恢复回来，一关就是永久的。
+  const markUserScroll = (dy) => {
+    t._userScrollAt = nowP();
+    if (dy !== -1) return;
+    if (t.autoScroll === false) return;   // 已经停了就不再量（wheel 是高频事件）
+    if (box.scrollHeight - box.scrollTop - box.clientHeight >= 80) t.autoScroll = false;
   };
-  box.addEventListener("wheel", markUserScroll, { passive: true });
-  box.addEventListener("touchmove", markUserScroll, { passive: true });
-  // 桌面端拖滚动条不产生 wheel / touchmove，只有 pointerdown
-  box.addEventListener("pointerdown", markUserScroll, { passive: true });
+  box.addEventListener("wheel", (ev) => {
+    // deltaY > 0 = 往下滚（看更新），< 0 = 往上滚；横向滚轮只打点不判方向
+    markUserScroll(!ev.deltaY ? 0 : (ev.deltaY < 0 ? -1 : 1));
+  }, { passive: true });
+  box.addEventListener("touchmove", () => markUserScroll(0), { passive: true });
+  // 桌面端拖滚动条不产生 wheel / touchmove，只有 pointerdown。
+  // 这个只打点不判方向：点一下空白处（选文字、点按钮）不该等于"用户上翻"，
+  // 真正的方向是紧接着那次 scroll 的位移。
+  box.addEventListener("pointerdown", () => markUserScroll(0), { passive: true });
   box.addEventListener("keydown", (ev) => {
     // 只有这几类键真的会滚；其它按键（含输入法）一律不算。
     // 输入框不在 box 里（共用 composer），所以这里的 keydown 一定是消息区上的。
-    if (SCROLL_KEYS.has(ev.key)) markUserScroll();
+    if (!SCROLL_KEYS.has(ev.key)) return;
+    markUserScroll(ev.key === "PageUp" || ev.key === "Home" ? -1 : 1);
   });
 
+  // 方向判定。rAF 合并 + 一帧最多量一次：一次滚动会连发十几个 scroll 事件，
+  // 每个都读 scrollHeight/clientHeight 是强制同步布局，连续划动就一顿一顿。
   let scrollTick = false;
   box.addEventListener("scroll", () => {
     if (scrollTick) return;
     scrollTick = true;
     requestAnimationFrame(() => {
       scrollTick = false;
-      // 程序性滚动的两道保险，都排在**主判据之前**：
-      //
-      // ① 值握手：setBoxTop 写进去的那个位置，见到就跳过。
-      //    标记记在**容器**上（`box._progTop`），不是标签上 —— 以前记在标签上，
-      //    而写的人散在五处、只有两处记得打招呼，剩下的每一脚都被当成用户上翻。
-      //    现在 30-chat.js 所有写 scrollTop 的地方都走 setBoxTop，天然带标记。
-      // ② 时间窗：程序刚写完 400ms 内的所有 scroll 一律不看。双 rAF 的第二脚、
-      //    ResizeObserver 的补滚都发生在前一脚"被消费"之后，只靠值握手会被漏掉。
-      const now0 = (typeof performance !== "undefined" && performance.now)
-        ? performance.now() : Date.now();
-      if (box._progAt != null && (now0 - box._progAt) < 400) {
-        box._progTop = null;
+      const top = box.scrollTop;
+      const prev = box._lastTop == null ? top : box._lastTop;
+      box._lastTop = top;        // 程序性滚动也更新：方向只跟"上一帧在哪"有关
+      const dy = top - prev;
+      if (!dy) return;
+      const gap = box.scrollHeight - top - box.clientHeight;
+      // ① 往下滚到了底 → 无条件开跟随。不看人手打点：程序滚到底只发生在
+      //    autoScroll 已经为 true 的时候，这条等于没变化；而触摸惯性（fling）
+      //    常常滚过 250ms 窗口才到底，要求打点就会「滚到底了却不跟随」。
+      if (dy > 0) {
+        if (gap < 80) t.autoScroll = true;
         return;
       }
-      if (box._progTop != null && Math.abs(box.scrollTop - box._progTop) < 2) {
-        box._progTop = null;
-        return;
-      }
-      box._progTop = null;
-      // 主判据：这 250ms 内有没有真实输入。没有 → 这次滚动是程序性的，
-      // 跟随态一个字都不改（否则交付收尾那几脚必然把 autoScroll 打死）。
-      const now = now0;
-      if (t._userScrollAt == null || (now - t._userScrollAt) > USER_SCROLL_WINDOW) return;
-      // 真实输入之后的滚动：按最新位置重算。打点不过期清空 —— 一次连续滚动
-      // 会连着来十几个 scroll，靠窗口自然过期就行，清掉反而会漏掉后半段。
-      t.autoScroll = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+      // ② 往上滚 → 关跟随，但**必须**是真实输入触发的：内容变矮（交付时清正文、
+      //    删气泡）会让浏览器把 scrollTop 夹小，那也是一次 dy<0，当成"用户上翻"
+      //    就会把跟随永久关掉。
+      const ua = t._userScrollAt;
+      if (ua == null || nowP() - ua > USER_SCROLL_WINDOW) return;
+      // 贴底时上滚没有可滚空间，无条件关会让人轻轻动一下就永久失去跟随
+      if (gap >= 80) t.autoScroll = false;
     });
   }, { passive: true });
 
@@ -550,66 +565,62 @@ function loadHistoryNow(t) {
 // 标签的右键菜单。
 // 注意名字不能叫 openTabMenu —— 80-editor.js 里已经有一个（编辑器文件标签用），
 // 脚本按序加载、后定义覆盖前面的，重名会让编辑器标签右键菜单整个失效。
+//
+// 菜单项**不再手写**：和任务台左栏共用 boardMenuItems（37-detached.js）。
+// 以前这里只有加载历史 / 关闭 / 删除三项，同一个应用里右键两次得到两套菜单，
+// 用户只能靠记。两个宿主差的只是"动作落到哪套对象上"。
 function openSessTabMenu(ev, key) {
   const t = S.tabs[key];
   if (!t) return;
   ev.preventDefault();
   ev.stopPropagation();
 
-  // ctx 是 index.html 里那个 #ctx 容器（DOM），不是函数。
-  // 手写一遍菜单项构造太啰嗦，封个小工具。
-  ctx.innerHTML = "";
-  const item = (label, fn, danger) => {
-    const b = document.createElement("button");
-    b.textContent = label;
-    if (danger) b.style.color = "var(--danger)";
-    b.addEventListener("click", () => { hideCtx(); fn(); });
-    ctx.appendChild(b);
-  };
-  const sep = () => ctx.appendChild(
-    Object.assign(document.createElement("div"), { className: "sep" }));
+  const ws = t.ws || S.workspace || "";
+  const items = (typeof boardMenuItems === "function") ? boardMenuItems({
+    ws,
+    item: { kind: "chat", id: t.sid, ws },
+    title: tabLiveTitle(t),
+    // 主界面没有终端面板：给了「新建终端」只会得到一个看不见的作业，
+    // 点下去像"没反应"，比没有这一项更糟。
+    allowTerm: false,
+    // 新建 / 删除必须走主界面自己那套：会话列表、标签栏、面板要一起刷，
+    // 不能只动任务台的 DT.items。
+    onNewSession: () => { if (typeof newSessionInWorkspace === "function") newSessionInWorkspace(); },
+    onDeleteChat: () => deleteSessionSoft(t),
+  }) : [];
 
-  const title = document.createElement("div");
-  title.className = "title";
-  title.textContent = tabLiveTitle(t);
-  ctx.appendChild(title);
-
-  item(t.rendered ? "重新加载历史" : "加载会话历史", () => {
-    t.rendered = false;          // 允许重新拉
-    loadHistoryNow(t);
-  });
-
-  sep();
-  item("关闭", () => closeTab(key));
-  item("关闭其他", () => {
-    // 只关**当前工作区可见的**：S.tabOrder 里还挂着别的项目的隐藏标签，
-    // 一起关掉等于在 A 里点一下，把 B 正在跑的会话连流带面板全干掉。
-    for (const k of S.tabOrder.slice()) {
-      const t2 = S.tabs[k];
-      if (k !== key && t2 && !t2.hidden) closeTab(k);
-    }
-  });
-  sep();
-  // 删除 = **软删除**（文件挪到 .ai/sessions/old），所以不弹确认：
-  // 一点就消失，但还能从文件夹里捞回来。
-  item("删除会话（挪到 sessions/old）", () => deleteSessionSoft(t), true);
-
-  // 插件项：会话标签的上下文（可以拿来做「导出这段对话」之类）
-  menuRender("chat", { key, sid: t.sid, tab: t, title: tabLiveTitle(t) }, {
-    item: (label, fn, danger) => {
-      const b = document.createElement("button");
-      b.textContent = label;
-      if (danger) b.style.color = "var(--danger)";
-      b.addEventListener("click", () => { hideCtx(); fn(); });
-      ctx.appendChild(b);
+  // 标签专属（任务台那边没有"标签"这个概念）
+  items.push({ sep: true });
+  items.push({
+    label: t.rendered ? "重新加载历史" : "加载会话历史",
+    fn: () => {
+      t.rendered = false;          // 允许重新拉
+      loadHistoryNow(t);
     },
-    sep,
+  });
+  items.push({ label: "关闭", fn: () => closeTab(key) });
+  items.push({
+    label: "关闭其他",
+    fn: () => {
+      // 只关**当前工作区可见的**：S.tabOrder 里还挂着别的项目的隐藏标签，
+      // 一起关掉等于在 A 里点一下，把 B 正在跑的会话连流带面板全干掉。
+      for (const k of S.tabOrder.slice()) {
+        const t2 = S.tabs[k];
+        if (k !== key && t2 && !t2.hidden) closeTab(k);
+      }
+    },
   });
 
-  ctx.classList.remove("hidden");
-  const r = ctx.getBoundingClientRect();
-  ctx.style.left = Math.min(ev.clientX, window.innerWidth - r.width - 8) + "px";
-  ctx.style.top = Math.min(ev.clientY, window.innerHeight - r.height - 8) + "px";
+  // 插件项：会话标签的上下文（可以拿来做「导出这段对话」之类）。
+  // 插件抛错不能连累整个菜单 —— 它挂了标签还得能关。
+  try {
+    menuRender("chat", { key, sid: t.sid, tab: t, title: tabLiveTitle(t) }, {
+      item: (label, fn, danger) => items.push({ label, fn, danger }),
+      sep: () => items.push({ sep: true }),
+    });
+  } catch (e) { /* 插件坏了就当没有插件项 */ }
+
+  if (typeof dtMenu === "function") dtMenu(ev.clientX, ev.clientY, items);
 }
 
 /**
@@ -665,6 +676,9 @@ function _flushOpenTabs() {
   if (!S.workspace) return;
   try {
     api("/api/state", { openTabs: snapshotOpenTabs() }).catch(() => { });
+    // 内存快照跟着改：切回这个工作区时标签栏要按刚才这组来（见 20-workspace.js
+    // 的 WS_SNAP）。少了这一步，切走再切回来会看到"新开的标签又没了"。
+    if (typeof wsSnapPatch === "function") wsSnapPatch({ openTabs: snapshotOpenTabs() });
   } catch (e) { /* 忽略 */ }
 }
 

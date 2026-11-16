@@ -13,13 +13,17 @@
 某个站点的 DOM 时，再考虑给特定站点写适配器。
 
 抓不到正文的常见原因（写给以后的自己）：
-    * 站点要 JS 渲染（微博、知乎、大部分 SPA）—— 只能拿到空壳
+    * 站点要 JS 渲染（微博、知乎、大部分 SPA）—— 普通模式只能拿到空壳，
+      传 render=True 走本机无头 Chrome 把 JS 跑完再取
     * 站点有反爬，直接 403 —— 换 UA 也没用，别在代码里硬刚
-    * 返回的是 GBK 页面 —— 这里按 apparent_encoding 猜，猜错就成乱码
+    * 返回的是 GBK 页面 —— 按 charset_normalizer 猜，猜不到才退 utf-8
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -30,6 +34,9 @@ import requests
 # 只会白烧 token，而且模型看到满屏 <div> 也没法提炼。
 MAX_BYTES = 1_500_000     # 只读这么多字节就断开，别把内存撑爆
 MAX_TEXT = 12_000         # 剥完标签后真正交给模型的字符数
+#: 调用方可以自己放大 max_text，但不是无上限：再大就是在烧上下文，
+#: 真要"从长页面里取某几段"应该用 grep 参数，而不是把整页塞进来。
+MAX_TEXT_CAP = 60_000
 TIMEOUT = 15
 
 # 假装成普通浏览器。不少站点对 requests 默认 UA 直接 403，
@@ -56,16 +63,29 @@ _NOISE_RE = re.compile(
 
 
 def _guess_encoding(raw: bytes) -> str:
-    """猜一段字节的编码。猜不出来就 utf-8。
+    """猜一段字节的编码，猜不出来就 utf-8。
 
     为什么不用 requests 的 apparent_encoding：那个属性走 r.content，
     stream=True 时流已被 iter_content 读光，再碰就是 RuntimeError。
-    这里先用 chardet（requests 的依赖，装了 requests 就有），
-    它判断中文页面（GBK/GB2312）比「一律 utf-8」准得多。
+
+    为什么优先 charset_normalizer：requests 2.3x 起自带的是它
+    （chardet 早就不是 requests 的依赖了）。以前这里 import chardet，
+    失败被 except 静默吞掉 → 等于永远返回 utf-8，GBK 页面必乱码。
     """
+    sample = raw[:65536]
+    try:
+        from charset_normalizer import from_bytes
+        best = from_bytes(sample).best()
+        enc = (getattr(best, "encoding", "") or "").strip()
+        # ascii 是 utf-8 的子集，别专门去用它（纯中文页不可能，但混排页会被判成 ascii）
+        if enc and enc.lower() not in ("ascii", "windows-1252"):
+            return enc
+    except Exception:
+        pass
+    # 装了 chardet 就用（可选），没装是常态 —— 不在这里静默吞掉整段逻辑
     try:
         import chardet
-        guess = chardet.detect(raw[:65536]) or {}
+        guess = chardet.detect(sample) or {}
         enc = (guess.get("encoding") or "").strip()
         conf = guess.get("confidence") or 0
         # 置信度太低时别信它，GBK/UTF-8 乱猜不如直接 utf-8 + replace
@@ -124,7 +144,39 @@ def _proxy_broken() -> bool:
         return False
 
 
-def _get(url: str) -> tuple:
+def _norm_headers(headers) -> dict:
+    """把调用方给的 headers 规整成 str->str，非法项丢掉、不抛错。
+
+    只透传，不做任何"帮着伪装一下"的加工（不改 Accept-Language、
+    不伪造 Referer）：凭据和身份由调用方自己负责，工具层不猜。
+    """
+    if not isinstance(headers, dict):
+        return {}
+    out = {}
+    for k, v in headers.items():
+        k, v = str(k or "").strip(), str(v if v is not None else "").strip()
+        # 带换行的 header 会被 requests 直接拒掉，报错信息还看不懂，
+        # 这里先挡一层，让它变成"这个头没生效"而不是整个请求炸掉。
+        if not k or "\n" in k or "\r" in k or "\n" in v or "\r" in v:
+            continue
+        out[k] = v
+    return out
+
+
+def cookie_header(cookie) -> str:
+    """cookie 既收整串（``"a=1; b=2"``）也收字典（``{"a": "1"}``）。
+
+    只拼成 Cookie 头，不做域匹配、不落盘、不持久化 —— 传一次用一次。
+    """
+    if not cookie:
+        return ""
+    if isinstance(cookie, dict):
+        return "; ".join("%s=%s" % (str(k).strip(), str(v).strip())
+                         for k, v in cookie.items() if str(k).strip())
+    return str(cookie).strip().replace("\n", "").replace("\r", "")
+
+
+def _get(url: str, headers: dict = None, timeout: int = TIMEOUT) -> tuple:
     """发一个 GET，返回 ``(ok, body, status, err, ctype)``。
 
     fetch 和 search 共用：stream 边读边攒、编码先看 header 再猜。
@@ -133,23 +185,27 @@ def _get(url: str) -> tuple:
     的是 10054 / ProxyError；直连往往反而是通的，所以再试一次不带代理的。
     """
     broken = _proxy_broken()
-    result = _get_with(url, trust_env=not broken)
+    result = _get_with(url, trust_env=not broken, headers=headers, timeout=timeout)
     if result[0] or broken:
         return result
     # 第一次失败就无条件直连再试一次。不做「错误串像不像代理问题」的判断：
     # 代理接受连接后立刻断开时是 10054（像上游挂了），超时也看不出是代理，
     # 猜错方向就会漏掉真正的病因。多打一次 GET 比让人从错误信息里猜便宜。
-    retry = _get_with(url, trust_env=False)
+    retry = _get_with(url, trust_env=False, headers=headers, timeout=timeout)
     return retry if retry[0] else result
 
 
-def _get_with(url: str, trust_env: bool) -> tuple:
+def _get_with(url: str, trust_env: bool, headers: dict = None,
+              timeout: int = TIMEOUT) -> tuple:
     """`_get` 的实际实现。`trust_env=False` 表示不走系统代理。"""
     try:
         sess = requests.Session()
         sess.trust_env = trust_env
+        # UA 是默认值，调用方给的 headers 覆盖它（同名键后写赢）
+        hdrs = {"User-Agent": UA}
+        hdrs.update(_norm_headers(headers))
         # stream=True + 手动读：防止对方返回一个几百 MB 的流把内存吃光
-        with sess.get(url, headers={"User-Agent": UA}, timeout=TIMEOUT,
+        with sess.get(url, headers=hdrs, timeout=timeout,
                       stream=True, allow_redirects=True) as r:
             status = r.status_code
             raw = b""
@@ -173,25 +229,421 @@ def _get_with(url: str, trust_env: bool) -> tuple:
             ctype = (r.headers.get("Content-Type") or "").lower()
             return True, body, status, "", ctype
     except requests.Timeout:
-        return False, "", 0, "请求超时（%d 秒）" % TIMEOUT, ""
+        return False, "", 0, "请求超时（%d 秒）" % timeout, ""
     except requests.RequestException as e:
         return False, "", 0, "请求失败：%s" % e, ""
 
 
-def fetch(url: str, max_text: int = MAX_TEXT) -> dict:
-    """取一个 http(s) 地址，返回 {"ok", "url", "status", "title", "text"}。
+#: 正文短于这个长度、又命中下面的特征词，就判定"没真拿到内容"。
+#: 阈值不能大：正常文章里出现"请登录 / 验证码"（评论区、登录按钮）很常见，
+#: 只有**整页就这么点字**的时候才说明抓到的是登录页本身。
+_BLOCK_MIN_CHARS = 1500
 
-    只允许 http/https —— 挡掉 file:// / ftp:// 之类，避免它被当成
-    读本地文件的旁路（虽然实际读不了，但没必要留这个口子）。
+#: 强特征词：整页只有这一样东西时才会出现，命中一个就够下结论。
+#: `login` / `password` 这类英语单词在正常文章里到处都是
+#: （"how to reset your password"），放进强词会让
+#: 一篇 1400 字的英文短文被判成登录页，直接抓失败。
+_BLOCK_STRONG = (
+    "请登录", "请先登录", "用户登录", "账号登录", "登录后查看", "扫码登录",
+    "登录名", "忘记密码",
+    "安全验证", "人机验证", "验证码", "访问被拒绝", "access denied",
+    "just a moment", "checking your browser", "cloudflare",
+    "403 forbidden", "401 unauthorized", "requires authentication",
+)
+#: 弱特征词：正常页面里也常见（右上角一个"登录"按钮、正文里一个 password），
+#: 单独命中不下结论，只有和别的特征词一起出现才算。
+_BLOCK_WEAK = ("登录", "密码", "sign in", "log in", "login", "password")
+
+
+_FORM_RE = re.compile(r"<form[^>]*>", re.I)
+_INPUT_RE = re.compile(r"<input[^>]*>", re.I)
+_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*["']([^"']*)["']""")
+
+#: 登录表单里「哪个 input 是账号 / 密码 / CSRF」的猜法，profile 可显式覆盖。
+_USER_FIELD_RE = re.compile(r"user|account|login|email|name", re.I)
+_PASS_FIELD_RE = re.compile(r"pass|pwd|secret", re.I)
+_CSRF_FIELD_RE = re.compile(r"authenticity_token|csrf|token", re.I)
+
+#: 登录态缓存存活时间（秒）。短于常见会话空闲超时，又够一轮连续翻页用 ——
+#: 同一个内网系统常常要连着开好几个页面，每次重登既慢又容易触发站点风控。
+_LOGIN_TTL = 20 * 60
+
+#: profile 名 -> (Cookie 整串, 过期时间戳)。**只在进程内存里，不落盘**。
+_LOGIN_CACHE = {}
+
+
+def _form_hint(html: str) -> str:
+    """从登录页 HTML 里抠出表单 action 和字段名，拼成一句"照着发"的提示。
+
+    为什么值得抠：内网站点未登录时回的是 200 + 登录表单，模型只知道"要登录"，
+    但不知道该 POST 到哪、字段叫 authenticity_token 还是 username。
+    回带这两个信息，它就不用再抓一次 DOM 去猜，一次就能写出可用的登录脚本。
+    """
+    h = html or ""
+    m = _FORM_RE.search(h)
+    if not m:
+        return ""
+    action = ""
+    for k, v in _ATTR_RE.findall(m.group(0)):
+        if k.lower() == "action":
+            action = v.strip()
+            break
+    names = []
+    for tag in _INPUT_RE.findall(h)[:40]:
+        attrs = {k.lower(): v for k, v in _ATTR_RE.findall(tag)}
+        t = (attrs.get("type") or "text").lower()
+        n = (attrs.get("name") or "").strip()
+        if n and t not in ("submit", "button", "image", "reset") and n not in names:
+            names.append(n)
+        if len(names) >= 6:
+            break
+    if not action and not names:
+        return ""
+    return ("；表单可以照这个发：action=%s fields=[%s]"
+            % (action or "?", ", ".join(names) or "?"))
+
+
+def _login_fields(html: str, prof: dict) -> dict:
+    """从登录页 HTML 里挑出 action / 账号字段 / 密码字段 / CSRF 隐藏字段。
+
+    profile 里显式给了 action / user_field / pass_field / csrf_field 就用它
+    的，没给才按名字猜。猜错了不影响排查 —— 登录失败时把猜到的字段名原样
+    报回去，照着改 profile 即可，不用再抓一次 DOM。
+    """
+    action = ""
+    m = _FORM_RE.search(html or "")
+    if m:
+        for k, v in _ATTR_RE.findall(m.group(0)):
+            if k.lower() == "action":
+                action = v.strip()
+                break
+    texts, hidden = [], {}
+    for tag in _INPUT_RE.findall(html or "")[:60]:
+        attrs = {k.lower(): v for k, v in _ATTR_RE.findall(tag)}
+        n = (attrs.get("name") or "").strip()
+        if not n:
+            continue
+        t = (attrs.get("type") or "text").lower()
+        if t == "hidden":
+            hidden[n] = attrs.get("value") or ""
+        elif t not in ("submit", "button", "image", "reset"):
+            texts.append(n)
+    user = str(prof.get("user_field") or "").strip()
+    if user not in texts:
+        user = next((n for n in texts if _USER_FIELD_RE.search(n)), "")
+        if not user and texts:
+            user = texts[0]
+    pwd = str(prof.get("pass_field") or "").strip()
+    if pwd not in texts:
+        pwd = next((n for n in texts if _PASS_FIELD_RE.search(n)), "")
+        if not pwd and len(texts) > 1:
+            pwd = texts[-1]
+    csrf = str(prof.get("csrf_field") or "").strip()
+    if csrf not in hidden:
+        csrf = next((n for n in hidden if _CSRF_FIELD_RE.search(n)), "")
+    return {"action": action,
+            "user_field": user or "username",
+            "pass_field": pwd or "password",
+            "csrf_field": csrf,
+            "hidden": hidden}
+
+
+def _looks_blocked(text: str, html: str = "") -> str:
+    """正文看着像登录/验证/拦截页时返回一句人话原因，否则返回 ""。
+
+    为什么必须显式报错、不能当正文返回：
+    要登录的站点（内网 Redmine 就是）未登录时回的是 **200 + 登录表单**。
+    以前这里无条件 ok=True，模型看到的是一堆"用户名 密码 登录"的字，
+    会当成正常页面去分析，白烧好几轮才发现根本没有内容。
+    宁可在工具层直说"这是登录页"，让模型当场决定换路（给 cookie / 换来源），
+    也不要让它自己从正文里认。
+
+    判定分两级，别一刀切：
+        * 命中任意一个**强特征**（登录名 / 忘记密码 / 验证码 / cloudflare…）→ 判
+        * 没有强特征时，弱特征要**凑够三个**才判 → 因为 "login" + "password"
+          这种搭配在正常英文文章里太常见（"how to reset your password"），
+          两个词就下结论会误杀短文章
+        * 只有一个弱特征（"登录"）→ 不判：正常短文章挂着登录按钮太常见了
+    """
+    s = (text or "").strip()
+    if not s or len(s) >= _BLOCK_MIN_CHARS:
+        return ""
+    low = s.lower()
+    strong = [h for h in _BLOCK_STRONG if h in low]
+    hits = strong + [h for h in _BLOCK_WEAK if h in low]
+    if not hits or (not strong and len(hits) < 3):
+        return ""
+    # 文案要给"下一步怎么做"，不是"为什么不行" —— 只写"去传 cookie"，而模型手上
+    # 根本没有 cookie，它就会当成死路放弃（实测：撞 Redmine 后直接换来源）。
+    return ("页面是登录/验证/拦截页，不是正文（命中 %s，全文仅 %d 字）。"
+            "① 手上已有 cookie 就传 cookie 参数；"
+            "② 内网站点配过 fetch_profiles 的，传 login_profile=\"名字\" 让工具自己"
+            "登录（凭据在 agent_config.json 里，**不要在这里传账号密码**）；"
+            "没配就先让用户加一条；"
+            "③ 只有连登录页都不是（SSO / 验证码 / Cloudflare）才换来源。"
+            "%s" % (" / ".join(hits[:4]), len(s), _form_hint(html)))
+
+
+def login_with_profile(prof: dict, timeout: int = TIMEOUT) -> tuple:
+    """按 profile 做一次表单登录，返回 ``(Cookie 串, 错误原因)``。
+
+    流程：GET 登录页 → 抠 action / 字段 / CSRF → POST → 用「是否还是登录页」
+    判成功 → 收 session 的 cookie。profile 字段：login_url / username /
+    password（必填），action / user_field / pass_field / csrf_field / extra
+    （可选，覆盖自动探测）。
+
+    凭据只在本函数的局部变量里活：不打印、不进返回值、不落盘。失败原因也
+    只说「仍是登录页」+ 猜到的字段名，不会把账号密码带出去。
+    """
+    login_url = str(prof.get("login_url") or "").strip()
+    user = str(prof.get("username") or "")
+    pwd = str(prof.get("password") or "")
+    if not login_url or not user or not pwd:
+        return "", "profile 缺 login_url / username / password"
+    if not re.match(r"^https?://", login_url, re.I):
+        return "", "login_url 只支持 http/https 地址"
+
+    sess = requests.Session()
+    hdrs = {"User-Agent": UA}
+    try:
+        r = sess.get(login_url, headers=hdrs, timeout=timeout)
+    except requests.RequestException as e:
+        return "", "打开登录页失败：%s: %s" % (type(e).__name__, e)
+    page = r.text or ""
+    fields = _login_fields(page, prof)
+    action = str(prof.get("action") or fields["action"] or "").strip()
+    target = urllib.parse.urljoin(login_url, action or login_url)
+    data = dict(fields["hidden"])
+    data[fields["user_field"]] = user
+    data[fields["pass_field"]] = pwd
+    for k, v in (prof.get("extra") or {}).items():
+        data[str(k)] = str(v)
+    try:
+        r2 = sess.post(target, data=data, headers=hdrs, timeout=timeout,
+                       allow_redirects=True)
+    except requests.RequestException as e:
+        return "", "提交登录表单失败：%s: %s" % (type(e).__name__, e)
+
+    raw = r2.text or ""
+    why = _looks_blocked(html_to_text(raw), raw)
+    if why:
+        return "", ("登录没成功（仍是登录页）。猜到的字段：action=%s user=%s "
+                    "pass=%s csrf=%s —— 对不上就在 profile 里显式指定"
+                    % (action or "?", fields["user_field"],
+                       fields["pass_field"], fields["csrf_field"] or "-"))
+    ck = "; ".join("%s=%s" % (c.name, c.value) for c in sess.cookies)
+    if not ck:
+        return "", "提交后没拿到任何 cookie（站点可能不靠 cookie 维持会话）"
+    return ck, ""
+
+
+def grep_text(text: str, grep: str, context: int = 2,
+              limit: int = 200) -> tuple:
+    """只留下命中关键词的行（带前后 ``context`` 行），返回 ``(文本, 命中行数)``。
+
+    多个关键词用 ``|`` / 逗号 / 空格分隔都行。一行都没命中时**原样返回原文**
+    并把命中数报 0：返回空字符串会让调用方以为"页面没内容"，其实是词写错了；
+    而"命中但行数没减少"（上下文把整页都覆盖了）也必须能和"没命中"区分开，
+    所以要回命中数，不能只看长度差。
+    """
+    words = [w for w in re.split(r"[|,，\s]+", grep or "") if w.strip()]
+    if not words or not text:
+        return text, 0
+    pat = re.compile("|".join(re.escape(w) for w in words), re.I)
+    lines = text.splitlines()
+    keep = [False] * len(lines)
+    hit = 0
+    for i, ln in enumerate(lines):
+        if pat.search(ln):
+            hit += 1
+            for j in range(max(0, i - context), min(len(lines), i + context + 1)):
+                keep[j] = True
+    if not hit:
+        return text, 0
+    out = [ln for i, ln in enumerate(lines) if keep[i]]
+    if len(out) > limit:
+        out = out[:limit] + ["……（命中行太多，只留前 %d 行）" % limit]
+    return "\n".join(out), hit
+
+
+# ---------------------------------------------------------------------------
+# 无头浏览器渲染（render=True 时用）
+#
+# 为什么不引 puppeteer / playwright：
+#   工程零第三方依赖；playwright 要整条 Chromium，几十 MB，启动、内存、
+#   常驻进程全都要管。而「把 JS 跑完、把 DOM 吐出来」Chrome 自己有
+#   `--headless=new --dump-dom`，subprocess 一行搞定，不用 CDP、不用端口。
+#
+# 代价（写在这里省得以后当成 bug 查）：
+#   `--dump-dom` 没有「设请求头」的参数，cookie 带不进去。所以 render 只解决
+#   「公开的 SPA 页面抓回来是空壳」，**登录态页面仍然传 cookie 走普通模式**。
+# ---------------------------------------------------------------------------
+
+#: 换机器 / 换浏览器不用改代码，设这个环境变量指到 exe 即可
+CHROME_ENV = "AGENT_CHROME"
+_CHROME_PATHS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+#: 渲染出的 DOM 只留这么多字节，剩下的没意义（本来就是给模型读的文本）
+MAX_RENDER_BYTES = 3_000_000
+#: Chrome 同 profile 不能并发，两个请求同时渲染会互相踢掉
+_render_lock = threading.Lock()
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def find_chrome() -> str:
+    """返回可用的 Chrome / Edge 可执行文件路径；找不到返回空串。"""
+    p = (os.environ.get(CHROME_ENV) or "").strip()
+    if p and os.path.isfile(p):
+        return p
+    for p in _CHROME_PATHS:
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _kill_tree(pid: int) -> None:
+    """整棵进程树杀掉。Chrome 自己会拉起一堆 renderer，只 kill 父进程会留垃圾。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, creationflags=_NO_WINDOW)
+        else:
+            os.kill(pid, 9)
+    except Exception:
+        pass
+
+
+def _render_html(url: str, timeout: int = TIMEOUT) -> tuple:
+    """用无头 Chrome 打开 url、等 JS 跑完，返回 ``(ok, html, err)``。
+
+    串行执行（:_render_lock）：Chrome 同一个 user-data-dir 不能并发打开，
+    否则后来的那个直接把前一个踢掉，两边都拿不到完整 DOM。
+    """
+    exe = find_chrome()
+    if not exe:
+        return False, "", ("没找到 Chrome/Edge —— render 不可用。"
+                           "可用环境变量 %s 指定 exe 路径，或去掉 render 走普通抓取"
+                           % CHROME_ENV)
+    budget = min(max(int(timeout), 5) * 700, 8000)
+    profile = os.path.join(tempfile.gettempdir(), "agent_chrome_profile")
+    args = [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+            "--no-default-browser-check", "--disable-extensions",
+            "--disable-background-networking", "--disable-sync",
+            "--disable-features=Translate,MediaRouter", "--mute-audio",
+            "--hide-scrollbars", "--user-data-dir=" + profile,
+            "--virtual-time-budget=%d" % budget, "--dump-dom", url]
+    with _render_lock:
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    creationflags=_NO_WINDOW)
+        except Exception as e:
+            return False, "", "启动无头浏览器失败：%s: %s" % (type(e).__name__, e)
+        try:
+            out, err = proc.communicate(timeout=timeout + 10)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc.pid)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return False, "", ("无头浏览器渲染超时（%d s）—— 页面可能一直挂着长连接，"
+                               "换个来源或者别用 render" % (timeout + 10))
+    html = (out or b"")[:MAX_RENDER_BYTES].decode("utf-8", "replace")
+    if not html.strip():
+        tail = (err or b"").decode("utf-8", "replace").strip()[-300:]
+        return False, "", ("无头浏览器没有输出 DOM%s"
+                           % (("：" + tail) if tail else "（页面可能是纯下载/非 HTML）"))
+    return True, html, ""
+
+
+def fetch(url: str, max_text: int = MAX_TEXT, cookie=None, headers=None,
+          timeout: int = TIMEOUT, grep: str = "", render: bool = False,
+          login: dict = None) -> dict:
+    """取一个 http(s) 地址，返回 {"ok", "url", "status", "title", "text", ...}。
+
+    参数：
+        url       只允许 http/https —— 挡掉 file:// / ftp:// 之类，避免它被
+                  当成读本地文件的旁路（虽然实际读不了，但没必要留这个口子）。
+        max_text  交给模型的字符数上限（500 ~ MAX_TEXT_CAP）。长页面硬截前 N 字
+                  经常切不到正文，那种情况改用 grep。
+        cookie    登录态，整串 ``"a=1; b=2"`` 或 ``{"a": "1"}`` 都行。**显式传**：
+                  工具自己不读浏览器凭据、不持久化，传一次用一次。
+        headers   额外请求头，只透传不加工（UA 可被覆盖）。
+        timeout   单次请求超时秒数（5 ~ 60）。
+        grep      只保留命中关键词的行（±2 行），多个词用 | 或空格分隔。
+        render    True 时用无头 Chrome 把 JS 跑完再取 DOM —— 只对「公开站点
+                  抓回来是空壳」有用。带来两个副作用：① 拿不到 HTTP 状态码
+                  （返回里 status 是 None）；② 带不了 cookie，登录态页面
+                  仍然要传 cookie 走 render=False。
+        login    登录 profile（由调用方从 agent_config.json 的 fetch_profiles
+                  里取出来传进来）：有值时先表单登录拿 cookie 再抓。字段
+                  login_url / username / password，可选 action / user_field /
+                  pass_field / csrf_field / extra 覆盖自动探测。**凭据不进
+                  返回值、不打印、不落盘**；显式传的 cookie 优先级更高。
     """
     url = (url or "").strip()
     if not url:
         return {"ok": False, "error": "url 不能为空"}
     if not re.match(r"^https?://", url, re.I):
         return {"ok": False, "error": "只支持 http/https 地址"}
-    ok, body, status, err, ctype = _get(url)
-    if not ok:
-        return {"ok": False, "error": err}
+
+    try:
+        max_text = max(500, min(int(max_text or MAX_TEXT), MAX_TEXT_CAP))
+    except (TypeError, ValueError):
+        max_text = MAX_TEXT
+    try:
+        timeout = max(5, min(int(timeout or TIMEOUT), 60))
+    except (TypeError, ValueError):
+        timeout = TIMEOUT
+
+    hdrs = _norm_headers(headers)
+    ck = cookie_header(cookie)
+    login_note = ""
+    if login and not ck:
+        # 显式 cookie 优先：手上现成的登录态比自动登录更可信，也更好排查。
+        if render:
+            return {"ok": False, "url": url,
+                    "error": "render 模式带不了 cookie，登录态页面请去掉 render 再传 login"}
+        name = str(login.get("name") or "")
+        hit = _LOGIN_CACHE.get(name) if name else None
+        if hit and hit[1] > time.time():
+            ck = hit[0]
+            login_note = "复用 profile「%s」的登录态" % name
+        else:
+            ck, lerr = login_with_profile(login, timeout=timeout)
+            if lerr:
+                return {"ok": False, "url": url,
+                        "error": "登录失败%s：%s"
+                                 % (("（profile=%s）" % name) if name else "", lerr)}
+            if name:
+                _LOGIN_CACHE[name] = (ck, time.time() + _LOGIN_TTL)
+            login_note = ("已按 profile「%s」登录" % name) if name else "已登录"
+    if ck:
+        # 走 Cookie 头而不是 requests 的 cookies=：和 headers 同一条路径，
+        # 调用方给什么就是什么，不额外做域匹配 / 去重 / 存储。
+        hdrs["Cookie"] = ck
+
+    ok, body, status, err, ctype = None, "", None, "", ""
+    render_note = ""
+    if render:
+        ok, body, err = _render_html(url, timeout=timeout)
+        if not ok:
+            return {"ok": False, "url": url, "error": err}
+        # Chrome 只吐 DOM，没有 HTTP 码；给 None 而不是 0，上游才不会印出 "HTTP 0"
+        status, ctype = None, "text/html"
+        render_note = ("已用无头 Chrome 渲染（渲染模式带不了 cookie，"
+                       "登录态页面请去掉 render 改传 cookie）"
+                       if ck else "已用无头 Chrome 渲染后取正文")
+    else:
+        ok, body, status, err, ctype = _get(url, headers=hdrs, timeout=timeout)
+        if not ok:
+            return {"ok": False, "error": err}
 
     # 纯文本 / JSON / XML 直接返回，别去剥标签（JSON 里的 <> 会被误伤）
     if ("json" in ctype or "xml" in ctype or "text/plain" in ctype):
@@ -204,6 +656,24 @@ def fetch(url: str, max_text: int = MAX_TEXT) -> dict:
     if m:
         title = _SPACE_RE.sub(" ", _TAG_RE.sub("", m.group(1))).strip()[:200]
 
+    if status and status >= 400:
+        return {"ok": False, "url": url, "status": status, "title": title,
+                "error": "HTTP %d：%s"
+                         % (status, _SPACE_RE.sub(" ", text)[:300])}
+
+    # 登录页必须在截断/过滤之前判：截断会把特征词切掉，过滤更是直接筛没
+    blocked = _looks_blocked(text, body)
+    if blocked:
+        # 不单给 text：调用方拿到 ok=False 就直接抛错，这个字段永远不会被读。
+        # 片段拼在 error 尾巴上，人还能一眼看出拦在哪里。
+        return {"ok": False, "url": url, "status": status, "title": title,
+                "error": "%s 开头是：%s"
+                         % (blocked, _SPACE_RE.sub(" ", text)[:120])}
+
+    total = len(text)
+    hits = 0
+    if grep:
+        text, hits = grep_text(text, grep)
     truncated = len(text) > max_text
     if truncated:
         text = text[:max_text]
@@ -212,9 +682,23 @@ def fetch(url: str, max_text: int = MAX_TEXT) -> dict:
     # 只给 text 会导致回灌空字符串 —— 模型会以为"抓到了但内容为空"，
     # 于是一边说抓不到一边放弃。两个字段都放，谁读都不会落空。
     out = {"ok": True, "url": url, "status": status, "title": title,
-           "chars": len(text), "text": text, "content": text}
-    if truncated:
-        out["note"] = "内容过长，只保留前 %d 字" % max_text
+           "chars": len(text), "total_chars": total,
+           "text": text, "content": text}
+    if grep and hits:
+        out["note"] = ("已按「%s」过滤：命中 %d 行，原文 %d 字 → %d 字"
+                       % (grep, hits, total, len(text)))
+    elif grep:
+        # 一处都没命中时 grep_text 会原样返回，这里必须说清是"没命中"，
+        # 否则调用方会以为过滤生效了、只是页面本来就这么长。
+        out["note"] = "「%s」在这个页面里一处都没命中，以下是原文" % grep
+    elif truncated:
+        out["note"] = ("内容过长，只保留前 %d 字（原文 %d 字）—— "
+                       "要别处请传 grep 定位，或传 save=true 落盘后再分段读"
+                       % (max_text, total))
+    if login_note:
+        out["note"] = (out["note"] + "；" + login_note) if out.get("note") else login_note
+    if render_note:
+        out["note"] = (out["note"] + "；" + render_note) if out.get("note") else render_note
     return out
 
 
@@ -386,8 +870,14 @@ def search_api(query: str, count: int = 8, cfg: dict = None) -> dict:
     return {"ok": True, "engine": "deepseek", "query": q, "results": items}
 
 
-def fetch_api(url: str, cfg: dict = None) -> dict:
-    """走 DeepSeek 官方抓取接口（返回 Markdown），结构兼容 `fetch()`。"""
+def fetch_api(url: str, cfg: dict = None, max_text: int = None) -> dict:
+    """走 DeepSeek 官方抓取接口（返回 Markdown），结构兼容 `fetch()`。
+
+    ``max_text`` 与 `fetch()` 同口径（500 ~ ``MAX_TEXT_CAP``，缺省 ``MAX_TEXT``）：
+    官方接口一次能回两万字，长页面照样要截，截多少交给调用方定。不传的
+    话调用方默认值会和本地抓取差一截 —— 同一个工具两条路返回的长度不同，
+    模型很难自己发现。
+    """
     u = (url or "").strip()
     if not u:
         return {"ok": False, "error": "url 不能为空"}
@@ -417,13 +907,21 @@ def fetch_api(url: str, cfg: dict = None) -> dict:
     if not text:
         return {"ok": False, "error": "抓到了但没有正文（站点可能不给抓）"}
     title = str(data.get("title") or "")
-    truncated = len(text) > MAX_TEXT
+    try:
+        limit = max(500, min(int(max_text or MAX_TEXT), MAX_TEXT_CAP))
+    except (TypeError, ValueError):
+        limit = MAX_TEXT
+    total = len(text)
+    truncated = total > limit
     if truncated:
-        text = text[:MAX_TEXT]
+        text = text[:limit]
+    # total_chars 必须给：调用方拿它判断"是不是被截了"，缺了这字段那边取到
+    # None，只能把截断当成完整长度报给模型。
     out = {"ok": True, "url": u, "status": 200, "title": title,
-           "chars": len(text), "text": text, "content": text}
+           "chars": len(text), "total_chars": total,
+           "text": text, "content": text}
     if truncated:
-        out["note"] = "内容过长，只保留前 %d 字" % MAX_TEXT
+        out["note"] = "内容过长，只保留前 %d 字（原文 %d 字）" % (limit, total)
     return out
 
 

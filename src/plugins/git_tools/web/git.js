@@ -612,6 +612,32 @@ function gitPathInRepo(path) {
   return false;
 }
 
+/**
+ * 把菜单条目画进一个容器里（文件树右键和面板内右键共用）。
+ *
+ * 抽出来的原因：文件树右键的 `Git ▸` 要起独立浮层（不能再用内核那个单例
+ * `#ctx`），条目内容却和面板里一模一样，写两份必然走偏。
+ */
+function gitMenuItems({ item, sep }, node, isDir) {
+  const targets = gitTargets(node);
+  item("暂存（git add）", () => gitDo("add", { targets: targets }, "已暂存"));
+  item("取消暂存", () => gitDo("unstage", { targets: targets }, "已取消暂存"));
+  sep();
+  item("撤销改动…", () => gitDiscard(targets), true);
+  item("对比 HEAD", () => gitDiff(node.fsPath));
+  sep();
+  item("忽略（写 .gitignore）", () => gitDo("ignore",
+    { path: node.fsPath, name: node.name, detach: false }, "已加入 .gitignore"));
+  item("忽略并从版本控制摘除", () => gitDo("ignore",
+    { path: node.fsPath, name: node.name, detach: true }, "已忽略并摘除"), true);
+  if (isDir) {
+    sep();
+    item("在这个仓库 fetch", () => gitDo("fetch", { path: node.fsPath },
+                                       "已 fetch"));
+    item("查看提交历史", () => gitShowLog(node.fsPath));
+  }
+}
+
 function gitMenu(ev, node, isDir) {
   ev.preventDefault();
   ev.stopPropagation();
@@ -633,23 +659,7 @@ function gitMenu(ev, node, isDir) {
   const sep = () => ctx.appendChild(
     Object.assign(document.createElement("div"), { className: "sep" }));
 
-  const targets = gitTargets(node);
-  item("暂存（git add）", () => gitDo("add", { targets: targets }, "已暂存"));
-  item("取消暂存", () => gitDo("unstage", { targets: targets }, "已取消暂存"));
-  sep();
-  item("撤销改动…", () => gitDiscard(targets), true);
-  item("对比 HEAD", () => gitDiff(node.fsPath));
-  sep();
-  item("忽略（写 .gitignore）", () => gitDo("ignore",
-    { path: node.fsPath, name: node.name, detach: false }, "已加入 .gitignore"));
-  item("忽略并从版本控制摘除", () => gitDo("ignore",
-    { path: node.fsPath, name: node.name, detach: true }, "已忽略并摘除"), true);
-  if (isDir) {
-    sep();
-    item("在这个仓库 fetch", () => gitDo("fetch", { path: node.fsPath },
-                                       "已 fetch"));
-    item("查看提交历史", () => gitShowLog(node.fsPath));
-  }
+  gitMenuItems({ item, sep }, node, isDir);
 
   ctx.classList.remove("hidden");
   const r = ctx.getBoundingClientRect();
@@ -925,17 +935,72 @@ function gitOptsMenu(ev) {
   ctx.style.top = Math.min(ev.clientY, window.innerHeight - r.height - 8) + "px";
 }
 
-/** 文件树右键的二级入口：只对"这一条路径"动手。 */
+/**
+ * 文件树右键的「Git ▸」：独立浮层贴主菜单右侧展开。
+ *
+ * 以前借道 `gitMenu` —— 它第一句就是 `ctx.innerHTML = ""`，等于把一级菜单
+ * 清空重画成 Git 菜单、还挪到屏幕中间。用户看到的就是"鼠标刚好停在 Git 上，
+ * 一级菜单整块没了"。现在和 `SVN ▸` / `SSH ▸` 一样起独立浮层，一级菜单
+ * 原地不动、也不会被压住。
+ */
 function gitTreeSubmenu(path, isDir) {
   if (!path) return;
   const name = String(path).split(/[\\/]/).pop() || path;
-  const fake = { fsPath: path, name: name, kind: isDir ? "dir" : "file",
+  // gitTargets / gitDo 只认这几个字段，不用真的挂到面板树里
+  const node = { fsPath: path, name: name, kind: isDir ? "dir" : "file",
                  children: [], total: 0, color: "" };
-  // 复用同一个菜单渲染：它只要坐标，这里贴当前窗口中间
-  const ev = { preventDefault() {}, stopPropagation() {},
-               clientX: Math.round(window.innerWidth / 2),
-               clientY: Math.round(window.innerHeight / 3) };
-  gitMenu(ev, fake, isDir);
+
+  const box = document.createElement("div");
+  box.className = "ctx";
+  box.style.position = "fixed";
+
+  const title = document.createElement("div");
+  title.className = "title";
+  title.textContent = "Git：" + name + (isDir ? "/" : "");
+  box.appendChild(title);
+
+  const item = (label, fn, danger) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (danger) b.style.color = "var(--danger)";
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeSub();
+      // 双栏级联时主菜单还开着，而 stopPropagation 把 document 上的 hideCtx
+      // 挡住了 —— 选中一项之后得自己把主菜单收起来
+      hideCtx();
+      fn();
+    });
+    box.appendChild(b);
+  };
+  const sep = () => box.appendChild(
+    Object.assign(document.createElement("div"), { className: "sep" }));
+
+  gitMenuItems({ item, sep }, node, isDir);
+
+  document.body.appendChild(box);
+
+  if (typeof ctxSubPlace === "function") {
+    ctxSubPlace(box);
+  } else {
+    // 老内核：宁可落屏幕左上，也不去动一级菜单
+    box.style.left = "8px";
+    box.style.top = "8px";
+  }
+
+  function closeSub() {
+    box.remove();
+    if (typeof ctxSubClosed === "function") ctxSubClosed(box);
+  }
+  // 关闭时机交给内核统一管：换项 / 主菜单收起 / 点外面 / 滚动 / Esc / 移开
+  if (typeof ctxSubOpen === "function") {
+    ctxSubOpen(box, closeSub);
+  } else {
+    const onDoc = (ev) => { if (!box.contains(ev.target)) closeSub(); };
+    setTimeout(() => document.addEventListener("click", onDoc, true), 0);
+    document.addEventListener("scroll", closeSub, true);
+    window.addEventListener("blur", closeSub);
+  }
 }
 
 // 建视图 + 注册。顺序不能反：viewRegister 之后 switchView 才认得 git

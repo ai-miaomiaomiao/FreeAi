@@ -77,6 +77,7 @@ import agent_viewgate  # noqa: E402  按工作区类型决定插件图标显示
 import agent_tasks  # noqa: E402
 import agent_todo  # noqa: E402
 import agent_tools  # noqa: E402
+import agent_watch  # noqa: E402  卡死取证：在飞请求表 + 全线程栈（只观测）
 import agent_wechat  # noqa: E402
 import model_tips     # noqa: E402  模型提示语外置表（src/modeltips/*.json）
 import ssh_search     # noqa: E402  远程工作区（UNC）的 SSH 搜索
@@ -95,6 +96,21 @@ GLOBAL_DIR = os.path.join(ROOT_DIR, ".ai")
 #: 单个上传文件的上限（拖拽进来的）。分块读写，所以内存不跟文件大小挂钩，
 #: 这里只是防"一个 4G 的镜像把磁盘塞满"这种事。
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+
+#: 卡死判定要排除的长请求（它们本来就慢，挂几秒是正常的）。
+#: 只用于 agent_watch 的分类，不影响任何路由行为。
+_LONG_PREFIXES = ("/api/chat/live", "/api/chat/send", "/api/exec",
+                  "/api/exec_stream", "/api/shell", "/api/restart",
+                  "/api/plugin/adb_tools/run")
+
+
+def _req_kind(path: str) -> str:
+    """把请求分成 long / short（只给卡死判定用，不影响路由）。"""
+    p = str(path or "").split("?")[0]
+    for x in _LONG_PREFIXES:
+        if p.startswith(x):
+            return "long"
+    return "short"
 
 DEFAULTS = {
     "base_url": "https://xxx/chat/completions",
@@ -419,6 +435,25 @@ STORE = agent_llm.SessionStore()      # 兼容老代码：始终指向活动根�
 _STORES: dict = {}
 _INFLIGHT: dict = {}                  # 会话键 -> 开始时间：同一会话不允许并发跑两轮
 _INFLIGHT_LOCK = threading.Lock()
+# 排队中的「人工作业回执」：会话键 -> {ws, sid, entry, digest}。
+#
+# 为什么要排队：人点「完成」时那一轮可能**刚好还在跑**（典型是模型已经交出
+# 结论、只剩最后几次落盘）。这时 `_kick_handoff_resume` 抢不到会话锁，以前
+# 直接 return False —— 回执既没排上队也没留标记，那一轮跑完后再没人触发，
+# 回执永久丢失（用户视角：「等流程跑完再点完成就没反应了」）。
+# 放进这张表，等这一轮释放会话锁时由 `_release_session` 接手补跑。
+# 只放内存：补跑的触发点 `_release_session` 与排队发生在同一个进程里，
+# 进程重启时那一轮本身也没了，落盘反而会留下一份没人清的孤儿回执。
+_HANDOFF_PENDING: dict = {}
+# 排队的回执多久自己再敲一次、最多敲几次。
+#
+# 为什么需要：唯一会来取队列的是 `_release_session`（那一轮自己收尾时调）。
+# 那一轮的线程要是死了，就没人来取；`_INFLIGHT_STALE_SEC` 虽然有 30 分钟的
+# 僵尸判定，但要等到**下一次有人去抢同一把锁**才生效 —— 人点了「完成」就
+# 一直没人再动这个会话，界面看起来就是「点了没反应」。
+# 60 秒 × 30 次 ≈ 半小时，正好覆盖 _INFLIGHT_STALE_SEC；超过就只留痕不再扰。
+_HANDOFF_RETRY_SEC = 60.0
+_HANDOFF_RETRY_MAX = 30
 # 显式「停止」请求表：会话键 -> 置位时间。
 #
 # 为什么不能只靠「客户端断开」：前端 abort 后，TCP 断开在内核层面未必立刻
@@ -441,6 +476,9 @@ _INBOX_LOCK = threading.Lock()
 _INBOX_LIVE: set = set()
 # 超过这么久还没释放的占用视为僵尸，允许抢占（用户视角：不能因为一次异常
 # 就永久锁死一个会话）。30 分钟远大于正常单轮耗时，误伤概率极低。
+# **只管抢占这一件事**：`_chat_active_snapshot` 上报在途会话不再按它过滤 ——
+# 否则一轮跑过 30 分钟就会从 active 列表里消失，界面上「运行中」自己掉线，
+# 而那一轮其实还在跑（用户能看到的只有状态莫名消失）。
 _INFLIGHT_STALE_SEC = 1800.0
 # 已经点了「停止」的会话，新消息最多再等这么久就强行接管。
 # 为什么要等而不是直接抢：旧线程可能正在写历史/落盘，硬抢会和它交错。
@@ -981,6 +1019,9 @@ def _shell_tui_hint(job_id, text) -> None:
 def _shell_pump_remote(job_id, cli, chan) -> None:
     """远程交互式 channel → _TERM_JOBS。没有哨兵：真 PTY 自己会打提示符。"""
     buf = ""   # 尾部滚动缓冲：提示符可能被切在两个 chunk 之间，得攒起来认
+    # transport 提前取好：判断连接死活要它（见下面的判活段）。
+    tr = getattr(chan, "transport", None)
+    ticks = 0
     try:
         while True:
             if chan.recv_ready():
@@ -1004,8 +1045,28 @@ def _shell_pump_remote(job_id, cli, chan) -> None:
                 # 放在 _shell_track_cwd 之后：刚退出程序那一刻提示符会先复位 tui 标志。
                 _shell_tui_hint(job_id, clean)
                 continue
-            if not chan.active:
+            # ---- 判活 ----
+            # 只看 `chan.active` 是不够的：它只反映"本地有没有收到关闭"。
+            # 连接半死（拔网线 / NAT 超时 / 远端 sshd 被杀）时对端早就没了，
+            # FIN 却收不到，`active` 一直是 True —— 这个循环于是无限空转，
+            # 界面永远「运行中」，`_term_job_finish` 永远不执行（用户看到的
+            # 就是"终端卡住了好久不动"，见 md/远程终端卡在运行中.md）。
+            # 所以再认三条：
+            #   closed / eof_received —— channel 已经结束（老 paramiko 没有 closed）
+            #   transport 不活跃      —— ssh_workspace.open_shell 开了 keepalive，
+            #                            连丢 3 次心跳后 paramiko 自己关连接
+            if not chan.active or getattr(chan, "closed", False) \
+                    or getattr(chan, "eof_received", False):
                 break
+            if tr is not None and not tr.is_active():
+                break
+            # 这条 shell 已经被摘掉（用户点了停止 / 从列表移除）：线程自己退出，
+            # 别留一条对着废连接空转的线程。1s 查一次足够，不必每 80ms 抢锁。
+            ticks += 1
+            if ticks % 13 == 0:
+                with _SHELL_LOCK:
+                    if job_id not in _SHELLS:
+                        break
             time.sleep(0.08)
     except Exception:
         pass
@@ -1705,7 +1766,7 @@ def _find_path_local(root, tail, limit=20) -> list:
         if time.time() > end:
             break
         dirnames[:] = [d for d in dirnames
-                       if d not in FIND_PATH_SKIP and not d.startswith(".")]
+                       if d not in FIND_PATH_SKIP and not (d.startswith(".") and d != ".ai")]
         if name not in {f.lower() for f in filenames}:
             continue
         for fn in filenames:
@@ -1945,6 +2006,108 @@ def _flow_note(text, limit=800):
     return s[-limit:] if len(s) > limit else s
 
 
+def _flow_default_next(stage, ctx) -> str:
+    """模型忘了交棒时，按默认顺序推进到哪一步。
+
+    以前直接取 `next[0]`。可 `apply` 的 `next` 把自己排在首位之后，`next[0]`
+    就成了「再来一轮」—— 而这一步可能是**干完了却忘了交棒**，那样会白转一圈。
+    所以先看清单：还有没做完的就继续 apply（接着干），全做完才按顺序往下走。
+
+    清单本来是模型自己写的（`todo` 工具），它忘了交棒时最该信的就是这份清单。
+    读失败 / 没有清单 → 一律按原来的顺序走，绝不因为读不到盘把流程卡住。
+    """
+    nxt_list = [str(x) for x in ((stage or {}).get("next") or ())]
+    first = nxt_list[0] if nxt_list else ""
+    sid = str((stage or {}).get("id") or "")
+    # 清单全做完 / 没有清单：跳过「自己」，取后面第一个 —— 忘交棒不等于没干完，
+    # 干完了就该往下走，不能因为 apply 排在 next 首位就白转一圈。
+    after = [x for x in nxt_list if x != sid]
+    try:
+        left = agent_actions.pending_todo_items(ctx or {})
+    except Exception as e:             # noqa: BLE001
+        print("[warn] 兜底取下一跳时读不到待办（按默认顺序）：%s" % e)
+        return after[0] if after else first
+    if left and sid and sid in nxt_list:
+        print("[flow] 阶段 %s 忘了交棒且清单还剩 %d 项，再来一轮" % (sid, len(left)))
+        return sid
+    return after[0] if after else first
+
+
+def _has_open_handoff(ai_dir, sess_id) -> bool:
+    """本会话是否还有人没做完的活（读盘，不缓存）。
+
+    编排层每一步都要问一次：有就**不催棒、不推进**（详见 `_handoff_hold`）。
+    不缓存是有意的 —— 模型可能在同一步里自己用 handoff 的 done/cancel 把活
+    结掉，缓存住就会白停一步。
+    """
+    try:
+        return bool(ai_dir and sess_id
+                    and agent_handoff.open_items(ai_dir, sess_id))
+    except Exception:
+        return False
+
+
+def _handoff_hold(ai_dir, sess_id, mode_id, stage_id, notes) -> str:
+    """人工作业闸门（第二道、兜底）：还有未结人工作业就记挂起点，返回一句提示。
+
+    挂起点记的是**当前这一步**（`stage_id`），不是下一步：人在等，下一步就
+    不该开始，人做完要从这一步接着跑。
+
+    为什么是"兜底"：第一道闸在 `agent_actions._t_finish_stage` —— 有未结
+    人工作业时 finish_stage 直接被拒，模型根本交不了棒，界面也就不会先弹出
+    「本步完成」的卡片（用户的原话：「已经走了 finish 了，我才点」）。这里
+    只负责收拾两种漏网：模型没交棒、框架本要按默认顺序推进；或者旧轮次留下
+    的挂起点。
+
+    判断本身出错一律「照常推进」：卡在阶段边界等于整轮冻住，比跳步更糟。
+    """
+    try:
+        if not (ai_dir and sess_id and stage_id):
+            return ""
+        opens = agent_handoff.open_items(ai_dir, sess_id)
+    except Exception as e:
+        print("[warn] 人工作业闸门判断失败（照常推进）：%s" % e)
+        return ""
+    if not opens:
+        # 上一轮留下的挂起点已经没意义（人做完的那次续跑可能没起来）
+        agent_handoff.clear_hold(ai_dir, sess_id)
+        return ""
+    agent_handoff.set_hold(ai_dir, sess_id, mode_id, stage_id, notes)
+    # 落 runtime.log：以前只有界面提示，事后没法回答「挂起点记在哪一步」——
+    # 「人回来接着的还是第 2 步吗」只能靠这条日志确认。
+    try:
+        runtime_log.write("handoff.hold", {"sid": sess_id, "stage": stage_id,
+                                           "open": len(opens)})
+    except Exception:
+        pass
+    stage = agent_modes.stage_of(mode_id, stage_id) or {}
+    name = stage.get("name") or stage_id
+    titles = "、".join((it.get("title") or "")[:20] for it in opens[:3])
+    return ("（流程停在本步「%s」中途：还有 %d 件人工作业没结（%s）。"
+            "人点「完成」后会自动从这一步接着跑 —— 不跳下一步，也不用重发。）"
+            % (name, len(opens), titles))
+
+
+def _resume_still_needed(entry, hold) -> bool:
+    """人点完成之后这一轮还该不该补跑：只有「当时流程正停在闸门前等人」才该。
+
+    判据是时间先后。挂起点由 `_handoff_hold` 在**推进前**写下，所以真正在等人
+    的那一轮，挂起点 ts 一定早于（或约等于）人点完成的那一刻（`entry.updated`）。
+    反过来挂起点是点完成之后才建的（那一轮自己跑完了、后来又停在别的等待对象上），
+    或者干脆没有挂起点（那一轮已经收尾），都不该再起一轮 —— 再起就是把交付重做一遍，
+    界面上还会一直显示「运行中」秒数上涨。
+    """
+    if not hold or not str((hold or {}).get("stage") or ""):
+        return False
+    try:
+        done_ts = float((entry or {}).get("updated") or 0)
+        hold_ts = float((hold or {}).get("ts") or 0)
+    except (TypeError, ValueError):
+        # 时间读不出来照旧补跑：宁可多跑一轮，也别把人的回执吞掉
+        return True
+    return hold_ts <= done_ts + 1.0
+
+
 def _chat_live_mark(key, node) -> None:
     """往 live 的 segs 里插一条**只给界面看**的节点（阶段分隔 / 阶段结论）。
 
@@ -2068,6 +2231,10 @@ def _chat_live_segs(key, tail_text="") -> list:
         if not j:
             return []
         segs = [dict(s) for s in (j.get("segs") or []) if isinstance(s, dict)]
+    # run 只是「此刻还在跑」的标记，抄进界面文件就成了永久绿色 —— 历史里
+    # 那一行也该是完成态。
+    for s in segs:
+        s.pop("run", None)
     tail = str(tail_text or "").strip()
     if segs and segs[-1].get("kind") == "text" and tail:
         if str(segs[-1].get("text") or "").strip() == tail:
@@ -2091,9 +2258,12 @@ def _chat_live_tool(key, kind, ev) -> None:
             return
         segs = j.setdefault("segs", [])
         if kind == "call":
+            # run：任务台只轮询快照、拿不到 SSE，运行态得跟着段一起下发，
+            # 否则那一行从出现到结束都是"已完成"的蓝，看不出还在跑。
             segs.append({"kind": "tool", "id": tid,
                          "name": ev.get("name") or "",
-                         "args": "", "result": "", "ok": True})
+                         "args": "", "result": "", "ok": True,
+                         "run": True})
         else:
             for s in reversed(segs):
                 if s.get("kind") == "tool" and s.get("id") == tid:
@@ -2102,6 +2272,7 @@ def _chat_live_tool(key, kind, ev) -> None:
                     else:
                         s["result"] = str(ev.get("summary") or "")
                         s["ok"] = bool(ev.get("ok", True))
+                        s["run"] = False
                     break
         if len(segs) > 300:
             del segs[:len(segs) - 300]
@@ -4523,6 +4694,7 @@ class Handler(BaseHTTPRequestHandler):
         A 项目在跑长任务时，B 项目发来的请求各走各的 `.ai/`，互不影响。
         不带 ws 的（老前端、curl、微信侧）回落到活动根，行为跟以前一模一样。
         """
+        _t0 = time.time()
         ws = str((query.get("ws") or [""])[0] or "").strip()
         cur = current_workspace()
         if not ws or os.path.normcase(ws) == os.path.normcase(cur.get("path") or ""):
@@ -4545,6 +4717,10 @@ class Handler(BaseHTTPRequestHandler):
                 return "", {}, None
             ws = info["workspace"]
         store = store_for(ws, info.get("ai_dir") or "")
+        _dt = (time.time() - _t0) * 1000
+        if _dt > 500:
+            print("[resolver] %s ws=%s %.0fms"
+                  % (path, str(ws)[:100], _dt), flush=True)
         return ws, info, store
 
     @staticmethod
@@ -4655,6 +4831,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- GET ----
     def do_GET(self) -> None:
         self._body_consumed = False
+        _tok = agent_watch.enter(self.path, _req_kind(self.path))
         try:
             self._route_get()
         except (BrokenPipeError, ConnectionResetError):
@@ -4662,6 +4839,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             # 兜住所有漏掉的异常：以前这些只在控制台留一行，现在有一条带栈的记录
             self._fail("GET", e)
+        finally:
+            agent_watch.leave(_tok)
 
     def _route_get(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -4953,7 +5132,33 @@ class Handler(BaseHTTPRequestHandler):
             # 支持 ?sid=：多标签页里每个标签要读自己的会话，不能都读全局 active
             _, ws_info, store = self._resolver(path, query)
             want = (query.get("sid") or [""])[0].strip()
-            sess = (store.get(want) if want else None) or store.current()
+            # 归属 fail-closed：显式要了某个 sid，但这个工作区的 store 里没有它
+            # → 回**空历史**并标 not_found，不再拿 active 会话顶上。
+            # 老写法 `(store.get(want) if want else None) or store.current()` 的
+            # 后果：前端举着一个不属于本工作区的 sid 时，拿到的是 active 会话的
+            # 历史，而前端只按响应里的 ws 核对归属（37-detached.js 的
+            # dtLoadHistory），铺下去就是「串会话」。见
+            # md/会话归属fail-closed-停止后缀扫描与api-session兜底.md。
+            # 只有「压根没带 sid」（老前端 / curl / 主界面首屏）才走 current()。
+            sess = None
+            if store is not None:
+                sess = store.get(want) if want else store.current()
+            if sess is None:
+                self._json(200, {
+                    "id": want,
+                    "title": "",
+                    "agent": "",
+                    "ws": (ws_info or {}).get("workspace") or "",
+                    "history": [],
+                    "ui": {"total": 0, "start": 0, "has_more": False},
+                    "usage": None,
+                    "last_compact": None,
+                    "todo": [],
+                    # 前端据此区分「会话真的空」和「这个 sid 不归这里」，
+                    # 别让用户对着空白猜。
+                    "not_found": bool(want),
+                })
+                return
             # ?tail=N    只给最后 N 条（主界面首屏 = 2 条，见 UI_TAIL_MESSAGES）
             # ?before=K  从第 K 条往前取（点「加载更早」时带上上一页的 start）
             # 都不传 = 全量（任务台 / 会话弹窗要一次看全，靠 ui_snapshot）
@@ -5102,12 +5307,15 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST ----
     def do_POST(self) -> None:
         self._body_consumed = False
+        _tok = agent_watch.enter(self.path, _req_kind(self.path))
         try:
             self._route_post()
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
             self._fail("POST", e)
+        finally:
+            agent_watch.leave(_tok)
 
     def _route_post(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -5704,11 +5912,27 @@ class Handler(BaseHTTPRequestHandler):
                           str(getattr(sess, "id", "")))
 
     def _release_session(self, sess) -> None:
+        key = self._inflight_key(sess)
         with _INFLIGHT_LOCK:
-            _INFLIGHT.pop(self._inflight_key(sess), None)
+            _INFLIGHT.pop(key, None)
+        # 用户刚按了停止：排着队的回执**绝不能再自动起一轮**。否则界面上是
+        # 「（已停止，未完成）」后面接着跑工具，等于停止根本没生效。
+        # 判定必须赶在 `_clear_stop` 之前（清掉就看不出来了）。
+        stopped = self._stop_requested(sess)
         # 一轮结束，把可能残留的停止标记一并清掉：它只对当轮有意义，
         # 留着会让下一轮一开跑就自己停下。
         self._clear_stop(sess)
+        if stopped:
+            with _INFLIGHT_LOCK:
+                dropped = _HANDOFF_PENDING.pop(key, None)
+            if dropped:
+                runtime_log.write("handoff.skip", "用户刚停止，排队的回执不再补跑",
+                                  {"sid": str(dropped.get("sid") or "")})
+        else:
+            # 有人在等这个机会：人点「完成」时这一轮还占着锁，回执被排到了
+            # `_HANDOFF_PENDING`（见 `_kick_handoff_resume`）。现在锁刚放开，
+            # 赶紧把它起起来。
+            self._flush_handoff_pending(key)
         # 插话信箱同理：没来得及被这一轮吸收的，绝不能留到下一轮开头
         # —— 那会变成"上一轮的话突然插进新问题里"，而且用户已经不在等它了。
         key = self._inflight_key(sess)
@@ -5733,21 +5957,80 @@ class Handler(BaseHTTPRequestHandler):
         前端仍会随后 abort 连接（省得白等），但**不再依赖**断开被探测到。
         """
         body = self._read_json()
+        # 请求方显式带的 ws：只有它缺席时，「按 sid 后缀扫 _INFLIGHT」才是
+        # 唯一能定位那一轮的线索（老前端 / curl）。
+        req_ws = str(body.get("ws") or "").strip()
         ws_id, _, store = self._req_ws(body)
         sid = str(body.get("sid") or "").strip()
+        force = bool(body.get("force"))
         sess = self._sess_for(sid, store)
+        key = self._inflight_key(sess)
+        placeholder = bool(getattr(sess, "placeholder", False))
+        # 关系统一顺序：先 _INFLIGHT_LOCK，放掉之后再取 _STOP_LOCK。
+        # 反过来会和 _claim_session 的 _take()（持 _INFLIGHT_LOCK 时调
+        # _clear_stop）撞成死锁。
+        with _INFLIGHT_LOCK:
+            # 打准了（key 本身就在在途表里）就只停它自己，不再按后缀扫。
+            # 本机实测：gp 和 work\ai 的会话都叫 s1，两个工作区并行时按
+            # `|sid` 后缀扫会把另一个工作区正在跑的那一轮一起置停
+            # （runtime.log:5328 的 hits 就是两条）。
+            # 后缀扫描只在**打偏**时启用：前端手里的 sid 已不在这个工作区，
+            # _sess_for 退回 active 会话（见它的 placeholder 分支），标记会
+            # 落到另一个 key 上，真正在跑的那轮收不到 —— 表现就是点了停止、
+            # 界面还在跑。只有那种情况才需要按后缀兜底。
+            if key in _INFLIGHT:
+                hit = []
+            elif not req_ws:
+                # 只有「请求方没说自己是哪个工作区」时才允许按后缀扫：那种情况下
+                # 后缀是唯一的线索。请求方**带了 ws 还打偏**，说明这个 sid 不归
+                # 这个工作区 —— 再扫全表就会把别的工作区同名 sid 正在跑的那一轮
+                # 一起置停（gp 的 s1 与 ai 的 s1，runtime.log:5328 实测命中两条），
+                # 用户看到的就是「停 A 停成了 B」。这时如实回 busy:false。
+                hit = [k for k in _INFLIGHT.keys()
+                    if sid and str(k).endswith("|" + sid)]
+            else:
+                hit = []
+            busy = key in _INFLIGHT or bool(hit)
+            forced = False
+            if force:
+                # 第二次点停止：不再等那一轮自己收尾，直接把占用摘掉，用户
+                # 立刻能发下一条。代价是旧那轮万一还没退，两轮会并行写同一份
+                # 历史 —— 但它已经置了停止位，正常几步内就跳出；比把会话锁死
+                # 30 分钟（_INFLIGHT_STALE_SEC）强。
+                for k in [key] + hit:
+                    if _INFLIGHT.pop(k, None) is not None:
+                        forced = True
         with _STOP_LOCK:
-            _STOP_REQ[self._inflight_key(sess)] = time.time()
-        busy = self._inflight_key(sess) in _INFLIGHT
-        # 记一行：以前这条路径**全程不写日志**，于是"会话莫名中断"根本查不出
-        # 是用户点的、前端自己发的、还是别的标签页撞上来的同一个会话。
-        # 走 print（跟控制台的 [flow] 一个口径）而不是 agent_log.record ——
-        # 后者是异常面板，正常停止会被显示成一条错误。
+            t = time.time()
+            _STOP_REQ[key] = t
+            for k in hit:
+                _STOP_REQ[k] = t
+        # 停止优先于自动补跑：排着队的回执（人点「完成」时那一轮还占着锁）
+        # 当场丢掉。只靠 `_release_session` 判一遍不够 —— 那一轮的线程要是
+        # 已经死了，`_retry_queued_handoff` 到点还会把它起成新一轮，用户按了
+        # 停止之后照样在跑。这里从源头清，两条路一起断。
+        with _INFLIGHT_LOCK:
+            dropped = _HANDOFF_PENDING.pop(key, None)
+            for k in hit:
+                dropped = _HANDOFF_PENDING.pop(k, None) or dropped
+        if dropped:
+            try:
+                runtime_log.write("handoff.skip", "用户点了停止，排队的回执不再补跑",
+                                  {"sid": sid})
+            except Exception:
+                pass
+        # 这条路径以前只 print：服务是 pythonw 起的，stdout 是 None，日志全丢，
+        # 于是「点了停止没反应」根本查不出是没打对 key、还是那一轮卡在工具里。
         try:
-            print("[stop] sid=%s ws=%s busy=%s" % (sid, ws_id, busy), flush=True)
+            runtime_log.write("chat.stop", "停止请求", {
+                "sid": sid, "ws": ws_id, "req_ws": req_ws,
+                "busy": busy, "force": forced,
+                "key": key, "hits": hit, "placeholder": placeholder,
+            })
         except Exception:
             pass
-        self._json(200, {"ok": True, "busy": busy, "ws": ws_id})
+        self._json(200, {"ok": True, "busy": busy, "ws": ws_id,
+                         "force": forced})
 
     def _handle_chat_say(self) -> None:
         """中途插话：把用户这句话交给**正在跑**的那一轮（`POST /api/chat/say`）。
@@ -5784,10 +6067,25 @@ class Handler(BaseHTTPRequestHandler):
                          "ws": ws_id})
 
     def _drain_inbox(self, sess) -> list:
-        """取走这个会话攒下的插话（给 stream_agent 的 inbox 回调用）。"""
+        """取走这个会话攒下的插话（给 stream_agent 的 inbox 回调用）。
+
+        取走的同时**落一条进会话历史**（kind="inbox"）：多步流程每一步都是一次
+        独立的 stream_agent 调用，`working` 每步重建 —— 只从内存队列取走的话，
+        第二步就完全看不到用户在第一步插的话（界面却已经画了"已插入"，用户
+        以为它生效了）。落历史之后每一步 `_build` 都能带过去。
+
+        kind 让它不参与同角色合并、不推进 `sent`；发请求前由 `_history_messages`
+        摘掉这个字段（上游不认识，原样发过去是非法消息）。
+        """
         key = self._inflight_key(sess)
         with _INBOX_LOCK:
             items = _INBOX.pop(key, None) or []
+        for t in items:
+            try:
+                sess.append("user", "〔用户在任务进行中补充〕" + str(t),
+                            kind="inbox")
+            except Exception:
+                pass          # 记不进历史也不能耽误这一轮把话交给模型
         return items
 
     def _handle_ask_answer(self) -> None:
@@ -5842,11 +6140,40 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "这个工作区找不到 .ai 目录：%s" % ws})
             return
         agent_handoff.remember_dir(sid, ai_dir)
-        fn = agent_handoff.complete if status == "done" else agent_handoff.cancel
-        entry = fn(ai_dir, sid, hid, note)
-        if entry is None:
-            self._json(404, {"error": "这条人工作业已经不存在了（可能已被清理）"})
-            return
+        skip_complete = False
+        # 幂等：这件活本来就是 done（用户在卡片上点过两次，或者刷新后那张
+        # 已完成卡片还在）→ 不再起一轮。以前这里无条件续跑，同一件活点两次
+        # 就把整轮又跑一遍，白烧一整轮 tokens，历史里还会多一份重复回执。
+        if status == "done":
+            try:
+                old = [it for it in agent_handoff.load(ai_dir, sid)
+                       if str(it.get("id") or "") == hid]
+            except Exception:
+                old = []
+            if old and str(old[0].get("status") or "") == "done":
+                # 幂等只该防「同一件活跑两遍」。挂起点还在 = 上一把续跑没跑成
+                # （线程死了 / 进程重启过 / 锁漏了），这一把是来补的，不能在
+                # 这儿 return —— 否则用户再点几次「完成」都是同一句 already-done，
+                # 界面上永远没动静。
+                try:
+                    hold_now = agent_handoff.get_hold(ai_dir, sid) or {}
+                except Exception:
+                    hold_now = {}
+                if not hold_now.get("stage"):
+                    print("[handoff] 这件活已经结过了，不再续跑 sid=%s id=%s" % (sid, hid))
+                    self._json(200, {"ok": True, "entry": old[0],
+                                     "resumed": False, "skipped": "already-done"})
+                    return
+                print("[handoff] 这件活已完成但挂起点还在（stage=%s），补跑续跑 sid=%s id=%s"
+                      % (hold_now.get("stage"), sid, hid))
+                skip_complete = True
+                entry = old[0]
+        if not skip_complete:
+            fn = agent_handoff.complete if status == "done" else agent_handoff.cancel
+            entry = fn(ai_dir, sid, hid, note)
+            if entry is None:
+                self._json(404, {"error": "这条人工作业已经不存在了（可能已被清理）"})
+                return
         # 收尾采集：人点「完成」也好、「取消」也好，都得把采集停掉 —— 否则它
         # 会按 seconds 一直采到上限（最多 300 秒），白占设备、白落一堆盘。
         digest = ""
@@ -5860,6 +6187,10 @@ class Handler(BaseHTTPRequestHandler):
                 resumed = self._kick_handoff_resume(ws, sid, entry, digest)
             except Exception as e:
                 self._log_error(f"[handoff] 续跑没起来：{e}", "handoff", ws=ws)
+        # 这一行是排查「点了完成没反应」的锚点：前端只看得到 resumed，
+        # 后端到底起没起、为什么没起，就看这里和上面那几条 [handoff] 日志。
+        print("[handoff] 回执处理完 sid=%s id=%s status=%s resumed=%s"
+              % (sid, hid, status, resumed))
         self._json(200, {"ok": True, "entry": entry, "resumed": resumed})
 
     def _handoff_capture_finish(self, ws, sid, ai_dir, entry) -> tuple:
@@ -5901,6 +6232,15 @@ class Handler(BaseHTTPRequestHandler):
         text = str(res.get("content") or res.get("summary") or "").strip()
         if not text:
             return ""
+        # 探针自己的告警（「⚠ 这次**没有落盘**…请把这条返回原样报给开发者」）是
+        # 写给**这一次工具调用**的排查线索，混进摘要 = 让模型把一条内部报错
+        # 当结论转述给用户。真正该看的是 `.ai/probe` 落盘文件，不是这里。
+        text = "\n".join(
+            ln for ln in text.splitlines()
+            if "原样报给开发者" not in ln
+            and not ln.lstrip().startswith("⚠")).strip()
+        if not text:
+            return ""
         limit = 1500
         if len(text) > limit:
             text = (text[:limit]
@@ -5909,65 +6249,293 @@ class Handler(BaseHTTPRequestHandler):
         return text
 
     def _kick_handoff_resume(self, ws, sid, entry, digest: str = "") -> bool:
-        """人做完了、那一轮早结束了 → 后台续跑一轮。返回是否真起了。
+        """人做完了、那一轮早结束了 → 后台续跑一轮。返回是否安排上了。
 
         为什么用后台线程：一整轮几十秒到几分钟，HTTP 请求等不起（浏览器和
         urllib 都会先超时）。而且这轮本来就不属于任何一个界面 —— 任务台
         轮询 `/api/chat/live` 照样能看到它正在写。
+
+        「安排上了」有两种落法：锁拿得到就直接起线程；拿不到（那一轮还没跑完）
+        就排进 `_HANDOFF_PENDING`，等它释放会话锁时补跑。**不能像以前那样直接
+        算了** —— 回执会永久丢失。
         """
         try:
             _root, _store, store = self._resolver("/api/handoff/resume",
                                                   {"ws": [ws]})
-        except Exception:
+        except Exception as e:
             store = None
+            self._log_error(f"[handoff] 回执没起：解析工作区 %s 出错：%s"
+                            % (ws, e), "handoff", ws=ws or "")
         if store is None:
+            self._log_error(f"[handoff] 回执没起：工作区 %s 找不到会话集合"
+                            % ws, "handoff", ws=ws or "")
             return False
         try:
             sess = self._sess_for(sid, store)
+        except Exception as e:
+            self._log_error(f"[handoff] 回执没起：取会话 %s 出错：%s"
+                            % (sid, e), "handoff", ws=ws or "")
+            return False
+        # ★ 挂起点：上一轮是在某个阶段边界等人（见 `_handoff_hold`），那就从
+        # **那一步**接着跑，而不是从第 1 步重来 —— 后者是用户说的「等于新开
+        # 一轮」：前面几步的结论 / 证据 / 改动记录全丢，模型还得重新查一遍。
+        # 没有挂起点说明那一轮已经跑完了，那就只跑一轮 agent（`flat`），
+        # 同样不能重走流程。
+        try:
+            _winfo = workspace_info(ws, self.roots) or {}
+            ai_dir = _winfo.get("ai_dir") or ""
         except Exception:
+            ai_dir = ""
+        hold = agent_handoff.get_hold(ai_dir, sid) if ai_dir else None
+        # 挂起点是点完成之后才建的（或者根本没有）= 那一轮自己已经跑完了：再起
+        # 一轮等于把交付重做一遍。见 `_resume_still_needed`。
+        if not _resume_still_needed(entry, hold):
+            runtime_log.write("handoff.skip", "无有效挂起点，不再起一轮",
+                              {"sid": sid})
             return False
-        # 还在跑：不要抢（抢会 409，而且也没必要 —— notes 已经带进去了）
+        # 还在跑：不抢（抢会 409，而且那一轮自己的 notes 也可能已经带上结果）
         if not self._claim_session(sess, wait_sec=0.5):
+            self._queue_handoff_resume(sess, ws, sid, entry, digest)
+            return True
+        runtime_log.write("handoff.resume", "起续跑",
+                          {"sid": sid,
+                           "stage": (hold or {}).get("stage") or "",
+                           "queued": False})
+        try:
+            self._start_handoff_resume(sess, store, ws, sid, ai_dir,
+                                       entry, digest, hold)
+        except Exception as e:
+            # 这里以前是裸调用：起线程失败（或者 _handoff_resume_text 之类的
+            # 小毛病）会把会话锁留在 _INFLIGHT 里，之后所有回执都只能排队，
+            # 而排队记录没人来 flush —— 用户视角就是「点了完成再也没动静」。
+            self._release_session(sess)
+            self._log_error(f"[handoff] 起续跑线程失败，已放回会话锁：{e}",
+                            "handoff", ws=ws or "")
             return False
-        text = self._handoff_resume_text(entry, digest)
+        return True
+
+    def _queue_handoff_resume(self, sess, ws, sid, entry, digest: str,
+                              tries: int = 0) -> None:
+        """会话正忙 → 回执排进 `_HANDOFF_PENDING`，等锁放开时补跑。
+
+        同一会话键只留一条：重复点「完成」时后一条覆盖前一条（内容和前一条
+        一样，人点的还是同一件活）。
+
+        为什么要自己重试：触发补跑的只有 `_release_session`，它得由**正在跑
+        的那一轮**来调。那一轮的线程要是已经死了（进程还在、线程没了，或者
+        锁就是这么漏下来的），`_release_session` 永远不会到，回执就永久躺在
+        队列里 —— 和以前"直接丢掉"的用户体验一模一样：点了完成，没动静。
+        所以这里挂一个延迟重试，到点自己再敲一次。
+        """
+        key = self._inflight_key(sess)
+        with _INFLIGHT_LOCK:
+            prev = _HANDOFF_PENDING.get(key) or {}
+            # 重试次数跟着记录走：每次重试都从 1 开始就永远到不了上限。
+            # `tries` 形参是给「重排」用的 —— 那一轮补跑时又抢不到锁，记录
+            # 已经被 `_flush_handoff_pending` pop 掉了，光看表里取不到计数。
+            tries = int(tries or prev.get("tries") or 0) + 1
+            _HANDOFF_PENDING[key] = {"ws": ws, "sid": sid,
+                                     "entry": entry or {},
+                                     "digest": digest or "",
+                                     "tries": tries}
+        runtime_log.write("handoff.queue", "那一轮还在跑，回执排队等它释放会话锁",
+                          {"sid": sid, "tries": tries})
+        if tries > _HANDOFF_RETRY_MAX:
+            # 不再重试，但**也不丢**：那一轮要是后来正常结束，_release_session
+            # 仍会来取。只是到这儿得留一条能查的痕迹，否则又是静默。
+            if tries == _HANDOFF_RETRY_MAX + 1:
+                self._log_error("[handoff] 回执排了 %d 次、约 %d 分钟还没轮到会话锁，"
+                                "先挂着等它自然释放（锁可能漏了）：%s"
+                                % (tries - 1,
+                                   int(_HANDOFF_RETRY_SEC * (tries - 1) / 60), sid),
+                                "handoff", ws=ws or "")
+            return
+        t = threading.Timer(_HANDOFF_RETRY_SEC, self._retry_queued_handoff,
+                            args=(key,))
+        t.daemon = True
+        t.start()
+
+    def _retry_queued_handoff(self, key: str) -> None:
+        """到点再敲一次排队表（见 `_queue_handoff_resume` 的说明）。"""
+        with _INFLIGHT_LOCK:
+            rec = _HANDOFF_PENDING.get(key)
+        if not rec:
+            return          # 已经被 `_release_session` 取走了
+        runtime_log.write("handoff.retry", "排队的回执到点重试",
+                          {"sid": str(rec.get("sid") or "")})
+        self._flush_handoff_pending(key)
+
+    def _flush_handoff_pending(self, key: str) -> None:
+        """会话锁刚放开：把排队的回执起起来（调用方见 `_release_session`）。"""
+        with _INFLIGHT_LOCK:
+            rec = _HANDOFF_PENDING.pop(key, None)
+        if not rec:
+            return
+        runtime_log.write("handoff.flush", "会话锁放开，补跑排队的回执",
+                          {"sid": str(rec.get("sid") or "")})
+        threading.Thread(target=self._resume_queued_handoff, args=(rec,),
+                         daemon=True, name="handoff-resume-queued").start()
+
+    def _resume_queued_handoff(self, rec: dict) -> None:
+        """补跑一条排过队的回执（`_flush_handoff_pending` 起的线程）。"""
+        ws = str(rec.get("ws") or "")
+        sid = str(rec.get("sid") or "")
+        entry = rec.get("entry") or {}
+        digest = str(rec.get("digest") or "")
+        try:
+            _root, _store, store = self._resolver("/api/handoff/resume",
+                                                  {"ws": [ws]})
+        except Exception as e:
+            store = None
+            self._log_error(f"[handoff] 排队回执补跑失败：解析工作区 %s 出错：%s"
+                            % (ws, e), "handoff", ws=ws or "")
+        if store is None:
+            self._log_error(f"[handoff] 排队回执补跑失败：工作区 %s 找不到会话集合"
+                            % ws, "handoff", ws=ws or "")
+            return
+        try:
+            sess = self._sess_for(sid, store)
+        except Exception as e:
+            self._log_error(f"[handoff] 排队回执补跑失败：取会话 %s 出错：%s"
+                            % (sid, e), "handoff", ws=ws or "")
+            return
+        try:
+            _winfo = workspace_info(ws, self.roots) or {}
+            ai_dir = _winfo.get("ai_dir") or ""
+        except Exception:
+            ai_dir = ""
+        hold = agent_handoff.get_hold(ai_dir, sid) if ai_dir else None
+        # 排队期间那一轮已经自己跑完了（作业被 done 掉、流程走到交付）：不补跑。
+        # 判定放在抢锁之前 —— 抢了再退回去，锁和 _HANDOFF_PENDING 都要收拾。
+        if not _resume_still_needed(entry, hold):
+            runtime_log.write("handoff.skip", "排队的回执不再需要补跑（无有效挂起点）",
+                              {"sid": sid})
+            return
+        # 刚放开就又被抢（另一个标签页同时发消息）：再排一次，绝不丢。
+        # tries 要带着走，否则重排一次就重新从 1 开始数，上限永远到不了。
+        if not self._claim_session(sess, wait_sec=0.0):
+            self._queue_handoff_resume(sess, ws, sid, entry, digest,
+                                       tries=int(rec.get("tries") or 0))
+            return
+        runtime_log.write("handoff.resume", "补跑排队的回执",
+                          {"sid": sid,
+                           "stage": (hold or {}).get("stage") or "",
+                           "queued": True})
+        try:
+            self._start_handoff_resume(sess, store, ws, sid, ai_dir,
+                                       entry, digest, hold)
+        except Exception as e:
+            # 同 _kick_handoff_resume：起不来必须把锁还回去，否则这条会话
+            # 之后每一轮都被判成"正在跑"。
+            self._release_session(sess)
+            self._log_error(f"[handoff] 补跑起线程失败，已放回会话锁：{e}",
+                            "handoff", ws=ws or "")
+
+    def _start_handoff_resume(self, sess, store, ws, sid, ai_dir,
+                              entry, digest: str, hold) -> None:
+        """起一条后台续跑线程。**调用方必须已经抢到会话锁**（跑完要还回去）。"""
+        text = self._handoff_resume_text(
+            entry, digest, resuming_stage=(hold or {}).get("stage") or "")
+        # 进历史的那份只写**事实**；带指令和时间线摘要的完整版只给这一轮请求
+        # 用（`_chat_inner` 的 turn_text → build_payload 只替换本次副本，不落盘）。
+        stored = self._handoff_stored_text(entry)
 
         def _run():
             out = {}
             try:
                 # reply_out 给了就不写 HTTP 响应（见 _chat_inner 的说明）
-                self._chat_inner(sess, text, [], ws, store, text, reply_out=out)
+                self._chat_inner(sess, stored, [], ws, store, text,
+                                 start_stage=(hold or {}).get("stage") or "",
+                                 start_notes=(hold or {}).get("notes") or [],
+                                 # 没挂起点 = 上一轮已经跑完：只跑一轮 agent，
+                                 # 不进流程（否则等于从第 1 步重来）
+                                 flat=not hold,
+                                 kind="handoff",
+                                 reply_out=out)
                 if out.get("error"):
                     self._log_error(f"[handoff] 续跑出错：{out['error']}",
                                     "handoff", ws=ws)
+                else:
+                    runtime_log.write("handoff.done", "续跑完成",
+                                      {"sid": sid,
+                                       "chars": len(str(out.get("reply") or ""))})
             except Exception as e:
                 self._log_error(f"[handoff] 续跑异常：{e}", "handoff", ws=ws)
             finally:
+                # 挂起点用完就清：留着的话，下一次「人点完成」会把已经跑过的
+                # 阶段再跑一遍。失败也清（宁可退回入口阶段，不能卡在旧桩上）。
+                # 分两个 try：clear_hold 抛异常时绝不能连带把会话锁也漏了，
+                # 锁一旦漏出去，后面每条回执都只能排队，看起来就是"点了没反应"。
+                try:
+                    agent_handoff.clear_hold(ai_dir, sid)
+                except Exception as e:
+                    self._log_error(f"[handoff] 清挂起点失败：{e}", "handoff",
+                                    ws=ws or "")
                 self._release_session(sess)
 
         threading.Thread(target=_run, daemon=True, name="handoff-resume").start()
-        return True
 
     @staticmethod
-    def _handoff_resume_text(entry: dict, digest: str = "") -> str:
-        """回执写成一条**用户消息**：历史里能看懂，模型也不用额外解释。
+    def _handoff_stored_text(entry: dict) -> str:
+        """回执**进历史**的那一份：只写事实，一个字指令都不带。
 
-        不能写成 system —— 它会进历史、还会被下一轮当成常驻指令；而这条
-        回执只对「接着做」这一轮有效。
+        为什么必须分两份：历史里每条 user 都会被 `_history_messages` 原样回传
+        上游 —— 写进去的如果不再是"用户说了什么"、而是"框架给模型的当轮指令"，
+        那它就会在这之后的**每一轮**重新生效。实测后果：那条「上一轮已经跑完了，
+        不要调用 finish_stage」让模型在后续每一轮里都觉得自己不在流程中，反复
+        撞闸门 / 反复确认，症状修了一轮又一轮都不见好。
+
+        历史里该留的只有"人把活做完了、说了什么"，读起来也像人话。
+        """
+        title = str((entry or {}).get("title") or "").strip()
+        note = str((entry or {}).get("result") or "").strip()
+        return ("【人工作业回执】你派的人工作业「%s」我已经完成了。%s"
+                % (title, ("我的备注：" + note) if note else ""))
+
+    @staticmethod
+    def _handoff_resume_text(entry: dict, digest: str = "",
+                             resuming_stage: str = "") -> str:
+        """回执**本轮请求**用的全文：事实 + 当轮指令 + 时间线摘要。
+
+        ★ 这不是进历史的那份（那份是 `_handoff_stored_text`）。这里带的
+        「接着把这一步做完」「不要调用 finish_stage」是**写给模型当轮**的指令，
+        只能走 `_chat_inner` 的 turn_text —— 落进历史的话每轮都会重发一遍，
+        模型就永远停在"上一轮刚交完结论"那一刻（这就是这次 bug 的根因）。
 
         ``digest``：这件活顺带采到的时间线摘要（见 `_handoff_capture_finish`）。
         拼在同一条消息里，是为了让「人操作完 → AI 接着跑」这**一轮**就同时拿到
         「做完了」和「过程里发生了什么」，而不是要它下一轮再去取一次。
+
+        ``resuming_stage``：有挂起点（那一轮停在这一步等人）才传。传了就按
+        「接着做完这一步」写；空串说明那一轮**已经跑完了**，这时回执是补充
+        信息，不能叫它接着做本步 —— 它会去撞「当前不在流程里」。
         """
-        title = (entry or {}).get("title") or ""
-        note = (entry or {}).get("result") or ""
         tail = ""
         if digest:
             tail = ("\n【这段过程的时间线（设备界面 / 电脑前台窗口 / logcat 已对齐）】\n"
                     + digest + "\n")
-        return ("【人工作业回执】你派的「%s」已经由用户完成。%s\n"
-                "这件事的结果现在可用了，接着往上做：把剩下的部分做完并给出结论。"
-                "不要再说「等用户确认」，也不用重复派这件事。%s"
-                % (title, ("用户备注：" + note) if note else "", tail))
+        # head 和进历史那份**同源**：两处文案各写一份的话，模型这一轮读到的
+        # "人做完了什么"和历史里那条对不上，下一轮就会自我矛盾。
+        head = Handler._handoff_stored_text(entry) + "\n"
+        if not resuming_stage:
+            # 那一轮已经交过结论，现在不在任何步骤里：说清楚「这是补充信息」，
+            # 否则模型会从头再查一遍、或者调 finish_stage 撞闸门。
+            return (head
+                    + "注意：上一轮**已经跑完了**，现在不在流程的某一步里。这条回执是"
+                      "补充信息，不是「接着做本步」——不要重做已经完成的工作，"
+                      "也不要调用 finish_stage。\n"
+                      "先判断这个结果有没有推翻或补充已经给出的结论：需要补做，就只补"
+                      "那一部分（该查 / 该改的照常做）并说明改了什么；不需要，就用一句话"
+                      "确认结论不变。不要再说「等用户确认」，也不用重复派这件事。%s"
+                    % tail)
+        # 「这一步」而不是「下一步」：挂起点记的是**当前步**（见 `_handoff_hold`），
+        # 有未结人工作业时 finish_stage 是被拒的，所以续跑回到的还是同一阶段。
+        # 因此要明确说一句"已经做完的不用重跑"，否则模型会把整步重做一遍。
+        return (head
+                + "这件事的结果现在可用了，接着把**这一步**剩下的部分做完（本步之前"
+                  "已经做完的不用重跑），然后正常交棒并给出结论。"
+                  "不要再说「等用户确认」，也不用重复派这件事。%s"
+                % tail)
 
     def _handle_chat_active(self) -> None:
         """哪些会话此刻还在生成（`GET /api/chat/active`）。
@@ -6022,17 +6590,30 @@ class Handler(BaseHTTPRequestHandler):
         # 会话元信息用 lite：任务台不显示 tokens，而逐字符估算 token 是每秒
         # 几十毫秒的纯 CPU（见 agent_llm.list_meta 的说明）
         sessions = {}
+        # 每个工作区「最近用过」的时刻（秒，单调不减）。任务台左列表拿它给
+        # 分组排位：不能用「组内会话 updated 的最大值」现算 —— 删掉最新的
+        # 那个会话会让整组往下沉（见 SessionStore.seen 的说明）。
+        seen = {}
         for w in want + [r for r in remotes if r not in want]:
+            _t0 = time.time()
             try:
                 _, _, store = self._resolver("/api/board/state", {"ws": [w]})
             except Exception:
                 store = None
+            _dt = (time.time() - _t0) * 1000
+            if _dt > 300:
+                print("[board] ws=%s resolver %.0fms threads=%d"
+                      % (w[:100], _dt, threading.active_count()), flush=True)
             if store is None:
                 continue
             try:
                 sessions[w] = store.list_meta(lite=True)
             except Exception:
                 sessions[w] = []
+            try:
+                seen[w] = float(store.seen_time())
+            except Exception:
+                seen[w] = 0.0
         active, asks = self._chat_active_snapshot(now)
         try:
             jobs = _term_jobs_list()
@@ -6042,6 +6623,7 @@ class Handler(BaseHTTPRequestHandler):
             "workspaces": want,
             "remotes": remotes,
             "sessions": sessions,
+            "seen": seen,
             "active": active,
             "asks": asks,
             "jobs": jobs,
@@ -6072,9 +6654,6 @@ class Handler(BaseHTTPRequestHandler):
 
         active = []
         for key, started in items:
-            # 超过僵尸阈值的占用不算：那一轮其实早死了，下一轮会被抢占
-            if now - float(started or 0) >= _INFLIGHT_STALE_SEC:
-                continue
             store_key, _, sid = str(key).rpartition("|")
             active.append({
                 "sid": sid,
@@ -6113,7 +6692,19 @@ class Handler(BaseHTTPRequestHandler):
         ws_raw = str((query.get("ws") or [""])[0] or "").strip()
         # 同一个坑：键的前半段必须是 normcase(ai_dir)，和 _INFLIGHT / _chat_live_begin
         # 一致。读 store._store_key 会得到空串，于是永远查不到正在写的那一段。
-        key = "%s|%s" % (self._store_key_of(store), sid)
+        store_key = self._store_key_of(store)
+        if not store_key:
+            # 工作区解析不出来（ws 缺失又回落失败）时**不能**继续按 "|sid" 去
+            # 全表认领：那样活动根会替别的会话认领正文，任务台就显示成别人的
+            # 回答。宁可回空，前端下一拍按 running:false 去拉自己的历史。
+            self._json(200, {"sid": sid, "text": "", "trace": "", "segs": [],
+                "reasoning": "", "stage": {}, "stages": [],
+                "asks": agent_actions.pending_asks(sid, ws_raw),
+                "ask_filter": {"req": ws_raw, "used": ws_raw},
+                **self._handoff_live(sid, ws_raw),
+                "running": False, "t0": 0, "seq": 0})
+            return
+        key = "%s|%s" % (store_key, sid)
         with _CHAT_LIVE_LOCK:
             j = _CHAT_LIVE.get(key)
             data = dict(j) if j else None
@@ -6641,8 +7232,13 @@ class Handler(BaseHTTPRequestHandler):
             "workspace": ws_id or "",
             "path": agent_actions.confirm_allow_path(ai_dir),
             "allow": agent_actions.confirm_allow_list(ai_dir),
-            "rules": {"ask": agent_tools.ask_rules(),
-                      "block": agent_tools.block_rules()},
+            "rules": {"ask": agent_tools.ask_rules() + [
+                # free 的确认走同一张卡片（_free_gate），它的「定级理由」不是
+                # 正则命令规则，ask_rules() 里没有它 —— 但界面要能提前把它加进
+                # 放行清单、也要能识别清单里那条是什么，所以在这里补上。
+                {"why": agent_actions.FREE_CONFIRM_KEY,
+                 "pattern": "（free 运行 free/src 下模型现写的 Python 脚本）"}],
+                "block": agent_tools.block_rules()},
         }
 
     def _handle_confirm_allow_get(self, path: str, query: dict) -> None:
@@ -7437,6 +8033,8 @@ class Handler(BaseHTTPRequestHandler):
             note = ("本步（%s）已经交棒，结论已记下，%s 没有执行 —— 阶段到此结束，"
                     "系统会立即进入下一步，你不需要再做任何事（不用再调工具、"
                     "也不用补正文）。「%s」这件事留给后面的步骤去做。"
+                    "（拒绝的原因是「本步已经交棒」，**不是**工具表里没有"
+                    "这个工具 —— 下一步的工具表照常带着它。）"
                     % (label, name, name))
             if ctx.get("on_error"):
                 try:
@@ -7450,19 +8048,54 @@ class Handler(BaseHTTPRequestHandler):
                                                           "after_handoff": True}}
         if names and name not in names and name != "finish_stage":
             label = stage.get("name") or "当前步骤"
-            avail = "、".join(sorted(names)[:12]) or "（空）"
+            sid_now = str(stage.get("id") or "")
+            # 这份清单**只是本阶段的白名单**，不是全局工具表。老文案「可用：X」
+            # 被模型复述成了「这一轮的工具表里只有 X，只能交棒」（实测
+            # ui/s1.json 的收尾步据此放弃干活直接交付）。模板共 37 个工具、
+            # 收尾步按设计只给 finish_stage —— 两件事必须在措辞上分开。
+            listed = sorted(names)
+            avail = "、".join(listed[:12]) or "（空）"
+            more = (" 等 %d 个" % len(listed)) if len(listed) > 12 else ""
             # 最后一步（交付）没有下一步，再劝它"先 finish_stage 走到负责改动的
             # 步骤"就是把人往墙上引 —— 它照做只会原地打转。
             tail = ("要改文件请先 finish_stage 走到负责改动的步骤。"
                     if (stage.get("next") or []) else
                     "这已经是最后一步，没有可走的下一步：把活按结论交棒，"
                     "直接调用 finish_stage。")
-            note = ("这一步（%s）没有 %s 这个工具，调用未执行。"
-                    "可用：%s。%s" % (label, name, avail, tail))
+            note = ("这一步（%s/%s）没有 %s 这个工具，调用未执行。"
+                    "本阶段的白名单共 %d 个工具%s：%s。%s"
+                    "（这是**本阶段**的白名单，不是全局工具表 —— 全局其他"
+                    "工具只是没在这一步开放，别据此判断「没有工具可用」。）"
+                    % (label, sid_now, name, len(listed), more, avail, tail))
+            # 白名单只剩 finish_stage 却还有下一步 = 真正的工具表故障
+            # （阶段 tools 配错 / filter_schemas 退回全量也没命中）。这条必须
+            # 落到 runtime.log：老路径 ctx["on_error"] 写的是
+            # <活动根>/.ai/log/，活动根取不到时 append_log 静默丢弃，事后
+            # 根本查不到 —— 本次就只看到模型的自述、没有一行告警。
+            if len(listed) <= 1 and (stage.get("next") or []):
+                try:
+                    runtime_log.write("flow.tools.thin",
+                                      "本阶段白名单异常（只剩 %d 个）" % len(listed),
+                                      {"stage": sid_now, "stage_name": label,
+                                       "tool": name})
+                except Exception:
+                    pass
             if ctx.get("on_error"):
                 try:
                     ctx["on_error"]("[flow] 阶段 %s 拒绝了工具 %s" % (label, name),
                                     "flow")
+                except Exception:
+                    pass
+                # 同一件事再往 runtime.log 记一条：以前它只进 .ai/log/<日期>.log，
+                # 排查时要在两个目录之间翻。带上阶段 id 和白名单，能直接看出
+                # 「是阶段配错了」还是「模型挑了不该挑的工具」。
+                try:
+                    runtime_log.write("flow.reject", "阶段拒绝了工具", {
+                        "stage": str(label),
+                        "stage_id": str(sid_now),
+                        "tool": str(name),
+                        "allow": ",".join(sorted(names)[:6]),
+                    })
                 except Exception:
                     pass
             return {"ok": False, "summary": note, "data": {"error": note,
@@ -7570,19 +8203,23 @@ class Handler(BaseHTTPRequestHandler):
                         seed_files=None, carry=None) -> tuple:
         """跑完一次 agent 循环。
 
-        返回 (最终文本, 工具调用次数, 本轮统计, 压缩轨迹, 交付卡片)。
+        返回 (最终文本, 工具调用次数, 本轮统计, 压缩轨迹, 交付卡片, 思考原文)。
         轨迹要跟着 assistant 一起存进历史 —— 否则下一句话模型对
         "这轮查过什么"完全失忆，只能把同样的探索再做一遍。
 
         交付卡片（`card`）只给界面：正文里落盘的是卡片载荷里的 `summary`，
         卡片本身不进历史（见 agent_llm._history_messages），否则历史里全是
         「**工具调用**（N 次）」，模型会照着模仿。
+
+        思考原文也要带出去：下一轮请求必须把它原样回传上游，缺了整轮 400
+        （见 agent_llm._assistant_msg）。
         """
         parts = []
         steps = 0
         stats = {}
         trace = ""
         card = None
+        reasoning = ""
         # 流程档位由智能体决定：chat 不出卡片、不做交付核对。
         # "task" 传空串而不是 "task"：stream_agent 只认 "chat" 这一个特殊值。
         # 中间阶段（后面还有 steps）一律按 chat 跑：卡片当场就会被编排层丢掉、
@@ -7596,6 +8233,9 @@ class Handler(BaseHTTPRequestHandler):
                 messages, ctx.get("cfg") or self.cfg, self._tools_for(ctx),
                 lambda name, args: self._exec_tool(name, args, ctx),
                 on_error=self._log_error, mode=turn_mode,
+                # 模式 id 走 mode_id，别和上面的"流程档位"混了：no_brake / no_confirm
+                # 这些模式级开关都按它读。
+                mode_id=ctx.get("mode") or "",
                 seed_files=seed_files, carry=carry,
                 # 人工作业的状态（人做完没有）：每步现取，模型不用问
                 notes=ctx.get("handoff_notes"),
@@ -7616,6 +8256,9 @@ class Handler(BaseHTTPRequestHandler):
                 trace = ev.get("text") or ""
             elif kind == "stats":
                 stats = ev.get("stats") or {}
+            elif kind == "reasoning":
+                # 同 stream_agent 的截断口径（12000 字），只用来回传上游
+                reasoning = (reasoning + str(ev.get("text") or ""))[-12000:]
             elif kind == "error":
                 raise RuntimeError(ev["message"])
             elif kind == "final":
@@ -7630,31 +8273,60 @@ class Handler(BaseHTTPRequestHandler):
                     sent = "".join(parts)
                     if ftext != sent and ftext.startswith(sent):
                         parts.append(ftext[len(sent):])
-        return "".join(parts), steps, stats, trace, card
+        return "".join(parts), steps, stats, trace, card, reasoning
 
     def _run_flow(self, sess, mode_id, run_cfg, user_text, turn_text, images,
-                  memory="", ws="", ai_dir="", ctx=None, local_dir="") -> tuple:
+                  memory="", ws="", ai_dir="", ctx=None, local_dir="",
+                  start_stage="", start_notes=None, flat=False) -> tuple:
         """跑这一轮：可能是一步，也可能是智能体声明的多步流程。
 
-        返回 (正文, 工具次数, 统计, 轨迹, 交付卡片)。
+        返回 (正文, 工具次数, 统计, 轨迹, 交付卡片, 思考原文)。
 
         没配 `stages` 的智能体：entry_stage 返回空串，循环只转一圈、stage 为
         None，`mode_prompt` 与以前完全一样 —— 老智能体走这条路径时行为不变。
+
+        ``flat``：不进流程，只跑一轮 agent（无挂起点的回执轮用它，见
+        `_kick_handoff_resume`）。走的就是上面那条「stage 为 None」的老路。
 
         阶段之间**只传结论**（`stages[i].conclusion`），不传工具过程：下一步
         真正需要的是"上一步得出了什么"，几百行调用记录对它是纯噪音，还要按
         token 付费。想回看过程，界面 segs 里有。
         """
         ctx = ctx if ctx is not None else {}
-        stage_id = agent_modes.entry_stage(mode_id)
+        # 续跑（`_kick_handoff_resume` 传进来的）：人工作业做完了，从挂起的那一步
+        # 接着跑，而不是从第 1 步重来 —— 重来等于把前面几步的现场（结论、证据、
+        # 改动记录）全丢掉，用户看到的就是「又新开了一轮」。
+        # 阶段定义可能已经被改掉 / 模式被换过：对不上就退回入口阶段，不能带着
+        # 一个不存在的 stage_id 进循环（stage_of 返回 None，整轮会被当成单步跑）。
+        start_id = str(start_stage or "")
+        if flat:
+            # 明确不进流程（比"挂起了但阶段对不上"更彻底：那种还会退回入口）。
+            start_id = ""
+        elif start_id and not agent_modes.stage_of(mode_id, start_id):
+            print("[flow] 挂起阶段 %s 不在模式 %s 里，退回入口阶段"
+                  % (start_id, mode_id))
+            start_id = ""
+        stage_id = "" if flat else (start_id or agent_modes.entry_stage(mode_id))
         flow = agent_modes.flow_of(mode_id)
-        notes = []
+        # 新的一轮从零开始：清掉上一轮残留的待办清单。
+        # 清单位于 `<工作区>/.ai/todo/<会话id>.json`，一份管所有轮次 —— 上一轮
+        # 列了却没标 done 的条目会跟到这一轮的第一个阶段，被待办闸门当成本轮
+        # 没做完，把「只给结论」的那一步压去改代码。
+        # 只在入口清：续跑（`start_id` 非空）是同一轮的中途接管，清单还要继续管。
+        # `flat` 的回执轮也不能清：那一轮早就交过结论了，用户眼前的任务台还挂着
+        # 那张清单，人点了个「完成」却被抹掉 —— 他会以为活丢了。
+        if not start_id and not flat:
+            agent_actions.reset_todos(ctx)
+        # 已经走完的阶段的结论：续跑时 `stage_block` 要拿它拼 prompt，少了它
+        # 模型不知道前面几步得出了什么，会把同样的调查再做一遍。
+        notes = [n for n in (start_notes or []) if isinstance(n, dict)]
         parts = []
         trace_all = ""
         steps = 0
         stats = {}
         card = None
-        hops = 0
+        # 整轮的思考原文（各阶段累加）：非流式这条路也要回传上游
+        reasoning_all = ""
         while True:
             stage = agent_modes.stage_of(mode_id, stage_id) if stage_id else None
             # 当前这一步钉在 ctx 上：_tools_for 按它裁工具，finish_stage 往里写结论
@@ -7685,11 +8357,12 @@ class Handler(BaseHTTPRequestHandler):
                 edit_note=_edit_note(ai_dir, sess.id), local_dir=local_dir,
                 turn_text=turn_text, mode_prompt=mode_prompt,
                 stage_note=stage_note)
-            r, st, s2, tr, cd = self._run_agent_once(
+            r, st, s2, tr, cd, rs = self._run_agent_once(
                 messages, ctx, stage=stage, flow=flow,
                 seed_files=list(ctx.get("wrote") or []), carry=stats)
             if r:
                 parts.append(r)
+            reasoning_all += rs
             steps += st
             if tr:
                 trace_all = (trace_all + "\n" + tr).strip() if trace_all else tr
@@ -7702,17 +8375,26 @@ class Handler(BaseHTTPRequestHandler):
                 card = cd
                 break
             info = ctx.get("stage") or {}
+            if not info.get("done") and _has_open_handoff(ai_dir, sess.id):
+                # ★ 人在等（finish_stage 那道闸已经把交棒拒了）：这一轮就停在
+                # 本步，**不催棒、不推进**。催棒只会让它反复撞被拒的
+                # finish_stage；推进则等于跳过大步骤。
+                _hold = _handoff_hold(ai_dir, sess.id, mode_id, stage_id, notes)
+                if _hold:
+                    parts.append(_hold)
+                break
             if not info.get("done"):
                 # 模型干完活没交棒（实测这一档模型常态如此）：**先催一次**，
                 # 而不是直接替它决定下一步。催促轮只允许它调 finish_stage，
                 # 花一次调用，换来的是真正的"结论 + 它自己选的 next"。
-                r2, st2, s2b, tr2, cd2 = self._run_agent_once(
+                r2, st2, s2b, tr2, cd2, rs2 = self._run_agent_once(
                     messages + [{"role": "user",
                                  "content": _flow_nudge(stage, delivered=bool(cd))}],
                     ctx, stage=stage, flow=flow,
                     seed_files=list(ctx.get("wrote") or []), carry=stats)
                 if r2:
                     parts.append(r2)
+                reasoning_all += rs2
                 # 催促轮也可能已经憋出交付卡片（内核认为活干完了），别把它丢掉
                 if cd2:
                     cd = cd2
@@ -7731,13 +8413,14 @@ class Handler(BaseHTTPRequestHandler):
                     ctx["stage_retry"] = int(ctx.get("stage_retry") or 0) + 1
                     print("[flow] 阶段 %s 缺实质动作，退回：%s"
                           % (stage_id, miss[:40]))
-                    r3, st3, s3, tr3, cd3 = self._run_agent_once(
+                    r3, st3, s3, tr3, cd3, rs3 = self._run_agent_once(
                         messages + [{"role": "user",
                                      "content": "【本步还缺实质动作】" + miss}],
                         ctx, stage=stage, flow=flow,
                         seed_files=list(ctx.get("wrote") or []), carry=stats)
                     if r3:
                         parts.append(r3)
+                    reasoning_all += rs3
                     if cd3:
                         cd = cd3
                     steps += st3
@@ -7757,19 +8440,23 @@ class Handler(BaseHTTPRequestHandler):
                 # 停在这里的话，用户看到的是一段话之后悄无声息地结束。
                 print("[flow] 阶段 %s 没有调用 finish_stage，按默认顺序继续" % stage_id)
                 conclusion = _flow_note(parts[-1] if parts else "")
-                nxt = (stage["next"] or [""])[0]
+                nxt = _flow_default_next(stage, ctx)
             if not nxt:
                 card = cd          # 只有走到终点的那一步，卡片才是交付
                 break
             notes.append({"id": stage["id"], "name": stage["name"],
                           "conclusion": conclusion})
-            hops += 1
-            if hops > agent_modes.MAX_HOPS:
-                print("[flow] 阶段跳转超过上限（%d），停在 %s"
-                      % (agent_modes.MAX_HOPS, stage_id))
+            # 阶段跳转不设次数上限：长任务本来就要跳很多次，刹在次数上会把
+            # 「还没干完」切成「已交付」。靠 cancel / need 闸门 / 交付核对兜。
+            # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：停在本步、不推进。
+            # 挂起点记 stage["id"]（本步），不是 nxt —— 人在等，下一步不该开始。
+            _hold = _handoff_hold(ai_dir, sess.id, mode_id, stage["id"], notes)
+            if _hold:
+                parts.append(_hold)
                 break
             stage_id = nxt
-        return "\n\n".join(parts).strip(), steps, stats, trace_all, card
+        return "\n\n".join(parts).strip(), steps, stats, trace_all, card, \
+            reasoning_all[-12000:]
 
     def _ensure_memory(self, ws: str) -> dict | None:
         """这个工作区还没初始化过记忆就初始化一次。
@@ -7817,17 +8504,25 @@ class Handler(BaseHTTPRequestHandler):
         return mid, agent_modes.cfg_for(self.cfg, mid)
 
     def _chat_inner(self, sess, user_text, images, ws_id, store=None,
-                    turn_text="", agent="", reply_out=None) -> None:
+                    turn_text="", agent="", reply_out=None,
+                    start_stage="", start_notes=None, flat=False,
+                    kind: str = "") -> None:
         """一轮非流式对话。``reply_out`` 给了就把结果塞进它、不写 HTTP 响应。
 
         为什么要这个参数：人工作业「人做完 → AI 接着跑」是在**后台线程**里
         续跑的，那里根本没有 HTTP 响应对象可写（`self._json` 会炸）。
         与其把这一整段逻辑复制一份（两份早晚会走偏），不如给它一个出口。
+
+        ``start_stage`` / ``flat`` 只在上面那条续跑线程里用：见
+        `_kick_handoff_resume`（有挂起点就从那一步接着跑；没挂起点就 `flat`
+        只跑一轮，不进流程）。
         """
         mode_id, run_cfg = self._resolve_mode(sess, agent)
         # user_text 是**进历史**的那一份（附件只有路径）；turn_text 是带正文的
         # 完整版，只给本轮请求用。两者不同时才需要额外传（见 compose_user_refs）。
-        sess.append("user", user_text)
+        # kind 同理（"handoff"）：它让这条不被当成用户说的话（不合并 / 不进
+        # 会话名 / 不推进 sent / 界面画成灰字事件），见 Session.append。
+        sess.append("user", user_text, kind=kind)
         try:
             # 非流式这条路也一样：把当前会话钉成 active（详见流式那条的注释）
             self._touch_ws(ws_id, sess.id)
@@ -7874,14 +8569,23 @@ class Handler(BaseHTTPRequestHandler):
                     # 同样要能看见「人做完了」
                     "handoff_notes": lambda: agent_handoff.notes_for(
                         _ai_dir, sess.id)}
-            reply, steps, stats, trace, card = self._run_flow(
+            reply, steps, stats, trace, card, reasoning = self._run_flow(
                 sess, mode_id, run_cfg, user_text, turn_text, images,
                 memory=memory, ws=ws, ai_dir=_ai_dir, ctx=ctx,
-                local_dir=_winfo.get("local_dir") or "")
+                local_dir=_winfo.get("local_dir") or "",
+                start_stage=start_stage, start_notes=start_notes, flat=flat)
         except Exception as e:
             # 只删「本轮刚 append 的那句」：两个标签页共用一个会话时，
             # 最后一条可能已经是别人的话了，无脑 pop 会吃掉别人的提问。
-            sess.drop_last(user_text)
+            # 删完必须落盘：drop_last 只动内存，不 save 的话磁盘上会留一条
+            # **没有回复的孤立消息** —— 人工作业回执那条最明显：刷新后用户
+            # 看到一句自己没说过的话，而 AI 从来没有接着跑。
+            if sess.drop_last(user_text):
+                try:
+                    self._save_store(store)
+                except Exception as e2:
+                    self._log_error(f"[chat] 撤销本轮消息后落盘失败：{e2}",
+                                    "chat", ws=ws_id)
             self._log_error(f"[chat] {type(e).__name__}: {e}", "chat", ws=ws_id)
             err = {"error": f"{type(e).__name__}: {e}"}
             if reply_out is not None:
@@ -7898,7 +8602,10 @@ class Handler(BaseHTTPRequestHandler):
         sess.append("assistant",
                     agent_llm.strip_trace(agent_llm.clip_assistant_reply(body_text)),
                     trace=trace, stats=stats,
-                    card=reply if card else "")
+                    card=reply if card else "",
+                    # 模型历史那份：下一轮要原样回传上游，
+                    # 缺了整轮 400（见 agent_llm._assistant_msg）。
+                    reasoning_content=reasoning)
         sess.add_stats(stats)
         self._save_store(store)
         out = {"reply": reply, "model": self.cfg.get("model"),
@@ -7973,14 +8680,43 @@ class Handler(BaseHTTPRequestHandler):
             self._log_error(f"[chat/stream] 记住活动会话失败：{e}", "chat", ws=ws_id)
         self._sse_start()
 
-        # 压缩可能耗时较久，先告诉前端，避免界面像卡住
-        try:
-            compact_info = self._compact(sess, ws=ws_id)
-            if compact_info:
-                self._sse_send({"compact": compact_info})
-        except Exception as e:
-            self._log_error(f"[compact] {type(e).__name__}: {e}", "compact", ws=ws_id)
-            self._sse_send({"notice": f"上下文压缩跳过：{e}"})
+        # 压缩可能耗时较久：原文超长时要分 9~12 块**串行**摘要，几分钟量级。
+        # 放后台线程跑，主线程每秒醒一次负责发心跳 / 响应「停止」——
+        # 以前这里是同步调用，那几分钟界面上一句提示都没有，用户只能点停止，
+        # 点了又没反应（2026-11-16 10:35 那次就是这么卡住的）。
+        #
+        # 不是真并行：压缩要改 session.history，必须在使用历史之前有结论。
+        # 用户点停止就不再等它 —— 那一轮 stream_agent 会在循环顶检出停止收尾；
+        # 压缩线程是 daemon，它的回写由 maybe_compact 里的 `_version` 校验兜底，
+        # 不会覆盖停止之后用户新发的内容。
+        _cbox = {}
+
+        def _do_compact():
+            try:
+                _cbox["info"] = self._compact(sess, ws=ws_id)
+            except Exception as exc:                 # noqa: BLE001
+                _cbox["error"] = exc
+
+        _ct = threading.Thread(target=_do_compact, name="compact", daemon=True)
+        _ct.start()
+        _ticks = 0
+        while _ct.is_alive():
+            _ct.join(1.0)
+            if not _ct.is_alive():
+                break
+            if self._stop_requested(sess):
+                self._sse_send({"notice": "已停止：本次上下文压缩放弃，"
+                                          "已完成的分块已留存，下次接着压"})
+                break
+            _ticks += 1
+            if _ticks % 3 == 0:                      # 每 3 秒一条，别刷屏
+                self._sse_send({"notice": "正在压缩上下文（原文超长，需要几分钟）…"})
+        if _cbox.get("error") is not None:
+            _e = _cbox["error"]
+            self._log_error(f"[compact] {type(_e).__name__}: {_e}", "compact", ws=ws_id)
+            self._sse_send({"notice": f"上下文压缩跳过：{_e}"})
+        elif _cbox.get("info"):
+            self._sse_send({"compact": _cbox["info"]})
 
         if counts:
             self._sse_send({"notice": "已附带" + "、".join(counts)})
@@ -8027,7 +8763,11 @@ class Handler(BaseHTTPRequestHandler):
                # 插件目录（见非流式那条的说明）
                "code_dir": CODE_DIR,
                # 改动记录（见非流式那条的说明）
-               "ai_dir": (ws_info or {}).get("ai_dir") or "",
+               # 和 _run_flow / _handoff_hold 读的必须是同一个目录：
+               # 上面 ws_info 取的是 ws_id、这里 _ai_dir 取的是 ws（路径），
+               # 两者解析出来若不是同一份，两道闸会去错的目录里找人工作业，
+               # 结果就是「派了活却照常往下跑」。
+               "ai_dir": _ai_dir,
                # 远程工作区（ssh://）：工具层据此把读写/执行/搜索转到远程
                "remote": _winfo.get("remote") or None,
                "session_id": sess.id,
@@ -8092,14 +8832,13 @@ class Handler(BaseHTTPRequestHandler):
 
         def _flow_events():
             sid = agent_modes.entry_stage(mode_id)
-            hops = 0
             # 前面各阶段的用量合计：作为 carry 喂给下一阶段，让最后那张卡片的
             # 「工具调用 N 次 / 分项」覆盖整轮，而不是只剩交付那一步的
             # finish_stage × 1（底部统计行却是 117 次）。传的是**引用快照**：
             # 下面每阶段结束时用重新绑定更新，当前阶段不会把自己算进去。
             flow_stats: dict = {}
             while True:
-                if cancel.is_set():
+                if cancel.is_set() or self._stop_requested(sess):
                     # 已经停了就别再开下阶段：新起的 stream_agent 一进循环就判停，
                     # 只会交付一张「工具调用 0 次」的空卡片（见下面第一处注释）。
                     return
@@ -8137,6 +8876,7 @@ class Handler(BaseHTTPRequestHandler):
                         _build(stage, sid), run_cfg, self._tools_for(ctx),
                         lambda name, args: self._exec_tool(name, args, ctx),
                         cancel=cancel, on_error=self._log_error, mode=turn_mode,
+                        mode_id=mode_id,
                         seed_files=list(ctx.get("wrote") or []),
                         inbox=lambda: self._drain_inbox(sess),
                         carry=flow_stats,
@@ -8155,7 +8895,7 @@ class Handler(BaseHTTPRequestHandler):
                     if ev.get("type") == "stats":
                         flow_stats = _acc_stats(flow_stats, ev.get("stats") or {})
                     yield ev
-                if cancel.is_set():
+                if cancel.is_set() or self._stop_requested(sess):
                     # 停止 / 连接断了：这一轮到此为止，**不许再起新的 stream_agent**。
                     # 以前不停：下面还会「催一次」「缺实质动作退回」，再推进到下一个
                     # 阶段 —— 而新起的那些 stream_agent 一进循环就被 stopped() 判停，
@@ -8166,6 +8906,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not stage:
                     return
                 info = ctx.get("stage") or {}
+                if not info.get("done") and _has_open_handoff(_ai_dir, sess.id):
+                    # ★ 人在等：停在本步，不催棒、不推进（同非流式那条）。
+                    # 写 SSE 而不 yield：事件循环没有 notice 分支，yield 会被丢掉。
+                    _hold = _handoff_hold(_ai_dir, sess.id, mode_id,
+                                          stage["id"], stage_notes)
+                    if _hold:
+                        self._sse_send({"notice": _hold})
+                    return
                 if not info.get("done"):
                     # 催一次（同非流式那条的说明）。第二轮也走一遍 buf 累积，
                     # 免得催促轮的结论里丢了它刚说的话。
@@ -8190,7 +8938,8 @@ class Handler(BaseHTTPRequestHandler):
                         if ev.get("type") == "stats":
                             flow_stats = _acc_stats(flow_stats, ev.get("stats") or {})
                         yield ev
-                    if cancel.is_set():     # 停止后不再退回（同上：会出 0 次的空卡片）
+                    if cancel.is_set() or self._stop_requested(sess):
+                    # 停止后不再退回（同上：会出 0 次的空卡片）
                         return
                     info = ctx.get("stage") or {}
                 if not info.get("done"):
@@ -8222,7 +8971,8 @@ class Handler(BaseHTTPRequestHandler):
                             if ev.get("type") == "stats":
                                 flow_stats = _acc_stats(flow_stats, ev.get("stats") or {})
                             yield ev
-                        if cancel.is_set():     # 停止后不再退回（同上）
+                        if cancel.is_set() or self._stop_requested(sess):
+                    # 停止后不再退回（同上）
                             return
                         info = ctx.get("stage") or {}
                         if info.get("done"):
@@ -8235,7 +8985,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 催过还不交棒：按默认顺序走，拿这一步正文的尾部当结论。
                     print("[flow] 阶段 %s 没有调用 finish_stage，按默认顺序继续" % sid)
                     conclusion = _flow_note("".join(buf))
-                    nxt = (stage["next"] or [""])[0]
+                    nxt = _flow_default_next(stage, ctx)
                 yield {"type": "stage_done", "id": stage["id"],
                        "name": stage["name"], "conclusion": conclusion,
                        "auto": not info.get("done"),
@@ -8250,15 +9000,23 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 stage_notes.append({"id": stage["id"], "name": stage["name"],
                                     "conclusion": conclusion})
-                hops += 1
-                if hops > agent_modes.MAX_HOPS:
-                    print("[flow] 阶段跳转超过上限（%d），停在 %s"
-                          % (agent_modes.MAX_HOPS, sid))
+                # 不设跳转上限，理由见 agent_modes.MAX_NOTES 上那段说明。
+                # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：正常路径走不到
+                # 这里 —— 有未结活时 finish_stage 在工具层就被拒了。能到这一步
+                # 说明模型没交棒、框架正要按默认顺序推进，那也得停在本步。
+                # 挂起点记 `stage["id"]`（本步），不是 `nxt`。
+                # 这里直接写 SSE 而不 yield 事件：事件循环没有 notice 分支，
+                # yield 出去会被静默丢掉（工具用的是同一个 `_sse_send` 口子）。
+                _hold = _handoff_hold(_ai_dir, sess.id, mode_id,
+                                      stage["id"], stage_notes)
+                if _hold:
+                    self._sse_send({"notice": _hold})
                     return
                 sid = nxt
 
         got_final = False
         cancelled = False
+        cancel_reason = "stop"   # 收尾那句 notice 用：用户停的 / 上游断的
         gone = False             # 前端已经走了：不再发事件，但继续驱动收尾
         # 本轮模型的思考过程（累计，只给界面）：让用户看到结论是怎么来的
         round_reasoning = ""
@@ -8274,10 +9032,74 @@ class Handler(BaseHTTPRequestHandler):
         _watch_stop = threading.Event()
 
         def _watch() -> None:
+            """把显式停止位桥接成 cancel，并在迟迟不退时留下证据 / 兜底解锁。
+
+            只置一次 cancel 就 return 的老写法有个盲点：停止位立了、cancel 也
+            置了，可这一轮卡在不检查 cancel 的阻塞调用里，界面上依旧「运行中」，
+            日志里却一个字都没有。所以置位之后继续盯着：每 5 秒记一条
+            chat.stop.slow；到 _STOP_TAKEOVER_SEC 还没退就把占用摘掉，界面先
+            解锁（那一轮已经带着停止位，跑完照样落盘）。
+            """
+            k = self._inflight_key(sess)
+            cancel_at = 0.0
+            next_note = 5.0
+            released = False
             while not _watch_stop.wait(0.5):
-                if self._stop_requested(sess):
-                    cancel.set()
+                if not cancel_at:
+                    if self._stop_requested(sess):
+                        cancel_at = time.time()
+                        # 全仓**唯一**会 set cancel 的地方。到这里就说明
+                        # _STOP_REQ 里有这个会话的标记 —— 要么真有人点了停止，
+                        # 要么是上一轮留下的残留（配合 chat.round.end 的
+                        # stop_req 字段一起看就能分清）。
+                        try:
+                            runtime_log.write("chat.cancel.set", "看门狗置位取消", {
+                                "sid": str(getattr(sess, "sid", "")),
+                                "ws": str(ws_id),
+                            })
+                        except Exception:
+                            pass
+                        cancel.set()
+                    continue
+                waited = time.time() - cancel_at
+                # 只摘「还是旧那轮」的那一条：值比 cancel_at 大说明新的一轮
+                # 已经抢到锁了，绝不能动它。
+                if not released and waited >= _STOP_TAKEOVER_SEC:
+                    released = True
+                    did = False
+                    try:
+                        with _INFLIGHT_LOCK:
+                            cur = _INFLIGHT.get(k)
+                            if cur is not None and float(cur) < cancel_at:
+                                _INFLIGHT.pop(k, None)
+                                did = True
+                    except Exception:
+                        did = False
+                    if did:
+                        # 停止标记本身也必须清掉：它按 key 存、有效期 600 秒
+                        # （见 _stop_requested 的窗口）。这里只摘占用不清标记，下一轮
+                        # claim 之后到循环第一次检查之间的空隙里就会读到上一轮的标记 ——
+                        # 表现正是「我没点停止，这一轮却直接变成（已停止，未完成）」。
+                        try:
+                            self._clear_stop(sess)
+                        except Exception:
+                            pass
+                        try:
+                            runtime_log.write(
+                                "chat.stop.force", "停止超时，已强制释放占用",
+                                {"key": k, "waited": round(waited, 1)})
+                        except Exception:
+                            pass
+                if waited < next_note:
+                    continue
+                next_note += 5.0
+                if next_note > 125.0:
                     return
+                try:
+                    runtime_log.write("chat.stop.slow", "停止后仍未退出", {
+                        "key": k, "waited": round(waited, 1)})
+                except Exception:
+                    pass
 
         threading.Thread(target=_watch, daemon=True).start()
         try:
@@ -8285,8 +9107,14 @@ class Handler(BaseHTTPRequestHandler):
                 kind = ev.get("type")
 
                 if kind == "cancelled":
+                    # **这一轮到此为止**。以前这里是 continue —— agent_llm 那条
+                    # 流已经 return 了，外层多步流程却接着推进下一阶段，于是
+                    # 「（已停止，未完成）」之后又跑了一串工具，用户看到的就是
+                    # 「停止没生效 / 后面还在跑」。break 出去走正常收尾：落盘、
+                    # 发 usage、发 done（见循环末尾那段）。
                     cancelled = True
-                    continue
+                    cancel_reason = str(ev.get("reason") or "stop")
+                    break
 
                 # 「停止」才真的停：走 /api/chat/stop 打进来的标记，和网络无关。
                 if not gone and self._stop_requested(sess):
@@ -8419,6 +9247,9 @@ class Handler(BaseHTTPRequestHandler):
                                             store_text or card_text)),
                                     trace=trace_text, stats=round_stats,
                                     card=card_text, reasoning=round_reasoning,
+                                    # 模型历史那份：下一轮要原样回传上游，
+                                    # 缺了整轮 400（见 agent_llm._assistant_msg）。
+                                    reasoning_content=round_reasoning,
                                     segs=_chat_live_segs(live_key,
                                                          card_text or store_text))
                         self._save_store(store)
@@ -8553,6 +9384,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         finally:
             _watch_stop.set()          # 本轮结束，看门狗线程立即退出
+            # 一轮的**唯一出口**（正常 / 停止 / 异常都会经过这里）。排查
+            # 「界面上出现已停止，但没人点过停止」全靠这一条：stop_req 表示
+            # 这一刻 _STOP_REQ 里还留着这个会话的标记 —— 残留标记会让下一轮
+            # 一进来就 cancelled，而 runtime.log 里看不到任何 chat.stop。
+            try:
+                runtime_log.write("chat.round.end", "一轮结束", {
+                    "sid": str(getattr(sess, "sid", "")),
+                    "ws": str(ws_id),
+                    "stop_req": bool(self._stop_requested(sess)),
+                    "gone": bool(gone),
+                    "rounds": int(round_stats.get("rounds") or 0),
+                    "tool_calls": int(round_stats.get("tool_calls") or 0),
+                    "elapsed_ms": int(round_stats.get("elapsed_ms") or 0),
+                    "abort": str(round_stats.get("abort_reason") or "")[:160],
+                    "answer_chars": len("".join(answer)),
+                })
+            except Exception:
+                pass
 
         text = "".join(answer)
         # 正文只落「总结」：卡片（工具计数 / 改动清单 / 核验）单独存 card 字段。
@@ -8569,6 +9418,9 @@ class Handler(BaseHTTPRequestHandler):
                         agent_llm.strip_trace(agent_llm.clip_assistant_reply(body_text)),
                         trace=trace_text, stats=round_stats,
                         card=card_text, reasoning=round_reasoning,
+                        # 模型历史那份：下一轮要原样回传上游，
+                        # 缺了整轮 400（见 agent_llm._assistant_msg）。
+                        reasoning_content=round_reasoning,
                         # 界面那一份：这一轮真实画过的段（旁白 / 工具行交错）。
                         # 没有它，刷新后只剩"一张卡片 + 一串工具行"，中间过程全没了。
                         segs=_chat_live_segs(live_key, card_text or body_text))
@@ -8576,7 +9428,8 @@ class Handler(BaseHTTPRequestHandler):
         if not gone:
             self._sse_send({"usage": sess.usage(self.cfg)})
             if cancelled:
-                self._sse_send({"notice": "已停止"})
+                self._sse_send({"notice": ("已中断（上游异常）"
+                                         if cancel_reason == "error" else "已停止")})
             elif not got_final and not text:
                 self._sse_send({"notice": "本轮没有产出内容"})
         self._sse_done()
@@ -8830,12 +9683,21 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._fail("api", e)
             return
+        # 顺手把「哪个工作区是 git / svn / gradle 工程」的结论清掉重算。
+        # 那份结论在内存里常驻、还落了盘（见 agent_viewgate），进程无法感知
+        # 用户刚 `git init` 或补了个 `gradlew`；「重载插件」是界面上唯一
+        # 说得通的触发点（用户改完工程结构手会去点的就是它）。
+        try:
+            cleared = agent_viewgate.refresh()
+        except Exception:               # noqa: BLE001 清缓存失败不该让重载报错
+            cleared = 0
         self._json(200, {
             "ok": True,
             "plugins": info["plugins"],
             "tools": info["tools"],
             "skipped": info["skipped"],
             "errors": info["errors"],
+            "views_cleared": cleared,
         })
 
     def _handle_plugins_toggle(self) -> None:
@@ -9839,6 +10701,18 @@ def main() -> int:
     except Exception as e:
         print(f"[warn] 插件加载失败：{e}")
 
+    # 「哪个工作区是 git / svn / gradle 工程」的结论：内存常驻 + 落盘
+    # （.ai/view_gate.json）。装回来之后重启不必再对每个工作区重扫一遍 ——
+    # 远程工作区那一趟是实打实的 SSH 往返。
+    # 必须放在插件加载**之后**：签名要靠 detect_marks() 算，插件还没 import
+    # 时谈不上校验，装进来的条目会跟空声明一比就全作废。
+    try:
+        _vn = agent_viewgate.init()
+        if _vn:
+            print(f"[agent] 工作区类型缓存 {_vn} 条（.ai/view_gate.json）")
+    except Exception as e:
+        print(f"[warn] 工作区类型缓存加载失败：{e}")
+
     # 全局界面状态：模型选择跨工作区，从 .ai/ui.json 恢复。
     # （跟工作区绑的那些 —— 文件树、会话、工作区记忆 —— 已经在上面的
     #  set_workspace 里就位了。）
@@ -9875,6 +10749,10 @@ def main() -> int:
     port = int(cfg.get("port", 8000))
 
     httpd = Server((host, port), Handler)
+    # 卡死取证：只在内存里记在飞请求，卡住 15 秒以上才落一次线程栈
+    agent_watch.set_base_provider(
+        lambda: current_workspace().get("ai_dir") or "")
+    agent_watch.start()
     print(f"[agent] 上游     {cfg['base_url']}")
     print(f"[agent] 模型     {cfg['model']}")
     print(f"[agent] 文件范围 {cfg['fs_roots']}")
@@ -9975,6 +10853,17 @@ def main() -> int:
                 _save_tokens_locked()
         except Exception:
             pass
+
+    # 启动留痕：强杀重启后靠这条把「重启时刻」和前面的
+    # chat.round.end / chat.cancel.set 对上时间线。
+    try:
+        runtime_log.write("server.start", "服务启动", {
+            "pid": os.getpid(),
+            "inflight": len(_INFLIGHT),
+            "stop_req": len(_STOP_REQ),
+        })
+    except Exception:
+        pass
 
     try:
         httpd.serve_forever()

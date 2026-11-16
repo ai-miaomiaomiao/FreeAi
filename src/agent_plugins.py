@@ -606,7 +606,9 @@ def views() -> list:
         （`initLogView` 之类），所以它必须和前端一一对上，不能随便起；
       · `plugin` 字段不用写，这里统一填成插件名 —— 前端靠它判断禁用状态，
         而禁用状态只有后端知道，插件自己没必要自报家门；
-      · 只认 dict 元素、只要求 `view` 非空，其余字段给默认值。
+      · 只认 dict 元素、只要求 `view` 非空，其余字段给默认值；
+      · 可选 `hidden`（永不建按钮，只从 ⚙ 菜单进）/ `ondemand`（先藏着，
+        用到时才显出来，面板上可手动收起）/ `after`（排位）/ `detect`（按工作区类型）。
 
     为什么由后端汇总而不是前端写死：插件被禁用时压根没 import，它的 VIEWS
     自然也读不到 —— 于是"禁用了还在"这种事从根上不会发生。前端那份静态表
@@ -635,6 +637,12 @@ def views() -> list:
                 # hidden：不在活动栏建图标，但视图仍然注册（从 ⚙ 设置菜单进入）。
                 # 适合"功能要留、图标没必要常驻"的视图（脚本、快捷键）。
                 "hidden": bool(raw.get("hidden")),
+                # ondemand：**默认不显示**图标，第一次用到时才冒出来，面板上
+                # 还能手动收起（前端 viewReveal / viewConceal）。
+                # 和 hidden 的区别：hidden 是"永不建按钮，只从 ⚙ 菜单进"；
+                # ondemand 是"按钮留着，只是先藏着"—— 位置、`.on` 高亮都在，
+                # 显出来时不用重建 DOM。
+                "ondemand": bool(raw.get("ondemand")),
                 # 排在哪个内置视图之后（可选）。有的插件希望在 SVN 之后而不是
                 # 全部挤在末尾，比如按"文件 → 搜索 → SVN → 设备 → 日志"的老顺序。
                 "after": str(raw.get("after") or ""),
@@ -655,12 +663,29 @@ def _detect_of(raw: dict) -> dict:
     「存在这个条目」），`depth` 是扫描层数。**名字里不许带路径分隔符**：
     要求写完整相对路径的话，三个插件就没法合并成一次扫描了（`-maxdepth`
     的表达能力也跟不上），收益不值这个复杂度。
+
+    `root_files` 是第四个名字列表，语义上等于 `files` 但**只认工作区根**
+    （以及 `up` 的祖先），不吃 `depth` —— 见 agent_viewgate._norm 的说明。
+    给 gradle 用：`gradlew` 出现在子目录里说明那是个工程根，而 AOSP 树里
+    一级子目录零星的 `build.gradle` 什么都不能说明。
+
+    另有两个**不靠扫目录**的键（所以名字列表为空也算有效声明）：
+
+    `scope`：这个视图只在某类工作区里有意义 —— `"local"` 只给本地工作区看，
+    `"remote"` 只给 `ssh://` 工作区看。给 adb 用：远程服务器上没有插在
+    本机上的设备，📱 和 📋 在远程工作区点了只会报"没有设备"。
+    判据不涉及任何文件，只看工作区自己是不是远程，所以永远算得出来。
+
+    `same`：**引用另一个视图的 detect**，不必各写一份判据。给依赖表用
+    （`{"same": "gradle"}`：🕸 只在 🐘 该出现的目录里出现）。目标视图没
+    声明 detect（插件被禁用、或它自己就是常显的）时，视为**没声明 detect**
+    = 常显 —— 藏 🕸 的判据比 🐘 更"不确定"时，宁可多显示。
     """
     det = raw.get("detect")
     if not isinstance(det, dict):
         return {}
     out = {}
-    for key in ("files", "dirs", "any"):
+    for key in ("files", "dirs", "any", "root_files"):
         names = []
         for it in (det.get(key) or []):
             s = str(it or "").strip()
@@ -668,14 +693,55 @@ def _detect_of(raw: dict) -> dict:
                 names.append(s)
         if names:
             out[key] = names
+    # scope：工作区**类型**维度（本地 / 远程），和上面那堆标记名无关
+    scope = str(det.get("scope") or "").strip().lower()
+    if scope in ("local", "remote"):
+        out["scope"] = scope
+    # same：引用另一个视图的 detect。指向自己不合法（会原地打转）
+    same = str(det.get("same") or "").strip()
+    if same and "/" not in same and "\\" not in same \
+            and same != str(raw.get("view") or "").strip():
+        out["same"] = same
     if not out:
         return {}
-    for key in ("depth", "up"):
-        try:
-            out[key] = int(det.get(key) or 0)
-        except (TypeError, ValueError):
-            out[key] = 0
+    # depth / up 只对「名字列表」有意义；只有 scope / same 时不该凭空多出键
+    if any(k in out for k in ("files", "dirs", "any", "root_files")):
+        for key in ("depth", "up"):
+            try:
+                out[key] = int(det.get(key) or 0)
+            except (TypeError, ValueError):
+                out[key] = 0
     return out
+
+
+def _resolve_same(view: str, det: dict, raw: dict, seen: set) -> dict:
+    """把 `detect.same` 展开成被引用视图的声明，返回合并后的 detect。
+
+    目标是**两处不各写一份判据**：依赖表（🕸）和 Gradle（🐘）的显示条件
+    必须永远一致，抄一份过去以后一定分叉（改了 🐘 的判据，🕸 留在旧判据上）。
+
+    合并规则：被引用方的键做底，本视图自己的键覆盖它（本视图写了 `scope`
+    就以本视图为准）。`same` 不参与合并（只解一层引用，不做链式）。
+
+    引用目标不存在（插件被禁用 / 根本没声明 detect）→ 返回 `{}`，调用方
+    当「没声明 detect」处理 = 常显。宁可多一个图标，也不能因为别的插件被
+    禁用把自己的入口也藏掉。
+    """
+    tgt = str(det.get("same") or "").strip()
+    if not tgt:
+        return det
+    if tgt in seen:
+        return {}                       # 成环（a→b→a）：当没声明，别原地打转
+    base = raw.get(tgt)
+    if not base:
+        return {}
+    seen = seen | {tgt}
+    base = _resolve_same(tgt, base, raw, seen)
+    if not base:
+        return {}
+    merged = dict(base)
+    merged.update({k: v for k, v in det.items() if k != "same"})
+    return merged
 
 
 def detect_marks() -> dict:
@@ -683,12 +749,21 @@ def detect_marks() -> dict:
 
     为什么要汇总：探测一次要遍历目录（远程是一趟 SSH），三个插件各扫一遍
     等于三倍开销。合并之后 agent_viewgate 扫一趟、按名字分回各自的视图。
+
+    `same` 在这里解析掉：agent_viewgate 只认「名字列表 + depth/up + scope」，
+    不该知道视图之间的引用关系（那是插件层的语义）。解析不出来的直接不放进
+    结果 —— 没放进 = 没有 detect = 该视图常显。
     """
-    out = {}
+    raw = {}
     for v in views():
         det = v.get("detect") or {}
         if det:
-            out[v["view"]] = det
+            raw[v["view"]] = det
+    out = {}
+    for view, det in raw.items():
+        merged = _resolve_same(view, det, raw, {view})
+        if merged:
+            out[view] = merged
     return out
 
 
@@ -935,6 +1010,26 @@ def call_exposed(plugin: str, func: str, payload: dict):
         # EXPOSE 接口同理：插件抛 SystemExit 只让这一个 HTTP 接口 400，
         # 不能让 ThreadingHTTPServer 的这个线程带着连接一起死掉。
         return False, f"{type(e).__name__}: {e}"
+
+
+def plugin_module(name: str, tool: str = ""):
+    """按插件名 / 文件夹名 /（给了 `tool` 时）工具名取插件模块。取不到回 None。
+
+    给「需要直接调用插件里某个纯函数」的场景用（比如 free 的登记判定）：
+    走 EXPOSE 是给 HTTP 用的，太重；自己拼 `plugins.xxx` 包名又得依赖
+    加载器的内部约定 —— 这里一次查表就够。
+    """
+    with _lock:
+        item = _plugins.get(name)
+        if item is None:
+            for cand in _plugins.values():
+                if cand.get("folder") == name:
+                    item = cand
+                    break
+        if item is None and tool:
+            owner = _tools.get(tool)
+            item = _plugins.get(owner) if owner else None
+        return item.get("module") if item else None
 
 
 def has_plugin(name: str) -> bool:

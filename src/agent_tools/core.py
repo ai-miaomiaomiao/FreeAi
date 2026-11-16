@@ -137,6 +137,15 @@ _FIND_SKIP = {
 #: 特意保留 `_FIND_SKIP` 这个名字，老代码里都按它引用。
 FIND_SKIP_DIRS = _FIND_SKIP
 
+#: 以点开头、但不跳过的隐藏目录。`.ai` 里是工作区记忆 / 设计文档 / 落盘日志，
+#: 全是给人看、给模型读的文本，用户明确要求"就是要给 ai 搜索的"（2026-11）。
+ALLOW_HIDDEN = {".ai"}
+
+
+def _hidden_blocked(name: str) -> bool:
+    """这个隐藏目录该跳过吗（`.ai` 例外）。"""
+    return name.startswith(".") and name not in ALLOW_HIDDEN
+
 
 def find_files(name: str, roots, limit: int = 20, max_scan: int = 200000) -> list:
     """按**末段文件名**在工作区里找（日志里 `(Foo.kt:42)` 点击跳转要用）。
@@ -156,7 +165,7 @@ def find_files(name: str, roots, limit: int = 20, max_scan: int = 200000) -> lis
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames
-                           if d not in _FIND_SKIP and not d.startswith(".")]
+                           if d not in _FIND_SKIP and not _hidden_blocked(d)]
             for fn in filenames:
                 scanned += 1
                 if scanned > max_scan:

@@ -34,20 +34,33 @@ import time
 #: 轮询间隔（秒）。0.2s 意味着用户点停止后最多 0.2s 就开始杀进程。
 POLL = 0.2
 
+#: 「别给子进程开控制台窗口」。后端本身跑在 pythonw.exe 下（没有控制台），
+#: 从它 Popen 出来的控制台程序在 Windows 上会**新开一个黑框**。输出已经走
+#: 管道接住了，那个窗口毫无用处，只会挡在用户屏幕上。
+#:
+#: 这是 `creationflags` 的显式值，**没有**做成 `run_stoppable` 的默认值：
+#: 默认值一改，所有调用方（gradle 等）行为一起变，属于悄悄改他人语义。
+#: 需要的地方自己传 `creationflags=NO_WINDOW`。
+NO_WINDOW = (subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+
 
 class Result:
     """伪 `subprocess.CompletedProcess`：字段名对齐，外部代码少改。"""
 
-    __slots__ = ("args", "returncode", "stdout", "stderr", "stopped", "timed_out")
+    __slots__ = ("args", "returncode", "stdout", "stderr", "stopped", "timed_out",
+                 "truncated_out", "truncated_err")
 
     def __init__(self, args, returncode, stdout, stderr, stopped=False,
-                 timed_out=False):
+                 timed_out=False, truncated_out=False, truncated_err=False):
         self.args = args
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
         self.stopped = stopped
         self.timed_out = timed_out
+        #: 这条流是否因为超过 `max_bytes` 被截掉了尾巴（见 `_reader`）。
+        self.truncated_out = truncated_out
+        self.truncated_err = truncated_err
 
     @property
     def killed(self) -> bool:
@@ -69,8 +82,7 @@ def _kill_tree(proc) -> None:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=6, check=False,
-                           creationflags=getattr(subprocess,
-                                                 "CREATE_NO_WINDOW", 0))
+                           creationflags=NO_WINDOW)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -105,11 +117,25 @@ def _kill_tree(proc) -> None:
             pass
 
 
-def _reader(pipe, sink: list) -> None:
-    """把管道读空。阻塞在 read 上没关系 —— 这是独立线程，主线程照常轮询。"""
+def _reader(pipe, sink: list, limit: int = None, flag: dict = None) -> None:
+    """把管道读空。阻塞在 read 上没关系 —— 这是独立线程，主线程照常轮询。
+
+    `limit` 是**收集**上限（字节）。到量之后仍然继续读，只是不再往 sink 里留。
+    为什么不能直接停下不读：管道另一头还在写，读端一停，子进程就阻塞在
+    write 上、永远等不到退出，最后被超时杀掉 —— 那正是「一个刷屏脚本拖死
+    整个服务」的成因。截收集、不截读取，两个目标才能同时成立。
+
+    `flag` 是给调用方回传「这次真截了没有」的小盒子（填 `flag["over"]=True`）：
+    静默截断比不截更危险 —— 模型看到半截输出会以为是脚本本身就这么短。
+    """
+    size = 0
     try:
         for chunk in iter(lambda: pipe.read(65536), b""):
-            sink.append(chunk)
+            if limit is None or size < limit:
+                sink.append(chunk)
+                size += len(chunk)
+            elif flag is not None:
+                flag["over"] = True
     except Exception:
         pass
     finally:
@@ -120,7 +146,8 @@ def _reader(pipe, sink: list) -> None:
 
 
 def run_stoppable(cmd, cwd=None, timeout=None, env=None, creationflags=0,
-                  should_cancel=None, poll: float = POLL) -> Result:
+                  should_cancel=None, poll: float = POLL,
+                  max_bytes: int = None) -> Result:
     """跑一个子进程，但**随时能被「停止」打断**。
 
     `should_cancel` 是调用方给的判定无参可调用对象（通常就是 ctx 里的
@@ -128,8 +155,13 @@ def run_stoppable(cmd, cwd=None, timeout=None, env=None, creationflags=0,
     置位。它自己抛异常一律当作"没让停" —— 判定逻辑坏了不该把构建误杀。
 
     `timeout=None` 表示不限时（跑完为止），和 `subprocess.run` 一致。
+
+    `max_bytes` 是**收集**上限（每条流各算）。默认 None = 不截，与既有行为
+    逐字节一致 —— 改默认值等于悄悄改掉所有调用方（gradle 的日志要全量）。
+    该给的地方自己给，比如 free 跑的是模型现写的脚本。
     """
     capture = {"out": [], "err": []}
+    over = {"out": {}, "err": {}}
     kwargs = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE,
               "stderr": subprocess.PIPE}
     if creationflags:
@@ -142,9 +174,13 @@ def run_stoppable(cmd, cwd=None, timeout=None, env=None, creationflags=0,
     if os.name != "nt":
         proc._own_group = True
 
-    threads = [threading.Thread(target=_reader, args=(proc.stdout, capture["out"]),
+    threads = [threading.Thread(target=_reader,
+                                args=(proc.stdout, capture["out"], max_bytes,
+                                      over["out"]),
                                 daemon=True),
-               threading.Thread(target=_reader, args=(proc.stderr, capture["err"]),
+               threading.Thread(target=_reader,
+                                args=(proc.stderr, capture["err"], max_bytes,
+                                      over["err"]),
                                 daemon=True)]
     for t in threads:
         t.start()
@@ -178,4 +214,6 @@ def run_stoppable(cmd, cwd=None, timeout=None, env=None, creationflags=0,
 
     return Result(cmd, proc.returncode,
                   b"".join(capture["out"]), b"".join(capture["err"]),
-                  stopped=stopped, timed_out=timed_out)
+                  stopped=stopped, timed_out=timed_out,
+                  truncated_out=bool(over["out"].get("over")),
+                  truncated_err=bool(over["err"].get("over")))

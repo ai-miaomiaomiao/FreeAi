@@ -560,6 +560,62 @@ DEFAULT_MAX_LINES = 100000
 # 换个工程就该看那个工程自己的那几份。
 
 
+def device_clock(runner, serial="", timeout=5):
+    """量一次**设备**上的钟面时间，返回 `(可读文本, epoch 秒)`；量不到返回 `("", None)`。
+
+    为什么要单独量：`current.log` 里每行的行首时间戳都是**设备**时钟，而文件头的
+    启动时间一直是**宿主**时钟。两边对不上时（那台车机实测差整 8 小时：宿主
+    13:59 / 车机 05:59），事后回查会得出「这段时间根本没打日志」这种彻底错误的
+    结论 —— 所以两个时间必须同时写进第一行，并且把时差算出来写在旁边。
+
+    为什么用 `date +%Y-%m-%dT%H:%M:%S` 而不是 `date` 的默认格式：adb shell 的 argv
+    会被拼成一整条命令丢给设备端 shell，默认格式里的双空格（`Mon Nov  9 ...`）
+    过一遍 Windows 侧的 argv 拼接很容易被切开。ISO 格式没有空格。
+    另外多取一个 `%s`：只看钟面时间分不清「8 小时时区差」和「时钟没同步」，
+    有了 epoch 才能算准差值。
+
+    绝不抛异常：对时失败不该让起流失败，量不到就留空、由调用方写「取不到」。
+    """
+    if runner is None:
+        return "", None
+    try:
+        r = runner.shell(serial, "date +%Y-%m-%dT%H:%M:%S; date +%s",
+                         timeout=timeout)
+    except Exception:
+        return "", None
+    if not isinstance(r, dict) or r.get("code") != 0:
+        return "", None
+    lines = [x.strip() for x in (r.get("stdout") or "").splitlines() if x.strip()]
+    if len(lines) < 2:                  # 老设备 / 精简 shell 可能没有 date
+        return "", None
+    try:
+        epoch = float(lines[1])
+    except ValueError:
+        return "", None
+    return lines[0].replace("T", " "), epoch
+
+
+def clock_head(host_epoch, dev_text="", dev_epoch=None) -> str:
+    """拼 current.log 的第一行：`# 电脑时间 … · 车机时间 …（车机慢 08:00:00）`。
+
+    单独抽出来是为了能被自检脚本直接跑（不用起引擎、不用占着设备）。
+    """
+    host_txt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(host_epoch))
+    if not dev_text:
+        return "# 电脑时间 %s · 车机时间 (取不到)\n" % host_txt
+    rel = ""                            # 「车机快了 / 慢了多少」
+    if dev_epoch is not None:
+        d = int(round(dev_epoch - host_epoch))
+        if abs(d) < 60:                 # 1 分钟内算同步，写具体秒数反而误导
+            rel = "，≈ 同步"
+        else:
+            a = abs(d)
+            rel = "，车机%s %02d:%02d:%02d" % ("快" if d > 0 else "慢",
+                                               a // 3600, a % 3600 // 60, a % 60)
+    return "# 电脑时间 %s · 车机时间 %s（%s）\n" % (
+        host_txt, dev_text, "差异未知" if not rel else rel.lstrip("，"))
+
+
 class DataSink:
     """`<工作区>/.ai/temp/logcat/` 下的那几个文件。
 
@@ -634,8 +690,15 @@ class DataSink:
         return path
 
     # ------------------------------------------------------------ current.log
-    def open_log(self, cmdline="", serial="", buffers=None) -> str:
-        """每次「启动」覆盖重建 current.log（对应原版 openFileSink）。"""
+    def open_log(self, cmdline="", serial="", buffers=None,
+                 dev_text="", dev_epoch=None) -> str:
+        """每次「启动」覆盖重建 current.log（对应原版 openFileSink）。
+
+        `dev_text` / `dev_epoch` 由引擎起流前量好传进来（见 `device_clock`）：
+        **第一行必须是「电脑时间 + 车机时间 + 时差」**，因为下面正文里的每行
+        时间戳都是车机时钟，两边差着 8 小时的时候，没有这一行就没法判断
+        「我点的那一下对应哪几条日志」。
+        """
         self.close_log()
         self.received = 0
         self.log_file = ""
@@ -662,15 +725,19 @@ class DataSink:
 
         self.log_file = path
         self.log_opened_at = int(time.time() * 1000)
+        # 第一行固定是「电脑时间 · 车机时间（时差）」—— 正文的时间戳全是车机的，
+        # 两个基线不并排写出来，跨时钟核对就只能靠猜。原来的「# 启动」行
+        # 记的是同一个电脑时间，已被这一行吸收，不再单独留。
         self._write(
+            clock_head(self.log_opened_at / 1000.0, dev_text, dev_epoch) +
             "# Logcat —— 原始日志（**未过滤**全量落盘；每次「启动」覆盖重建）\n"
-            "# 启动  : %s\n"
             "# 设备  : %s\n"
             "# 缓冲区: %s\n"
             "# 命令  : %s\n"
             "#\n"
+            "# 正文每行行首是**车机**时钟，不是电脑时钟（上一行有两者时差）。\n"
             "# 想看过滤后的结果用「导出」；这个文件记的是「当时设备上到底打了什么」。\n"
-            % (time.strftime("%Y-%m-%d %H:%M:%S"), serial or "(默认设备)",
+            % (serial or "(默认设备)",
                ",".join(buffers or []) or "(默认)", cmdline or "(未知)"))
         self._flush()                    # 文件头立刻可见
         self._last_flush = time.time()
@@ -921,6 +988,8 @@ class LogcatEngine:
         self.sink = DataSink(workspace=workspace, snapshot_dir=snapshot_dir,
                              save_to_file=save_to_file, log=self.log)
         self.cmdline = ""
+        # 上次起流量到的车机钟面时间（写进 current.log 第一行）；空串=没量到
+        self.dev_clock_text = ""
 
         self._proc = None
         self._thread = None
@@ -963,6 +1032,8 @@ class LogcatEngine:
                 "save_to_file": self.sink.save_to_file,
                 "file_error": self.sink.error,
                 "cmdline": self.cmdline,
+                # 起流量到的车机钟面时间（也写在 current.log 第一行）；前端不认也无害
+                "dev_clock": self.dev_clock_text,
             }
 
     def start(self) -> dict:
@@ -980,10 +1051,17 @@ class LogcatEngine:
                                      extra=self.extra)
             full = list(adb.serial_args(self.serial)) + args
             self.cmdline = "%s %s" % (self.runner.adb, " ".join(full))
+            # 先量一次车机时钟：文件头第一行要并排写「电脑时间 · 车机时间」，
+            # 正文的时间戳全是车机的。放在 open_log 之前、Popen 之前 ——
+            # 位置不能往后挪（下面那条注释说的顺序约束）。
+            # 代价是一次 adb 往返（约 40ms，量不到也不影响起流）。
+            dev_text, dev_epoch = device_clock(self.runner, self.serial)
+            self.dev_clock_text = dev_text
             # 落盘要**在拉起进程之前**开好 —— 晚一步的话，启动那一瞬间
             # 设备缓冲里的旧日志就赶不上了（新连接的 logcat 会先吐一批）。
             self.sink.open_log(cmdline=self.cmdline, serial=self.serial,
-                               buffers=self.buffers)
+                               buffers=self.buffers,
+                               dev_text=dev_text, dev_epoch=dev_epoch)
             thread = threading.Thread(
                 target=self._run_loop,
                 args=(full,),

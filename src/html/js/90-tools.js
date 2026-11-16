@@ -618,11 +618,15 @@ $("memBtn").addEventListener("click", async () => {
 // 宽度写成 `.main` 上的 CSS 变量，而不是给面板塞 `flex: 0 0 Npx`：
 // 折叠态用的是 `.panel.collapsed { flex: 0 0 34px }`，选择器更具体，能压过
 // 变量那条 —— 不然「拖过宽度 → 点折叠没反应」会变成一个莫名其妙的 bug。
+// 参数 `px` 是**布局像素**（写进 CSS 变量的那个域），不是视觉像素。
+// 上限拿 `getBoundingClientRect()` 量再除 `uiScale()`：rect 是视觉像素，
+// 不除的话 200% 缩放下上限会翻倍，等于上限形同虚设（见 md/拖动条与界面缩放.md）。
 function applyPanelWidth(name, px) {
   const main = document.querySelector(".main");
   if (!main || !px) return 0;
   const lo = name === "chat" ? 280 : 150;
-  const hi = Math.max(lo, Math.round(main.clientWidth * (name === "chat" ? 0.7 : 0.6)));
+  const mainW = main.getBoundingClientRect().width / uiScale();
+  const hi = Math.max(lo, Math.round(mainW * (name === "chat" ? 0.7 : 0.6)));
   const w = Math.max(lo, Math.min(Math.round(px), hi));
   main.style.setProperty(name === "chat" ? "--chat-w" : "--files-w", w + "px");
   return w;
@@ -642,7 +646,9 @@ function bindPanelResize(barId, name, edge) {
     if (panel.classList.contains("collapsed")) return;   // 折叠着就别拖了
     dragging = true;
     startX = e.clientX;
-    startW = panel.getBoundingClientRect().width;
+    // 起点宽度换成布局像素：拖动的位移（clientX 差）和 rect 都是视觉像素，
+    // 而 applyPanelWidth 收的是布局像素，不除 uiScale() 就是"指针偏一倍"。
+    startW = panel.getBoundingClientRect().width / uiScale();
     bar.classList.add("dragging");
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";            // 别把文字一路选中
@@ -651,7 +657,7 @@ function bindPanelResize(barId, name, edge) {
 
   window.addEventListener("mousemove", (e) => {
     if (!dragging) return;
-    const dx = e.clientX - startX;
+    const dx = (e.clientX - startX) / uiScale();   // 视觉位移 → 布局位移
     applyPanelWidth(name, edge === "right" ? startW + dx : startW - dx);
   });
 
@@ -1558,11 +1564,14 @@ async function termFocusTab(id) {
 // ---- 终端高度：拖动顶部那条线调整，双击复位，记在 save.json（termH）----
 let termHeight = 0;          // 0 = 还没拖过，用 CSS 里的默认 260px
 
-/** 应用高度（会夹在 120px 和窗口高度的 85% 之间，免得把会话区挤没）。 */
+/** 应用高度（会夹在 120px 和窗口高度的 85% 之间，免得把会话区挤没）。
+ *  上下限都是**布局像素**：`innerHeight` 是视口 CSS 像素（不受 zoom 影响），
+ *  而元素被 zoom 放大后视觉高 = 布局高 × zoom，想视觉上不超过 85% 视口，
+ *  布局上限就得先除 `uiScale()`（见 md/拖动条与界面缩放.md）。 */
 function applyTermHeight(h) {
   const el = $("term");
   if (!el) return;
-  const max = Math.max(160, Math.round(window.innerHeight * 0.85));
+  const max = Math.max(160, Math.round(window.innerHeight * 0.85 / uiScale()));
   termHeight = Math.max(120, Math.min(Math.round(h) || 0, max));
   el.style.height = termHeight + "px";
 }
@@ -1575,7 +1584,8 @@ function applyTermHeight(h) {
   bar.addEventListener("mousedown", (e) => {
     dragging = true;
     startY = e.clientY;
-    startH = el.getBoundingClientRect().height;
+    // rect 是视觉像素，applyTermHeight 收的是布局像素 —— 除 uiScale() 才对得上
+    startH = el.getBoundingClientRect().height / uiScale();
     bar.classList.add("dragging");
     document.body.style.cursor = "ns-resize";
     // 拖动时别把文字选中了（一路划过去整屏都变蓝）
@@ -1585,7 +1595,8 @@ function applyTermHeight(h) {
 
   window.addEventListener("mousemove", (e) => {
     if (!dragging) return;
-    applyTermHeight(startH + (startY - e.clientY));   // 往上拖 = 变高
+    const dy = (startY - e.clientY) / uiScale();   // 视觉位移 → 布局位移
+    applyTermHeight(startH + dy);                 // 往上拖 = 变高
   });
 
   window.addEventListener("mouseup", () => {

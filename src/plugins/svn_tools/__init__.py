@@ -1226,32 +1226,53 @@ def _parse_unified(out: str, fallback_file: str = "") -> list:
     return files
 
 
-def _hunk_blocks(hunk: dict) -> list:
-    """把一个 hunk 切成一段段改动，并算出每段在**本地文件**里的位置。
+# 相邻两段改动之间最多夹几行未改动内容，还并成**同一块**。
+#
+# svn diff 的顺序是「先 - 后 +」，一段注释替换定时器这种改动中间夹一行 ctx
+# 就会被切成两块：界面上绿块在上、红块在下，看着像两处互不相干的改动。
+# 这个值必须和前端 svn.js 的 `SVN_BLOCK_CTX` 一致 —— 两边用同一套顺序给块
+# 编号，规矩一变，界面第几块的箭头就对不上后端还原的第几块，点 ◀ 会还错行。
+BLOCK_MERGE_CTX = 3
 
-    返回 `[{newStart, del: [...], add: [...]}]`，`newStart` 是 1-based 行号：
-    这段改动在本地文件里从第几行开始（纯删除时是插入点）。前端按同样的顺序
-    编号，点第几块箭头就传第几个下标。
+
+def _hunk_blocks(hunk: dict) -> list:
+    """把一个 hunk 切成一块块改动（「改动簇」），并算出它们在本地的位置。
+
+    返回 `[{newStart, del, add, segs:[{newStart, del, add}]}]`：
+
+    - `segs` 是这块里的每一段改动（连续的 `-` 紧跟连续的 `+`），按文件顺序；
+      两段之间隔着不超过 `BLOCK_MERGE_CTX` 行未改动内容，所以**块内各段在
+      本地文件里不连续**，还原必须逐段替换（见 `do_revert_hunk`）。
+    - 顶层 `newStart` / `del` / `add` 是第一段的位置和整块的合计内容，
+      1-based；纯删除时 `newStart` 是插入点。
+
+    前端 `svnPairHunk` 用同一套规则、同一个顺序编号。
     """
     m = re.match(r"^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@",
                  hunk.get("header") or "")
     old_no = int(m.group(1)) if m else 0
     new_no = int(m.group(2)) if m else 0
 
-    blocks = []
     lines = hunk.get("lines") or []
+
+    # 先切成段：上下文段 / 改动段。行号在这里一次推进完，后面只是搬运。
+    segs = []
     i = 0
     while i < len(lines):
         t = lines[i]["t"]
         if t == " ":
-            old_no += 1
-            new_no += 1
-            i += 1
+            items = []
+            while i < len(lines) and lines[i]["t"] == " ":
+                items.append(lines[i]["s"])
+                old_no += 1
+                new_no += 1
+                i += 1
+            segs.append({"ctx": items})
             continue
         if t not in ("-", "+"):
             i += 1
             continue
-        start = new_no                    # 先记位置，再消费这一段的 - / + 行
+        old_at, new_at = old_no, new_no        # 这一段从哪一行开始
         dels = []
         while i < len(lines) and lines[i]["t"] == "-":
             dels.append(lines[i]["s"])
@@ -1262,7 +1283,27 @@ def _hunk_blocks(hunk: dict) -> list:
             adds.append(lines[i]["s"])
             new_no += 1
             i += 1
-        blocks.append({"newStart": start, "del": dels, "add": adds})
+        segs.append({"del": dels, "add": adds, "oldAt": old_at, "newAt": new_at})
+
+    # 再合成块：夹在两段改动之间、且不超过 BLOCK_MERGE_CTX 行的那几行 ctx
+    # 留在同一块里，红绿两半因此紧挨着。
+    blocks = []
+    cur = None
+    for k, s in enumerate(segs):
+        if "ctx" in s:
+            between = 0 < k < len(segs) - 1 and \
+                      "ctx" not in segs[k - 1] and "ctx" not in segs[k + 1]
+            if cur is not None and between and len(s["ctx"]) <= BLOCK_MERGE_CTX:
+                continue
+            cur = None
+            continue
+        item = {"newStart": s["newAt"], "del": s["del"], "add": s["add"]}
+        if cur is None:
+            cur = {"newStart": item["newStart"], "del": [], "add": [], "segs": []}
+            blocks.append(cur)
+        cur["segs"].append(item)
+        cur["del"] += item["del"]
+        cur["add"] += item["add"]
     return blocks
 
 
@@ -1350,17 +1391,29 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
     # 文件末尾没有换行时，插到末尾的那一行也别硬加
     no_trailing_eol = bool(text) and not text.endswith(("\n", "\r"))
 
-    idx = blk["newStart"] - 1
-    cur = [ln.rstrip("\r\n") for ln in lines[idx:idx + len(blk["add"])]]
-    if cur != blk["add"]:
-        return {"ok": False, "summary": "文件已变化",
-                "content": "本地这几行和对比里看到的不一样了（可能刚被改过）。"
-                           "关掉重新打开对比，确认后再点还原。"}
+    # 一块里可能有好几段（中间隔着几行未改动内容），各段在本地并不连续，
+    # 所以逐段替换；从后往前做，前面的段改完不会让后面的行号漂移。
+    segs = blk.get("segs") or [blk]
+    plans = []
+    for seg in reversed(segs):
+        idx = seg["newStart"] - 1
+        if idx < 0:
+            return {"ok": False, "summary": "文件已变化",
+                    "content": "这块改动的位置和本地文件对不上了。"
+                               "关掉重新打开对比，确认后再点还原。"}
+        cur = [ln.rstrip("\r\n") for ln in lines[idx:idx + len(seg["add"])]]
+        if cur != seg["add"]:
+            return {"ok": False, "summary": "文件已变化",
+                    "content": "本地这几行和对比里看到的不一样了（可能刚被改过）。"
+                               "关掉重新打开对比，确认后再点还原。"}
+        plans.append((idx, seg))
 
-    new_lines = [d + eol for d in blk["del"]]
-    if no_trailing_eol and new_lines and idx + len(blk["add"]) >= len(lines):
-        new_lines[-1] = blk["del"][-1]          # 保持"最后一行没有换行"
-    lines[idx:idx + len(blk["add"])] = new_lines
+    # 全部核对通过才动文件：绝不写一半报错，那样文件就停在半还原的状态。
+    for idx, seg in plans:
+        new_lines = [d + eol for d in seg["del"]]
+        if no_trailing_eol and new_lines and idx + len(seg["add"]) >= len(lines):
+            new_lines[-1] = seg["del"][-1]          # 保持"最后一行没有换行"
+        lines[idx:idx + len(seg["add"])] = new_lines
 
     try:
         _write_text_file(path, "".join(lines), enc)

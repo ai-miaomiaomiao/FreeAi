@@ -175,14 +175,58 @@ function renderWsTabs() {
 // 设备视图（adb_tools 的 devices）**不登记**：连着哪台车机是物理事实，
 // 跟打开哪个目录没关系，换工作区不该把设备选择清掉。
 const WS_HANDLERS = {};
+// handler 的 key → 它属于哪个**视图**（进到这个视图时才会跑，见 onWorkspaceChanged）。
+// 大部分同名，不同名的写在这里，别在 onWorkspaceChanged 里散着判断。
+const WS_KEY_VIEW = {
+  // 转到定义的预热：归搜索视图，跟着它一起换
+  goto_warm: "search",
+};
+// 这次切工作区时没跑的视图 —— 等 switchView 真的进去再跑
+const WS_PENDING = {};
 
-function onWorkspaceChanged() {
-  for (const name in WS_HANDLERS) {
+function wsViewOf(key) {
+  return WS_KEY_VIEW[key] || key;
+}
+
+/** 这个视图有没有切工作区时"记账"下来的活？有就跑掉，返回是否跑过。
+ *
+ *  由 switchView 在进入视图时调用（放在 VIEW_SETTERS / onshow 之前）：
+ *  handler 负责把上一个工作区的状态扔掉（折叠记忆、勾选、旧树缓存里全是上一个
+ *  工作区的绝对路径），onshow 再按新工作区重拉。
+ */
+function wsTakePending(view) {
+  const v = String(view || "");
+  if (!v || !WS_PENDING[v]) return false;
+  delete WS_PENDING[v];
+  for (const key in WS_HANDLERS) {
+    if (wsViewOf(key) !== v) continue;
     try {
-      WS_HANDLERS[name]();
+      WS_HANDLERS[key]();
     } catch (e) {
       // 一个视图换不过来不能挡住切工作区本身
-      console.warn("跟着工作区换 " + name + " 失败", e);
+      console.warn("跟着工作区换 " + key + " 失败", e);
+    }
+  }
+  return true;
+}
+
+function onWorkspaceChanged() {
+  // **不在这里把登记的处理全跑一遍**（以前就是这样）：那些 handler 里有停抓取、
+  // 清缓存、重新枚举设备 / JDK 的活，而切完停在的是「文件」视图 —— 别的面板一个
+  // 都看不见。工作区的内容本来就是各存各的、常驻内存，切过去只该换标记 + 刷新
+  // 看得见的那一屏；替没打开的视图清缓存是白干，还正好卡在"点完没反应"那一下。
+  // 所以这里只记账，进视图时由 switchView → wsTakePending 跑。
+  for (const key in WS_HANDLERS) {
+    const view = wsViewOf(key);
+    if (view === curView) {
+      // 当前视图当场换（独立窗口切过来时可能就停在某个插件视图上）
+      try {
+        WS_HANDLERS[key]();
+      } catch (e) {
+        console.warn("跟着工作区换 " + key + " 失败", e);
+      }
+    } else {
+      WS_PENDING[view] = true;
     }
   }
   // handler 只负责"把上一个工作区的状态扔掉"，不少面板清完缓存就结束了，
@@ -366,6 +410,32 @@ async function activateTree(path) {
 }
 
 /**
+ * 每个工作区的**界面状态**常驻内存：切回来直接用，一次盘都不读。
+ *
+ * 前提是"内容本来就在内存里" —— 文件树有 TREE_DOM_CACHE、编辑器有内存槽、
+ * 会话面板切走只是 display:none。剩下唯一还每次切都读盘的，就是
+ * `.ai/save.json` 里的界面开关（showHidden / openTabs / editors），
+ * 切一趟就多两次往返（/api/workspace + /api/state），远程工作区更慢。
+ *
+ * 这份快照只存**界面状态**，不存内容。用户改了开关 / 开了标签，由 wsSnapPatch
+ * 就地同步进来；文件增删改名那种"内容变了"的情况直接 WS_SNAP.delete，
+ * 让下一次切换重新读一遍盘（内容变了就不能再信旧值）。
+ */
+const WS_SNAP = new Map();
+
+/** 界面状态变了：同步进内存快照，否则下次切回来还是旧的。 */
+function wsSnapPatch(patch) {
+  const ws = (typeof S !== "undefined" && S.workspace) || "";
+  if (!ws || S.rememberUi === false) return;
+  const snap = WS_SNAP.get(ws);
+  // 还没读过这个工作区的存档：返回，别在这里建"半份"快照 ——
+  // 只有 showHidden/openTabs 没有 editors 的半份被切回时当成完整状态用，
+  // 会把编辑器标签整片清掉。等真读一次盘再开始维护。
+  if (!snap) return;
+  if (patch) Object.assign(snap, patch);
+}
+
+/**
  * 切工作区时**立刻**能做的那些视觉动作：亮标签、左栏挂缓存里的树、切到文件视图。
  *
  * 纯同步、不发请求、不碰 S.workspace（活动根只能由 /api/workspace 回来之后再改，
@@ -406,6 +476,9 @@ async function applyWorkspace(path, opts) {
   // 必须 `(x||0)+1` 起步：`undefined++` 是 NaN，而 NaN !== NaN 恒真 ——
   // 那样每一轮都会被自己判成"过期"，工作区永远切不过去。
   const seq = (applyWorkspace._seq = (applyWorkspace._seq || 0) + 1);
+  // 收尾那三件（树 / 会话 / 编辑器）：正常路径靠它解锁文件树的
+  // 「刚挂好别再重列」标记（见下面的 finally）。
+  let tail = null;
   try {
     // 切走前要先落盘的编辑器状态，和 /api/workspace **并发**发出去。
     // 以前是 await prepareEditorSwitch() 完才开始请求 —— 切一次串行等一趟
@@ -437,6 +510,10 @@ async function applyWorkspace(path, opts) {
     if (!first && S.workspace && S.workspace !== (r.workspace || "")) {
       api("/api/state", { openTabs: snapshotOpenTabs(S.workspace), ws: S.workspace })
         .catch(() => { /* 存不下不影响切换 */ });
+      // 同一份也进内存快照（这里 S.workspace 还是**旧**工作区，下面才改）
+      if (typeof wsSnapPatch === "function") {
+        try { wsSnapPatch({ openTabs: snapshotOpenTabs(S.workspace) }); } catch (e) { /* 忽略 */ }
+      }
     }
     if (first || opts.rebuildTabs) resetTabsOfWs(path);
     S.workspace = r.workspace || "";
@@ -475,6 +552,19 @@ async function applyWorkspace(path, opts) {
     const mountedWs = mountNow ? mountNow.ws : "";
     const mountedHidden = mountNow ? mountNow.hidden : null;
     if (S.rememberUi !== false) {
+      const snap = WS_SNAP.get(S.workspace);
+      if (snap) {
+        // 内存里已经有这个工作区的界面状态：一次盘都不读、一次请求都不发。
+        // 内容本来就在内存里（树 / 编辑器 / 会话面板），这里只有几个开关要换。
+        st = snap;
+        S.showHidden = !!st.showHidden;
+        S.openTabs = Array.isArray(st.openTabs) ? st.openTabs.filter((x) => typeof x === "string") : [];
+        if (mountedWs === S.workspace && mountedHidden !== null
+            && !!mountedHidden !== !!S.showHidden
+            && typeof mountTreeFromCache === "function") {
+          try { mountTreeFromCache(S.workspace, { force: true }); } catch (e) { /* 挂不上就走重列 */ }
+        }
+      } else {
       try {
         st = await api("/api/state") || {};
         // 这一趟期间又点了别的工作区：这是**上上个**工作区的存档，
@@ -495,7 +585,10 @@ async function applyWorkspace(path, opts) {
             && typeof mountTreeFromCache === "function") {
           try { mountTreeFromCache(S.workspace, { force: true }); } catch (e) { /* 挂不上就走重列 */ }
         }
+        // 存起来：下次切回这个工作区就不用再读盘了。
+        WS_SNAP.set(S.workspace, st);
       } catch (e) { /* 读不到就沿用当前值 */ }
+      }
     } else {
       // 关掉「记忆界面布局」：不读目标工作区的存档，回到"全新打开"的默认布局。
       // 这里必须**主动清**而不是沿用内存里上一个工作区的值 —— 否则在 A 里
@@ -532,11 +625,11 @@ async function applyWorkspace(path, opts) {
     // 切回去内容还在），只是从标签栏里隐藏。以前这里是「别的项目标签原样留着」，
     // 结果在 B 项目里还挂着 A 项目一排标签，容易误点、看着也乱。
     hideTabsOfOtherWs(S.workspace);
-    // 各插件面板跟着工作区换一遍（任务列表、脚本记录、日志抓取…，见 WS_HANDLERS）。
-    // **放到下一帧**：这里面有的要读磁盘（gradle 缓存、svn 状态），同步跑会让
-    // "点了切工作区"到"面板真的变过来"之间明显顿一下；先让界面画完再扫。
+    // 各插件面板跟着工作区换：**只记账，不当场跑**（见 wsTakePending 上面那段）。
+    // 记完就走，真正清缓存 / 重拉发生在用户点进那个视图的那一刻
+    // （switchView → wsTakePending），这一轮切换不再替看不见的面板白干。
     setTimeout(() => {
-      try { onWorkspaceChanged(); } catch (e) { /* 一个面板换不过来不该挡住切换 */ }
+      try { onWorkspaceChanged(); } catch (e) { /* 记账失败不该挡住切换 */ }
     }, 0);
     // 插件图标也跟着换：禁用清单是**每个工作区各一份**
     // （`<工作区>/.ai/plugins_disabled.json`），不重拉的话切过去看到的还是
@@ -560,17 +653,24 @@ async function applyWorkspace(path, opts) {
     // 逐个 `await openInEditor(...)`（开过 5 个文件就是 5 次读盘，远程工作区
     // 每次都是一趟 SSH），所以"切个工作区卡好几秒"主要卡在这里，跟会话存储
     // 没关系（那个实测 3~4ms）。并行之后只取最慢的那一项。
-    await Promise.all([
+    // 这三件事**互不依赖**，快路径全是同步的：树从 TREE_DOM_CACHE 挂、编辑器从
+    // 内存槽挂、会话面板本来就常驻（loadCurrentSession 命中即返回）。
+    // **不 await** —— 换完标记就该能操作界面，谁慢谁在后台自己补。
+    tail = Promise.all([
       loadTree(),
       // 铺回**这个**工作区的当前会话（不是清空）——
       // 每个工作区一套 sessions.json，切过去就该看到那边的进度
       loadCurrentSession(),
       // 这个工作区上次开着的编辑器（文件 + 每个文件的光标位置）
       restoreEditorState(st.editors),
-    ]);
+    ]).catch((e) => { console.warn("切工作区补齐失败", e); });
     // 这一轮切换走完：解除"树刚挂好别再重列"的锁定，之后同工作区里的
     // 新建 / 删除 / 上传重列才会真的重列（见 40-tree.js 的 clearTreeMount）。
-    if (typeof clearTreeMount === "function") clearTreeMount();
+    tail.then(() => {
+      if (seq === applyWorkspace._seq && typeof clearTreeMount === "function") {
+        clearTreeMount();
+      }
+    });
     // 这里**不做**后台预热：文件树 / 编辑器只缓存**用户真正打开过**的工作区。
     // 之前那套空闲预热反而成了"切的时候还卡"的来源 —— 切视图、切工作区都会排
     // 一次队，紧接着就是列盘 / 打 SSH，和当前这一棵抢 IO。详见
@@ -586,7 +686,9 @@ async function applyWorkspace(path, opts) {
     // 之后同工作区里新建、删除触发的重列会被一直挡住。
     // 但**只在我是最后一轮时清**：被顶掉的那一轮要是清了，排队中的新一轮
     // 就会拿缓存挂好的树再从头列一遍盘（白抖一次，正是要消掉的东西）。
-    if (seq === applyWorkspace._seq && typeof clearTreeMount === "function") {
+    // 正常路径由上面那个 tail 清（那才是树真挂完的时刻）；这里只兜
+    // "tail 还没建起来就抛了"的异常路径。
+    if (!tail && seq === applyWorkspace._seq && typeof clearTreeMount === "function") {
       clearTreeMount();
     }
   }

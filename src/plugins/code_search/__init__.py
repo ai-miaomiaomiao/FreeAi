@@ -202,11 +202,28 @@ TEXT_EXT = SOURCE_EXT | {
 }
 
 SKIP_DIRS = {
-    ".git", ".svn", ".hg", "node_modules", "__pycache__", ".ai",
+    ".git", ".svn", ".hg", "node_modules", "__pycache__",
     ".idea", ".vscode", ".gradle", "build", "dist", "out", "out_sys",
     "target", "venv", ".venv", "env", ".tox", ".mypy_cache", ".pytest_cache",
     "obj", "bin", "Debug", "Release",
 }
+
+#: 以点开头、但**不该跳过**的隐藏目录。
+#:
+#: `.ai` 是工作区记忆 / 历史设计 / 日志落盘区，用户明确要求"就是要给 ai 搜索的"
+#: （2026-11）。它和 `.git` 这类纯元数据目录不同：里面全是给人看、给模型读的
+#: 文本。所以下面所有"隐藏目录一律跳过"的判断都要放行它。
+ALLOW_HIDDEN = {".ai"}
+
+#: rg 默认**不搜隐藏文件/目录**，必须显式 `--hidden` 才进得去 `.ai`。
+#: 加了它之后 `.git` 内部也会被遍历，所以排除 glob 要同时写 `!d` 和 `!d/**`。
+
+
+def _dir_blocked(name: str) -> bool:
+    """这个目录名该跳过吗（黑名单 + 隐藏目录，`.ai` 例外）。"""
+    if name in SKIP_DIRS:
+        return True
+    return name.startswith(".") and name not in ALLOW_HIDDEN
 
 #: Gradle 工程的「6 级 → 3 档」切片。`_deps.search_levels` 固定给 6 级
 #: （当前模块主/次 → 依赖模块主/次 → 其它模块主/次），前端只认档位号，
@@ -260,7 +277,14 @@ VIEWS = [
     # 依赖表：Gradle 模块 ↔ 模块的依赖边，以及每个模块的 src 根。
     # 以前这张表只在后台给"转到定义"当分级依据用，界面上看不到 —— 想确认
     # "这个模块到底依赖谁 / 谁依赖我"就只能去翻 build.gradle。这里把它铺出来。
-    {"view": "deps", "icon": "🕸", "title": "依赖表（Gradle 模块）", "after": "search"},
+    #
+    # `detect.same: "gradle"`：显示条件**跟着 🐘 走**，不另写一份判据。
+    # 这张表的唯一数据来源就是 Gradle 工程（模块依赖边来自 build 脚本 +
+    # 源码根扫描），没有 Gradle 的目录里打开它必然是空的。判据抄一份到这里的
+    # 话，以后改 🐘 的判据（比如再收窄 root_files）🕸 一定留在旧判据上，
+    # 于是出现"🐘 藏了、🕸 还挂着，点进去一片空白"。
+    {"view": "deps", "icon": "🕸", "title": "依赖表（Gradle 模块）", "after": "search",
+     "detect": {"same": "gradle"}},
 ]
 
 # 前端资源（放 code_search/web/ 下）。
@@ -858,7 +882,7 @@ def _path_allowed(path: str, root: str, inc_pats, ex_pats) -> bool:
     """
     rel = _safe_rel(path, root)
     parts = rel.split("/")
-    if any(p in SKIP_DIRS or p.startswith(".") for p in parts[:-1]):
+    if any(_dir_blocked(p) for p in parts[:-1]):
         return False
     name = parts[-1]
     if _match_path(name, rel, ex_pats):
@@ -911,17 +935,21 @@ def _rg_candidates(root, needle, include, exclude, ignore_case, regex,
     # **默认区分大小写** —— 于是 `501_CarPlay_19/**/*.c` 被转成
     # `501_carplay_19/**/*.c` 后一条都匹配不上，界面只看到"没找到"。
     cmd = [rg, "--files-with-matches", "--no-messages", "--color", "never",
-           "--no-ignore", "--glob-case-insensitive"]
+           "--no-ignore", "--glob-case-insensitive", "--hidden"]
     if ignore_case:
         cmd.append("-i")
     if not regex:
         cmd.append("-F")
-    for d in sorted(SKIP_DIRS):
-        cmd += ["--glob", "!" + d]
     for p in _expand_pats(_split_pats(include), root):
         cmd += ["--glob", p]
     for p in _expand_pats(_split_pats(exclude), root):
         cmd += ["--glob", "!" + p]
+    # 排除目录放在 include/exclude **之后**：rg 后写的 glob 覆盖先写的，
+    # 顺序反了 `--glob *.kt` 会把 .git 里的 .kt 又加回来（候选集白扫几十万文件）。
+    # 两段都要写：`!d` 只挡目录本身，`!d/**` 才挡里面 —— `--hidden` 之后
+    # rg 会真的进版本库内部。
+    for d in sorted(SKIP_DIRS):
+        cmd += ["--glob", "!" + d, "--glob", "!" + d + "/**"]
     # 以 root 为工作目录、搜索路径传 "."：
     # rg 的 --glob 是**相对进程 cwd** 匹配的，传绝对 root 时 `device/**`
     # 一条都匹配不上（实测：绝对路径 0 命中，换成 cwd + "." 才是对的）。
@@ -1034,14 +1062,19 @@ def _rg_candidates_multi(roots, needle, ignore_case, regex, job=None, deadline=N
 
     files = []
     for batch in batches:
+        # `--hidden`：不列隐藏文件的话 `.ai` 根本进不了候选集（下面
+        # `_path_has_skip_dir` 只是二次过滤，救不回 rg 那一步漏掉的文件）。
+        # 必须同时排除版本库/产物目录，否则 --hidden 会让它读进 .git 内部。
         cmd = [rg, "--files-with-matches", "--no-messages", "--color", "never",
-               "--no-ignore", "--no-config"]
+               "--no-ignore", "--no-config", "--hidden"]
         if ignore_case:
             cmd.append("-i")
         if not regex:
             cmd.append("-F")
         for n in needles:
             cmd += ["-e", n]
+        for d in sorted(SKIP_DIRS):
+            cmd += ["--glob", "!" + d, "--glob", "!" + d + "/**"]
         cmd += batch
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -1195,7 +1228,7 @@ def _iter_files(root: str, exts=None, include: str = "", exclude: str = "",
             return
         kept = []
         for d in dirnames:
-            if d in SKIP_DIRS or d.startswith("."):
+            if _dir_blocked(d):
                 continue
             rel_dir = _safe_rel(os.path.join(dirpath, d), root)
             if _match_path(d, rel_dir, ex_dir_pats):
@@ -2041,7 +2074,7 @@ def _ws_grep(cfg, roots, needles, include, exclude, regex, ignore_case,
     # 路径配错了（换机器、没传上去、权限掉了）要能当场退回 grep，而不是返回空
     # 让用户看到"没找到定义"。多一次往返来探测是不可接受的。
     rg = str((cfg or {}).get("rg") or "").strip()
-    rgp = ["-l", "--no-messages", "--max-filesize", "20M"]
+    rgp = ["-l", "--no-messages", "--max-filesize", "20M", "--hidden"]
     if ignore_case:
         rgp.append("-i")
     if not regex:

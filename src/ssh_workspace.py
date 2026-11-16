@@ -984,6 +984,18 @@ def test(cfg) -> dict:
 def open_shell(cfg, cwd=""):
     """开一条交互式 channel（真 PTY）。返回 (client, channel)。"""
     cli = _ssh._connect(cfg)
+    # keepalive 是这条常驻连接**唯一**的判活手段，必须开：
+    # TCP 半死（拔网线 / NAT 超时 / 远端 sshd 被 OOM 杀掉，都是没收到 FIN 就断）
+    # 时 channel 的 active 会一直是 True，`_shell_pump_remote` 那个
+    # `recv_ready() / active` 循环就永远空转 —— 远端跑命令的 bash 早成僵尸，
+    # 网页终端却一直显示「运行中」（见 md/远程终端卡在运行中.md）。
+    # 15s 一次心跳：paramiko 连丢 3 次就把 transport 关掉，channel 跟着变
+    # inactive，泵线程才能在 ~45s 内退出。不能取更小：一次心跳一趟网络往返，
+    # 10s 以下就变成给每条终端额外压一条持续流量。
+    try:
+        cli.get_transport().set_keepalive(15)
+    except Exception:                    # noqa: BLE001
+        pass                             # 老版本 paramiko / 拿不到 transport：不致命
     chan = cli.invoke_shell(term="xterm", width=200, height=50)
     chan.settimeout(0.0)
     if cwd:

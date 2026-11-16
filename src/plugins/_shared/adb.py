@@ -337,7 +337,10 @@ def _kill_tree(proc):
         try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=8, check=False)
+                           timeout=8, check=False,
+                           # 后端在 pythonw 下没有控制台，不传这个 Flag 就闪一个黑框
+                           creationflags=getattr(subprocess,
+                                                 "CREATE_NO_WINDOW", 0))
             return
         except Exception:
             pass

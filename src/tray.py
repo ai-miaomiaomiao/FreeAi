@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import socket
 import subprocess
@@ -50,9 +51,11 @@ LOG_FILE = os.path.join(ROOT_DIR, ".ai", "tray.log")
 #: 多久刷新一次状态（秒）。2 秒够跟手了。
 REFRESH_INTERVAL = 2.0
 
-#: 查进程数用的是 PowerShell CIM，比较重（100~300ms），所以不能每 2 秒都查。
-#: 端口探测很便宜，每轮都做；进程计数放宽到 5 秒一次。
-PROC_INTERVAL = 5.0
+#: 数进程用的是 PowerShell CIM，一次 100~300ms（还要起一个 powershell.exe），
+#: 所以不能每 2 秒都数：状态刷新用端口探测（很便宜，每轮都做），进程计数放宽到
+#: 30 秒一次。原来 5 秒一次，看起来不贵，但托盘一多就变成每 5 秒起 N 个
+#: powershell.exe —— 那才是把整机拖卡的主因。
+PROC_INTERVAL = 30.0
 
 #: 日志超过这个大小轮转一代。
 LOG_MAX_BYTES = 1024 * 1024
@@ -189,8 +192,12 @@ def _port_listening(port: int = PORT) -> bool:
             pass
 
 
-def _ps_lines(script: str, timeout: float = 20.0) -> list:
-    """跑一段 PowerShell，返回非空输出行。失败返回空列表。
+def _ps_lines(script: str, timeout: float = 20.0):
+    """跑一段 PowerShell，返回非空输出行；**查询失败返回 None**。
+
+    空列表和 None 必须分开：空列表是"确实一个都没有"，None 是"这次没查到"
+    （超时 / powershell 起不来）。状态显示上把两者混为一谈，就会出现"活着的
+    托盘把自己刷成灰色、提示写守护:无"这种误判。
 
     CREATE_NO_WINDOW 是必须的：托盘是 GUI 进程没控制台，不屏蔽的话每查一次
     就会闪一个黑框，2 秒一次根本没法用。
@@ -203,11 +210,11 @@ def _ps_lines(script: str, timeout: float = 20.0) -> list:
         )
         return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
     except Exception:
-        return []
+        return None
 
 
-def _count_instances(script_name: str) -> int:
-    """数一下有几个真正在跑的 `script_name` 进程。
+def _count_instances(script_name: str):
+    """数一下有几个真正在跑的 `script_name` 进程；查不到返回 None。
 
     这里有个必须处理的坑：在带 PyManager 的机器上，一个服务会同时出现两个
     PID —— 一个是启动器外壳（python.exe），一个是真正的解释器（pythonw.exe）。
@@ -215,6 +222,9 @@ def _count_instances(script_name: str) -> int:
 
     所以按**父进程链**折掉外壳：如果某个进程的父进程也在名单里，说明它是被
     同类拉起的子级，不计入。输出格式：每行 `PID|ParentPID`。
+
+    返回 None（而不是 0）表示这次查询本身失败：调用方要沿用上一次的值，
+    别把它当成"一个都没有"去刷灰。
     """
     ps = (
         "$n = '%s'; "
@@ -224,6 +234,9 @@ def _count_instances(script_name: str) -> int:
         % script_name
     )
     rows = _ps_lines(ps)
+    if rows is None:
+        return None
+
     pids = {}
     for line in rows:
         parts = line.split("|")
@@ -248,9 +261,104 @@ def _count_instances(script_name: str) -> int:
     return real if real else len(pids)
 
 
-def _watchdog_alive() -> bool:
-    """看门狗在不在。用 CIM 查命令行，和看门狗查托盘用的是同一套判据。"""
-    return _count_instances("watchdog.py") > 0
+#: 看门狗的单实例互斥体名。**必须和 watchdog.py 的 `_acquire_guard()` 逐字一致** ——
+#: 对不上不会报错，只会表现为托盘永远显示"守护:无"。
+WATCHDOG_MUTEX = "Local\\WebAIAgentWatchdog"
+
+
+def _kernel32():
+    """拿 kernel32 句柄，顺手把用到的函数签名声明好（模块级缓存，只声明一次）。
+
+    签名必须显式声明：ctypes 默认把返回值当 32 位 int，64 位句柄高 32 位被砍掉，
+    拿回来的就是 0 或垃圾值（和本文件 Win32 那段的说明同一个坑）。
+    """
+    global _K32
+    if _K32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        k32.OpenMutexW.restype = ctypes.c_void_p
+        k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        _K32 = k32
+    return _K32
+
+
+_K32 = None
+
+
+#: 托盘自己的互斥体句柄。**必须一直持住**：进程活着就一直持有，退出时系统自动释放。
+#: 被回收的话互斥体就没了，等于单实例保护失效。
+_GUARD = None
+
+
+def _acquire_guard():
+    """拿"每个登录会话一个"的命名互斥体，返回句柄 / None（已有托盘）/ True（不适用）。
+
+    为什么不再"数进程"：原来的做法每次启动都 spawn 一个 PowerShell 查 CIM，
+    而 `_ps_lines` 在超时 / 起不来时返回空 —— 于是"这次没查到"被当成"没有别的
+    实例"，放行后再挂一个图标。托盘一崩、看门狗一补，图标就一个个堆在托盘区。
+    互斥体是一次系统调用、零子进程、不会超时，进程一死系统自动释放，没有残留。
+
+    为什么是 `Local\\`：`Global\\` 要额外权限，而且我们要的本来就是"每个登录
+    会话一个托盘"，不同用户各一个才对。
+    """
+    if os.name != "nt":
+        return True
+    try:
+        k32 = _kernel32()
+        h = k32.CreateMutexW(None, 0, "Local\\WebAIAgentTray")
+    except Exception:
+        return True                 # 拿不到就别拦着，宁可多跑一个也别谁都不跑
+    err = ctypes.get_last_error()
+    if not h:
+        return True
+    if err == 183:                  # ERROR_ALREADY_EXISTS
+        try:
+            k32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
+        return None
+    return h
+
+
+def _watchdog_guard_taken():
+    """看门狗的单实例互斥体在不在。True 在 / False 不在 / None 查不了。
+
+    比数进程便宜得多（一次 OpenMutexW，不 spawn 子进程），也不会被 PowerShell
+    超时拖成误判。OpenMutexW 只查存在性，不会干扰持有者。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        k32 = _kernel32()
+        h = k32.OpenMutexW(0x00100000, False, WATCHDOG_MUTEX)   # SYNCHRONIZE
+    except Exception:
+        return None
+    if not h:
+        return False        # 打不开就是这个会话里没有看门狗
+    try:
+        k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:
+        pass
+    return True
+
+
+def _watchdog_alive():
+    """看门狗在不在：True 在 / False 不在 / None 这次没查出来。
+
+    先前是 `_count_instances(...) > 0`，查询失败时返回 0 —— 于是活着的托盘也会
+    显示灰图标、提示写"守护:无"。现在先问互斥体，问不到才退回数进程，都问不到
+    就返回 None，由调用方沿用上一次的结论。
+    """
+    m = _watchdog_guard_taken()
+    if m:
+        return True
+    n = _count_instances("watchdog.py")
+    if n is None:
+        return None if m is None else False
+    return n > 0
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +367,6 @@ def _watchdog_alive() -> bool:
 
 # 只在 Windows 上才有意义；其他平台 run() 里直接退出。
 if os.name == "nt":
-    import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -687,7 +794,7 @@ def _restart_service() -> None:
       会和看门狗抢，最后可能两个实例。让看门狗当唯一的启动者，托盘只负责
       "杀"，职责干净，也不会出现"托盘重启了、看门狗以为它还活着"这种矛盾。
     """
-    if not _watchdog_alive():
+    if _watchdog_alive() is False:
         _log("警告：守护进程不在，杀掉服务后没人会拉起它！仍按用户要求执行。")
 
     ps = (
@@ -720,7 +827,8 @@ class Tray:
         self._last_fail = 0          # 上一次失败的错误码（用来给重试日志去重）
         self._fail_log_at = 0.0
         self._next_proc_check = 0.0
-        self._cached_instances = 0
+        self._cached_instances = 1      # 查不到就沿用这个值（别用 0，0 会被当成"没有服务"）
+        self._cached_wd = None          # 看门狗在不在：True/False/None（还没查到）
         self._next_reason_check = 0.0    # 下次去 watchdog.log 摘失败原因的时间
         self._cached_reason = ""
         self.should_quit = False
@@ -923,11 +1031,20 @@ class Tray:
         """刷新图标颜色和提示。强制模式（菜单点完）会重查进程数。"""
         now = time.time()
         listening = _port_listening()
-        wd = _watchdog_alive()
 
-        # 进程计数贵（起 PowerShell），缓存 5 秒
+        # 看门狗在不在：先问互斥体（一次系统调用），问不到才数进程（起 PowerShell）。
+        # 两种都问不到时返回 None —— 这时沿用上一次的结论，不要按"不在"刷灰。
+        wd = _watchdog_alive()
+        if wd is None:
+            wd = bool(self._cached_wd) if self._cached_wd is not None else True
+        else:
+            self._cached_wd = wd
+
+        # 进程计数贵（起 PowerShell），缓存 5 秒；查询失败就沿用上次的值
         if force_proc or now >= self._next_proc_check:
-            self._cached_instances = _count_instances("web_agent.py")
+            n_new = _count_instances("web_agent.py")
+            if n_new is not None:
+                self._cached_instances = n_new
             self._next_proc_check = now + PROC_INTERVAL
         n = self._cached_instances
 
@@ -958,32 +1075,6 @@ class Tray:
 
 
 # ---------------------------------------------------------------------------
-# 单实例
-# ---------------------------------------------------------------------------
-
-def _already_running() -> bool:
-    """已经有托盘在跑吗。
-
-    用 CIM 查命令行里带 tray.py 的进程，并且**排除自己** —— 否则前台跑
-    `python src/tray.py` 时，查到的那个永远是自己，就会认为"已在运行"直接退出，
-    现象是"启动后什么都没发生"。
-    """
-    me = os.getpid()
-    ps = (
-        "Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" | "
-        "Where-Object { $_.CommandLine -like '*tray.py*' } | "
-        "ForEach-Object { $_.ProcessId }"
-    )
-    for line in _ps_lines(ps):
-        try:
-            if int(line) != me:
-                return True
-        except ValueError:
-            continue
-    return False
-
-
-# ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
 
@@ -996,14 +1087,18 @@ def run() -> int:
     _log("托盘启动。端口 %d，每 %.0fs 刷新状态。" % (PORT, REFRESH_INTERVAL))
     _log("日志：%s" % LOG_FILE)
 
+    # 单实例：命名互斥体。放在最前面 —— 抢不到就立刻退出，别建窗口、别挂图标，
+    # 免得托盘区堆出一排灰点。句柄存模块级 _GUARD，一直持到进程结束。
+    global _GUARD
+    _GUARD = _acquire_guard()
+    if _GUARD is None:
+        _log("已有托盘在运行（单实例互斥体已存在），本进程退出。")
+        return 0
+
     # 结构体大小自检：64 位下 NOTIFYICONDATAW 应该是 976 字节。
     # 这个数字对不上，图标一定不会出现，先记一笔省得后面瞎猜。
     size = ctypes.sizeof(NOTIFYICONDATAW)
     _log("NOTIFYICONDATAW cbSize=%d（64 位应为 976）" % size)
-
-    if _already_running():
-        _log("已有托盘在运行，本进程退出。")
-        return 0
 
     tray = Tray()
     try:
@@ -1013,10 +1108,15 @@ def run() -> int:
         return 1
 
     try:
-        tray._cached_instances = _count_instances("web_agent.py")
+        n0 = _count_instances("web_agent.py")
+        if n0 is not None:
+            tray._cached_instances = n0
         tray._next_proc_check = time.time() + PROC_INTERVAL
         listening = _port_listening()
         wd = _watchdog_alive()
+        if wd is None:
+            wd = True       # 查不出来就别吓人，之后 refresh 会再问
+        tray._cached_wd = wd
         if not wd:
             tray._set_icon(COLOR_IDLE, "端口%d  服务:%s  实例:%d  守护:无"
                            % (PORT, "在" if listening else "挂了",

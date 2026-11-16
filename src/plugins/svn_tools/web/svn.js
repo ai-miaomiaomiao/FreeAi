@@ -2219,38 +2219,90 @@ function svnHunkStart(header) {
   return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : [0, 0];
 }
 
+/**
+ * 相邻两段改动之间最多夹几行未改动内容，还并成**同一块**。
+ *
+ * svn diff 的顺序是「先 - 后 +」，中间只要夹一行 ctx 就会被切成两块：
+ * 界面上绿块在上、红块在下，中间隔着几行同样的内容 —— 看着就是两处
+ * 互不相干的改动，而它其实是一次「把这行注释换成那个定时器」。
+ *
+ * 这个值必须和后端 `__init__.py` 的 `BLOCK_MERGE_CTX` 一致：两边按同一个
+ * 顺序给块编号，规矩一变，第几块的箭头就对不上第几块，点 ◀ 会还错行。
+ */
+const SVN_BLOCK_CTX = 3;
+
 function svnPairHunk(hunk) {
   const [a, b] = svnHunkStart(hunk.header);
   let oldNo = a, newNo = b;
   const rows = [];
   const lines = hunk.lines || [];
-  const row = (l, ln, r, rn, lt, rt) => rows.push({ l, ln, r, rn, lt, rt });
+  const row = (l, ln, r, rn, lt, rt) => {
+    rows.push({ l, ln, r, rn, lt, rt });
+    return rows[rows.length - 1];
+  };
 
+  // 先切成段：上下文段 / 改动段（连续的 - 紧跟连续的 +）。行号在切段时就
+  // 推进完，后面的合并只搬行、不再碰行号，省得两套游标各算各的又错开。
+  const segs = [];
   for (let i = 0; i < lines.length;) {
     const t = lines[i].t;
     if (t === " ") {                       // 上下文行：两边都画同样的内容
-      row(lines[i].s, oldNo, lines[i].s, newNo, "ctx", "ctx");
-      oldNo++; newNo++; i++;
+      const items = [];
+      while (i < lines.length && lines[i].t === " ") {
+        items.push({ txt: lines[i].s, old: oldNo++, cur: newNo++ });
+        i++;
+      }
+      segs.push({ ctx: items });
       continue;
     }
     if (t !== "-" && t !== "+") { i++; continue; }
 
-    // 一段改动：unified 的顺序是「先 - 后 +」。
-    // 这里的分块规则必须和后端 `_hunk_blocks` 完全一致（都是「一段 - 紧跟一段 +」），
-    // 否则界面上第几块箭头和后端还原的第几块会对不上。
     const del = [], add = [];
-    while (i < lines.length && lines[i].t === "-") del.push(lines[i++].s);
-    while (i < lines.length && lines[i].t === "+") add.push(lines[i++].s);
+    const oldAt = oldNo, newAt = newNo;    // 这一段从哪一行开始
+    while (i < lines.length && lines[i].t === "-") del.push(lines[i++].s), oldNo++;
+    while (i < lines.length && lines[i].t === "+") add.push(lines[i++].s), newNo++;
+    segs.push({ del: del, add: add, oldAt: oldAt, newAt: newAt });
+  }
 
-    const n = Math.max(del.length, add.length);
-    for (let k = 0; k < n; k++) {
-      const hasDel = k < del.length, hasAdd = k < add.length;
-      row(hasDel ? del[k] : null, hasDel ? oldNo++ : 0,
-          hasAdd ? add[k] : null, hasAdd ? newNo++ : 0,
-          hasDel ? "del" : "empty", hasAdd ? "add" : "empty");
+  // 再合成块：夹在两段改动之间、且不超过 SVN_BLOCK_CTX 行的那几行 ctx
+  // 留在同一块里 —— 红绿两半因此紧挨着，一眼能看出"这行换成了那几行"。
+  const blocks = [];
+  let cur = null;
+  for (let k = 0; k < segs.length; k++) {
+    const s = segs[k];
+    if (s.ctx) {
+      const between = k > 0 && k + 1 < segs.length &&
+                      !segs[k - 1].ctx && !segs[k + 1].ctx;
+      if (cur && between && s.ctx.length <= SVN_BLOCK_CTX) {
+        for (const c of s.ctx) {
+          const r = row(c.txt, c.old, c.txt, c.cur, "ctx", "ctx");
+          r.blkCtx = true;
+          cur.rows.push(r);                // 并进当前块，箭头要按整块居中
+        }
+        continue;
+      }
+      cur = null;
+      for (const c of s.ctx) row(c.txt, c.old, c.txt, c.cur, "ctx", "ctx");
+      continue;
     }
-    // 这一段的第一行打上标记：渲染时在这一行的中缝放「◀ 还原这一处」
-    if (n > 0) rows[rows.length - n].start = true;
+    if (!cur) { cur = { rows: [] }; blocks.push(cur); }
+    const n = Math.max(s.del.length, s.add.length);
+    for (let j = 0; j < n; j++) {
+      const hasDel = j < s.del.length, hasAdd = j < s.add.length;
+      cur.rows.push(row(hasDel ? s.del[j] : null, hasDel ? s.oldAt + j : 0,
+                        hasAdd ? s.add[j] : null, hasAdd ? s.newAt + j : 0,
+                        hasDel ? "del" : "empty", hasAdd ? "add" : "empty"));
+    }
+  }
+
+  // 每块的第一行打上标记：渲染时在这一块的中缝放「◀ 还原这一处」。
+  // `span` 记这块一共几行（含并进来的 ctx），箭头要落在**整块的正中**
+  // 而不是首行居中：删 13 行增 3 行这种大块，贴首行看着就是"偏上去没对齐"；
+  // 而块首行一旦滚出视区，箭头被竖带的 overflow:hidden 裁掉，看着像这一处
+  // 根本没有按钮。
+  for (const blk of blocks) {
+    blk.rows[0].start = true;
+    blk.rows[0].span = blk.rows.length;
   }
   return rows;
 }
@@ -2383,8 +2435,12 @@ function svnLineHtml(text, a, b, tokens) {
  *
  * `html` 给了就用它（已经染好色的一行），否则维持纯文本 —— 二进制、没插件、
  * 超限、请求失败都是后者，保证对比本身永远画得出来。
+ *
+ * `opt` 只有右栏用：`{ editable, ln, blk }` —— 见下面「右栏可直接改」那一节。
+ * 行号 / 块号必须挂在 `.tx` 自己身上：外面那层 `.diff-cell` 里还坐着行号 `<span>`，
+ * 按格子取行号要再翻一次结构，而编辑事件冒上来的 target 就是 `.tx` 本身。
  */
-function svnDiffCell(no, text, kind, side, html) {
+function svnDiffCell(no, text, kind, side, html, opt) {
   const cell = document.createElement("div");
   // 类名必须带 `diff-` 前缀：以前上下文行就叫 `ctx`，正好撞上全局的右键菜单
   // 样式 `.ctx { position: fixed; min-width: 178px }` —— 整页的上下文行全变成
@@ -2398,6 +2454,17 @@ function svnDiffCell(no, text, kind, side, html) {
   if (text !== null && text !== undefined) {
     if (html !== null && html !== undefined) tx.innerHTML = html;
     else tx.textContent = text;
+  }
+  if (opt && opt.editable) {
+    // 只给「本地这一侧确实有行」的格子开编辑：对边空出来的 diff-empty 是
+    // 「仓库有、本地没有」的占位，它没有可写的本地行号，落了也写不回去。
+    tx.contentEditable = "true";
+    tx.spellcheck = false;
+    tx.classList.add("tx-editable");
+    tx.dataset.ln = String(opt.ln || 0);
+    // 记下后端按第几块还原 —— 这一行的内容被改过之后，中缝那颗 ◀ 要禁用，
+    // 否则「同一行既手改了又整体还原」两个动作会打架（先存谁后存谁说不清）。
+    tx.dataset.blk = String(opt.blk === undefined || opt.blk === null ? -1 : opt.blk);
   }
   cell.appendChild(ln);
   cell.appendChild(tx);
@@ -2434,6 +2501,16 @@ function svnRevertArrow(path, panel, hi, bi) {
   b.className = "diff-arrow";
   b.textContent = "◀";
   b.title = "还原这一处（用仓库版本替换本地这几行）";
+  // 块序号挂在按钮上：右栏手改过某一行之后，要能把**这一块**的箭头置灰
+  // （见 svnDiffEditInit 的 input 处理）。按 top 反查不行 —— 那是像素，
+  // 折叠展开、行高微调都会漂，块序号才是稳的。
+  b.dataset.blk = String(bi);
+  // 这一块已经被手改过（右栏改完还没重新拉 diff）：置灰。
+  // 撤掉手改（编辑器里改回去 / 点「还原」后重画）就不在表里了。
+  if (panel && panel._svnEditedBlk && panel._svnEditedBlk.has(bi)) {
+    b.disabled = true;
+    b.title = "这一处已手动改过，先撤掉改动再用 ◀ 还原";
+  }
   b.addEventListener("click", async (ev) => {
     ev.stopPropagation();
     b.disabled = true;
@@ -2596,10 +2673,12 @@ function svnDiffNav(anchors, bar, ctx) {
  */
 function svnDiffSyncCols(lp, rp, gc) {
   let lock = 0;
-  // 中缝那条竖带不滚（它压根没有滚动条），箭头位置只能靠平移跟上左栏。
-  // 放在这个 rAF 里一起做：每帧只写一次 transform，和竖向同步同频。
-  const follow = (top) => {
-    if (gc) gc.style.transform = "translateY(" + (-top) + "px)";
+  // 中缝那条竖带不滚（它压根没有滚动条），箭头只能跟着左栏重算 top。
+  // 这里**不给 gc 加 transform**：箭头 top 已经按「相对 gapbar 可视顶」的实测值写，
+  // 再叠一层 translateY 就等于把滚动量算了两次，只要哪次没同步上，整排箭头一起偏，
+  // 偏出竖带还会被 overflow:hidden 裁掉几颗。重算放在同一个 rAF 里，和竖向同步同频。
+  const follow = () => {
+    if (gc && gc._placeArrows) gc._placeArrows();
   };
   const bind = (a, b) => {
     a.addEventListener("scroll", () => {
@@ -2608,7 +2687,7 @@ function svnDiffSyncCols(lp, rp, gc) {
       requestAnimationFrame(() => {
         // 差值超过 1px 才写：小于 1px 的抖动（子像素）写回去会自己颤
         if (Math.abs(b.scrollTop - a.scrollTop) > 1) b.scrollTop = a.scrollTop;
-        follow(a.scrollTop);
+        follow();
         lock = 0;
       });
     });
@@ -2711,6 +2790,13 @@ function svnScrollToRow(a) {
  * 因此能保住。
  */
 function svnDiffParts(host) {
+  // 编辑 / Ctrl 跳转的监听绑在 host（#edDiffView）上，事件委托，**一辈子只绑一次**。
+  // 不能放进下面那个 `if (!nav || !scroll)` 里：别的插件（dirsync）也会清空
+  // 这块 host，回来时结构一重建就会再绑一遍，一次输入触发 N 次存盘。
+  if (!host._svnEditBound) {
+    host._svnEditBound = true;
+    svnDiffEditInit(host);
+  }
   let nav = host.querySelector(":scope > .diff-nav");
   let scroll = host.querySelector(":scope > .diff-scroll");
   if (!nav || !scroll) {
@@ -2743,7 +2829,7 @@ function svnDiffParts(host) {
     // 而行宽是 max-content（一行几千 px），元素在正常流里早就跑到可视区外，
     // sticky 拉不回来 —— 表现就是箭头整排不见；另外每行插一块不透明背景，
     // 还会在左栏右沿留一条色带。竖带不参与横向滚动，箭头永远在原位，
-    // 竖向靠 .diff-gapcol 的 translateY 跟随左栏（见 svnDiffSyncCols）。
+    // 竖向由 placeArrows 按左栏行的实测位置写 top（见 svnDiffSyncCols 的 follow）。
     const gp = document.createElement("div");
     gp.className = "diff-gapbar";
     const gc = document.createElement("div");
@@ -2783,6 +2869,319 @@ function svnDiffParts(host) {
 }
 
 /**
+ * 对比面板的**右栏（本地这一侧）可直接编辑** + **Ctrl+点击跳转**。
+ *
+ * ## 为什么右栏能改、左栏不能
+ * 左栏是仓库里的 BASE，改它没有任何意义（也写不回去）。右栏就是本地文件本身，
+ * 用户在这里看着红绿块发现「就差一行」，最自然的动作是当场补上 —— 以前得
+ * 关掉对比、在编辑器里重新找到那一行。所以右栏 `.tx` 开 contenteditable。
+ *
+ * ## 为什么只做「行内改内容」，不支持回车插行 / 删行
+ * 折叠（`CTX_KEEP`）把中间未改动段**根本没建 DOM**，后端 `diff_text` 超过
+ * MAX_DIFF_LINES 还会截断。这两种情况下界面上看到的行号是**跳着的**，
+ * 一旦允许插行 / 删行，后面所有本地行号整体移位，而回写是按「本地行号」定位的
+ * —— 当场就会写错位置（把 300 行后面的内容往前挪一格，肉眼看不出来，存下去
+ * 就是事故）。行内改内容不动行数，行号永远有效，这是本版能做到的边界。
+ *
+ * ## 为什么按行号回写，而不是整文件重写
+ * 面板里只有一部分行（折叠掉的和截断的都不在），拿它当全文写回去就是截断文件。
+ * 所以流程是：读一次磁盘全文 → 只替换「用户真的改过的那些本地行号」→ 写回。
+ * 折叠行、截断行、以及文件里没显示的部分，一律原样保留。
+ *
+ * ## Ctrl+点击为什么自己算行列，不直接用 gotoAtCursor
+ * `gotoAtCursor`（goto.js:751）读的是 `ed()` 的 textarea 光标和 `cursorAt()`，
+ * 对比面板压根没有 textarea，拿不到。这里从点击点反算：行号取 `dataset.ln`，
+ * 列号走 `caretRangeFromPoint` 落在 `.tx` 里的字符偏移（`pre` 不折行，
+ * 所以一行就是一个文本节点，偏移就等于列号）。
+ * 算完直接问 `at_cursor`，结果交给 `gotoShow` 出 peek 列表 —— 和编辑器里
+ * Ctrl+左键看到的是同一个浮层、同一套「Enter 才跳」。
+ *
+ * 跳转**不做**自己的分层渐进（`defDeepen` / `refDeepen` 那套）：带
+ * `first:1` 让后端自己挑最浅那一档，一次往返就出结果。再往下探的 ⟳ 按钮在
+ * peek 浮层里，用起来和编辑器里一样。
+ */
+
+// 存盘防抖：编辑过程中每敲一个字都发一次写盘请求，既没必要也会让
+// /api/fs/write 排长队（它是一次整文件写）。停手 600ms 再落。
+const SVN_EDIT_DELAY = 600;
+
+/** 一次编辑会话的状态（挂在 panel 上，见 svnDiffEditInit）。
+ *  为什么挂在 panel 而不是模块级：对比面板是复用的，换文件时这块状态要一起
+ *  作废；挂模块级的话上一个文件待存的改动会跟着写到下一个文件里去。 */
+function svnEditState(panel) {
+  if (!panel._svnEdit) {
+    panel._svnEdit = {
+      path: "",       // 这批改动属于哪个文件（换文件就 flush 掉旧的）
+      dirty: new Map(), // 本地行号 → 新内容
+      timer: 0,
+      busy: false,
+      again: false,   // 存盘途中又改了：存完再来一轮
+    };
+  }
+  return panel._svnEdit;
+}
+
+/**
+ * 把待存的改动落盘。
+ *
+ * `read` 一定要**在写之前**取全文：`eol` / `encoding` 得跟着文件原来的写法走
+ * （GBK 的工程文件按 utf-8 写回去就是整篇乱码），而面板里没有这两个信息 ——
+ * 它们只在 `/api/fs/read` 的返回里。
+ *
+ * 返回 true = 真的写成功（调用方据此决定要不要重画）。
+ *
+ * `repaint === false`：只把内容写下去，**不重画**。换文件时走这条路 —— 那边
+ * 紧接着就要画新文件，而且这时 panel 指向的已经是新文件，重画会把旧文件的
+ * diff 拉回来盖到新文件上，还再触发一次 paintSvnDiff，来回打转。
+ */
+async function svnEditFlush(panel, repaint) {
+  const st = svnEditState(panel);
+  if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+  // 上一次写盘还没回来就又到时间了：打个标记，等它回来后自己再跑一轮。
+  // 不能在这儿并发发第二次 —— 两次都基于「同一份旧全文」算，后写的会把
+  // 先写的覆盖掉（而且行号可能已经变了）。
+  if (st.busy) { st.again = true; return false; }
+  if (!st.path || !st.dirty.size) return false;
+
+  st.busy = true;
+  const path = st.path;
+  // 先拷一份再清：下面 await 期间用户可能继续改，那些改动进的是新的 Map，
+  // 这一轮只负责已经摊出来的这些行。
+  const mine = new Map(st.dirty);
+  st.dirty.clear();
+
+  try {
+    const r = await api("/api/fs/read", { path });
+    if (!r || typeof r.text !== "string" || r.partial) {
+      // partial = 后端只给了首屏那几行，拿它当全文写回去就是截断文件
+      throw new Error(r && r.partial ? "文件太大，对比面板暂不支持保存" : "读不到文件内容");
+    }
+    const lines = r.text.split("\n");
+    let hit = 0;
+    for (const [ln, txt] of mine) {
+      const i = ln - 1;                    // 本地行号是 1-based
+      if (i < 0 || i >= lines.length) continue;   // 行已经不在了（文件被别人改过）
+      if (lines[i] === txt) continue;             // 内容没变（改回原样了）
+      lines[i] = txt;
+      hit++;
+    }
+    if (hit) {
+      await api("/api/fs/write", {
+        path,
+        text: lines.join("\n"),
+        eol: r.eol || "lf",
+        encoding: r.encoding || "utf-8",
+      });
+      // 存盘成功就不用管箭头了：下面重画会重新拉一份 diff，重画时
+      // `panel._svnEditedBlk` 被清空（见 paintSvnDiff 清两列那段），
+      // 那颗 ◀ 反映的是磁盘上的新事实。
+      // 对比本身要重画（红绿块变了）。**不 await**：重画要拉 diff + 染色两趟，
+      // 等它回来再让用户敲下一个字会明显卡。重画会保留滚动位置（见
+      // paintSvnDiff 里 `panel._svnPath !== path` 那段）。
+      if (repaint !== false) svnEditRepaint(panel, path);
+    }
+  } catch (e) {
+    // 失败只提示、不丢改动：dirty 已经清掉了（上面 mine 拿走），所以原样塞回
+    // 去，用户还能改下一个字符再触发一次存盘。
+    for (const [ln, txt] of mine) {
+      if (!st.dirty.has(ln)) st.dirty.set(ln, txt);
+    }
+    toast("保存失败：" + ((e && e.message) || e), true);
+  } finally {
+    st.busy = false;
+    if (st.again) {
+      st.again = false;
+      if (st.dirty.size) svnEditFlush(panel);
+    }
+  }
+  return true;
+}
+
+/** 存盘之后重画一次对比。只重画**同一个文件**、且面板还显示着它。 */
+function svnEditRepaint(panel, path) {
+  if (!panel || !panel.isConnected) return;
+  if (panel._svnPath !== path) return;      // 已经切到别的文件，别用旧数据盖它
+  if (typeof ED_DIFF === "undefined" || !ED_DIFF || !ED_DIFF.paint) return;
+  // 光标还在右栏里（用户正连着敲）：**不能当场重画**。重画要重建两列 DOM，
+  // 光标位置、选中的字符全没了，表现就是「打字打到一半面板跳一下」——
+  // 这正是这类面板最招人烦的毛病。记一笔，等失焦再画（见 svnDiffEditInit）。
+  const ae = document.activeElement;
+  if (ae && ae.classList && ae.classList.contains("tx-editable")) {
+    panel._svnRepaintPend = path;
+    return;
+  }
+  panel._svnRepaintPend = "";
+  ED_DIFF.paint(panel);
+}
+
+/** 把某一行的内容标成「改过」（黄色左条）。
+ *
+ *  块号的禁用走 svnEditDisarm（由 input 直接调）—— 这里只管视觉标记，
+ *  两件事分开之后，将来加别的标记（比如"刚被 AI 改过"）不会牵动箭头状态。 */
+function svnEditMark(panel, tx, on) {
+  const cell = tx.closest(".diff-cell");
+  if (cell) cell.classList.toggle("diff-edited", !!on);
+}
+
+/** 把「第 blk 块已被手改」记进 panel，并就地禁掉当前那颗 ◀（如果已经在页面上）。 */
+function svnEditDisarm(panel, blk) {
+  if (!panel || !(blk >= 0)) return;
+  panel._svnEditedBlk = panel._svnEditedBlk || new Set();
+  panel._svnEditedBlk.add(blk);
+  // 箭头住在**中缝竖带**里（.diff-gapcol），不在行内；按块号找那一颗。
+  const gc = panel.querySelector(":scope > .diff-scroll > .diff-body > .diff-gapbar > .diff-gapcol");
+  if (!gc) return;
+  for (const b of gc.querySelectorAll('.diff-arrow[data-blk="' + blk + '"]')) {
+    b.disabled = true;
+    b.title = "这一处已手动改过，先撤掉改动再用 ◀ 还原";
+  }
+}
+
+/**
+ * 绑定右栏的编辑 / 跳转事件。**一个面板只绑一次**（容器是复用的，重画只换行），
+ * 用事件委托：几百行各绑一个 input 监听纯属浪费。
+ *
+ * 只在 `.tx.tx-editable` 上生效 —— 左栏、折叠条、文件头都没这个类。
+ */
+function svnDiffEditInit(panel) {
+  const st = svnEditState(panel);
+
+  panel.addEventListener("input", (ev) => {
+    const tx = ev.target;
+    if (!tx || !tx.classList || !tx.classList.contains("tx-editable")) return;
+    const ln = parseInt(tx.dataset.ln, 10) || 0;
+    if (!ln) return;
+    // 只取 textContent：内容是刷过语法染色的 innerHTML（一堆 span），
+    // 直接存 innerHTML 会把标签写进文件。`pre` 不折行，textContent 就是那一行。
+    st.dirty.set(ln, tx.textContent);
+    svnEditMark(panel, tx, true);
+    // 这一块先禁掉 ◀：手工改过的内容不能被「还原这一处」一把盖掉。
+    // 存盘后重画会重新算（见 paintSvnDiff 清两列那段）。
+    svnEditDisarm(panel, parseInt(tx.dataset.blk, 10));
+    if (st.timer) clearTimeout(st.timer);
+    st.timer = setTimeout(() => { st.timer = 0; svnEditFlush(panel); }, SVN_EDIT_DELAY);
+  });
+
+  // 回车 / 粘贴带换行：插行会把后面的本地行号整体挤开，而回写是按行号定位的
+  // （见文件头「为什么只做行内改内容」）。这里直接拦掉，比事后写错文件强。
+  panel.addEventListener("keydown", (ev) => {
+    const tx = ev.target;
+    if (!tx || !tx.classList || !tx.classList.contains("tx-editable")) return;
+    if (ev.key === "Enter") { ev.preventDefault(); return; }
+    if (!ev.ctrlKey && !ev.metaKey && ev.key === "Tab") {
+      // Tab 在 contenteditable 里会跑焦（还可能是想插缩进）。插成空格不改变行数。
+      ev.preventDefault();
+      document.execCommand("insertText", false, "    ");
+    }
+  });
+  panel.addEventListener("paste", (ev) => {
+    const tx = ev.target;
+    if (!tx || !tx.classList || !tx.classList.contains("tx-editable")) return;
+    const t = (ev.clipboardData && ev.clipboardData.getData("text")) || "";
+    if (!/\n|\r/.test(t)) return;      // 单行粘贴照常走浏览器默认（会保留纯文本）
+    ev.preventDefault();
+    document.execCommand("insertText", false, t.replace(/\r\n?/g, " "));
+  });
+
+  // Ctrl+点击跳转。绑在 mousedown 上而不是 click：contenteditable 里按住 Ctrl
+  // 点一下浏览器会先挪光标，等到 click 已经看不到原始位置了（而且有编辑器把
+  // 这个组合吃掉）。preventDefault 掉默认的「Ctrl 点选」行为。
+  panel.addEventListener("mousedown", (ev) => {
+    if (!(ev.ctrlKey || ev.metaKey) || ev.button !== 0) return;
+    const tx = ev.target && ev.target.closest
+      ? ev.target.closest(".diff-cell .tx") : null;
+    if (!tx) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    svnDiffGotoAt(panel, tx, ev.clientX, ev.clientY);
+  });
+
+  // 离开这一格（点到别处 / 切标签）时才重画：存盘成功后如果不是在打字，
+  // 会立刻重画；但正打着字时我们**推迟**了（见 svnEditRepaint），否则重建
+  // DOM 会把光标和选区一起弄丢，观感就是"打字时面板在跳"。
+  // 这里还要先把这一格还没到点的存盘**立刻落下去**：切文件时 paintSvnDiff
+  // 会 flush 一次，但用户只是点走、没切文件的话，那 600ms 的定时器还在，
+  // 期间面板一重画，dirty 里记的「第 N 行新内容」就跟着旧 DOM 一起没了。
+  panel.addEventListener("focusout", (ev) => {
+    const tx = ev.target;
+    if (!tx || !tx.classList || !tx.classList.contains("tx-editable")) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    if (st.dirty.size) svnEditFlush(panel);
+    if (!panel._svnRepaintPend) return;
+    // 焦点只是挪到同一栏的另一行：还在打字，继续等
+    setTimeout(() => {
+      const ae = document.activeElement;
+      if (ae && ae.classList && ae.classList.contains("tx-editable")) return;
+      const p = panel._svnRepaintPend;
+      panel._svnRepaintPend = "";
+      if (p) svnEditRepaint(panel, p);
+    }, 0);
+  });
+
+  return st;
+}
+
+/**
+ * 右栏某一行、某个像素位置 → 问后端「这是定义还是引用」→ 出 peek 列表。
+ *
+ * 列号用 `caretRangeFromPoint` 反算：`pre` 不折行，一行的内容就是 `.tx` 里
+ * 那一个文本节点（染色后是多个 span，所以取到的 range 里 startContainer 可能是
+ * 某个 span 的文本节点 —— 偏移只在它内部有效，得补上前面兄弟节点的长度）。
+ */
+async function svnDiffGotoAt(panel, tx, cx, cy) {
+  const path = panel._svnPath || "";
+  const ln = parseInt(tx.dataset.ln, 10) || 0;
+  if (!path || !ln) return;
+  if (typeof setEdStatus !== "function") return;
+
+  let col = 0;
+  try {
+    const r = (document.caretRangeFromPoint
+      ? document.caretRangeFromPoint(cx, cy)
+      : (document.caretPositionFromPoint
+        ? (() => { const p = document.caretPositionFromPoint(cx, cy);
+            if (!p) return null;
+            const rr = document.createRange();
+            rr.setStart(p.offsetNode, p.offset); rr.collapse(true);
+            return rr; })()
+        : null));
+    if (r && r.startContainer && tx.contains(r.startContainer)
+        && r.startContainer.nodeType === 3) {
+      // 从 .tx 的第一个文本节点数到命中的那个，累加长度
+      let acc = 0, found = false;
+      const walk = document.createTreeWalker(tx, NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        if (n === r.startContainer) { acc += r.startOffset; found = true; break; }
+        acc += n.nodeValue.length;
+      }
+      if (found) col = acc;
+    }
+  } catch (_) { col = 0; }    // 拿不到就用行首，后端会按整行判
+
+  setEdStatus("查找跳转目标…");
+  let res;
+  try {
+    const r = await api("/api/plugin/code_search/at_cursor", {
+      path, line: ln, col, first: 1,
+    });
+    res = (r && r.result) || {};
+  } catch (e) {
+    setEdStatus("跳转不可用：" + ((e && e.message) || e), true);
+    return;
+  }
+  if (!res.ok) { setEdStatus(res.error || "跳转失败", true); return; }
+  if (!res.word) { setEdStatus("光标处没有符号"); return; }
+  if (!res.mode) { setEdStatus((res.word || "") + " 是关键字，不跳转"); return; }
+  // code_search 插件没装 / 被禁用时 gotoShow 不存在：只写一句状态，别抛异常
+  if (typeof gotoShow !== "function") {
+    setEdStatus("code_search 插件未启用，无法跳转", true);
+    return;
+  }
+  setEdStatus("");
+  gotoShow(res, res.mode, "　（对比右栏 Ctrl+点击）");
+}
+
+/**
  * 拉一次 diff 并画进 panel（还原一处之后会再调一次）。
  * 返回「还有没有差异」—— 调用方靠它决定要不要重刷左侧列表。
  *
@@ -2793,6 +3192,28 @@ async function paintSvnDiff(panel, path) {
   // lc / rc = 左右两列的容器（.diff-col），行一律挂到它们上面；
   // lp / rp = 两个滚动区，换文件时要把它们的滚动位置归零。
   const { nav, scroll, head, lc, rc, lp, rp, gc } = svnDiffParts(panel);
+
+  // 换文件（或换到别的副本）时，上一份**还没落盘的编辑**必须先写完再重画：
+  // 这里马上要把两列 DOM 清空，敲过的内容留在旧节点里就彻底丢了。
+  // 所以不管换没换文件，进来先把待存的编辑落下去 —— 同一个文件重画时
+  // dirty 一般是空的（真正要紧的是那个还没到点的 600ms 定时器）。
+  // repaint=false：这一趟本来就是要重画，别让 flush 再触发一次。
+  const st = svnEditState(panel);
+  if (st.dirty.size) await svnEditFlush(panel, false);
+  // 上一轮写盘还在路上时别急着换 st.path：flush 结束后会把这一轮攒下的
+  // dirty 再写一遍，它按 st.path 决定写到哪个文件 —— 半路换掉就成了
+  // 「把 A 文件改的那行写进 B 文件」。等它落地（最多 2 秒），不值得为这点
+  // 等待去改回写的定位口径。
+  for (let i = 0; i < 20 && st.busy; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (st.path && st.path !== path) {
+    st.path = path;
+    // 编辑过哪几块是**上一个文件**的账，别带到新文件上（块号会撞）
+    panel._svnEditedBlk = null;
+  } else if (!st.path) {
+    st.path = path;
+  }
 
   /**
    * 出不了 diff 时（二进制 / 没差异 / 读取失败）统一走这里：
@@ -2867,6 +3288,9 @@ async function paintSvnDiff(panel, path) {
     lc.textContent = "";
     rc.textContent = "";
     if (gc) gc.textContent = "";
+    // 「哪几块被手改过」是**上一次画**的账：这一趟拉的是磁盘上的新 diff，
+    // 块号/行号都可能已经变了，留着只会把箭头错禁在我们不清的块上。
+    panel._svnEditedBlk = null;
     // 换了文件就回到顶部。两栏是复用的，位置会留在上一个文件上：新文件一长，
     // 进来就落在中间。同一个文件重画（点 ◀ 还原之后）保留原位置，别把人弹回开头。
     // 横向也归零：上一份文件左侧滚到了 3000px，新文件一进来就是一片空白。
@@ -2876,8 +3300,9 @@ async function paintSvnDiff(panel, path) {
       lp.scrollLeft = 0; rp.scrollLeft = 0;
     }
     head.textContent = res.summary
-      + "　（左=仓库版本，右=本地；两栏可各自横向滚，中间拖动条调宽度；"
-      + "点中缝 ◀ 还原那一处，↑↓ 在改动之间跳，到头会跳到下一个文件）";
+      + "　（左=仓库版本，右=本地 —— 右栏可直接改，自动保存；Ctrl+点击跳到定义/引用；"
+      + "两栏可各自横向滚，中间拖动条调宽度；点中缝 ◀ 还原那一处，↑↓ 在改动之间跳，"
+      + "到头会跳到下一个文件）";
 
     // 每处改动的落点：左右两个格子 + 它们所在的那一行 + 两个滚动区。
     // 现在 diff 带全文上下文（后端 -U 999999），一个文件几百行、改动散在各处，
@@ -2970,7 +3395,9 @@ async function paintSvnDiff(panel, path) {
           const left = svnDiffCell(row.ln, row.l, row.lt, "",
             tk && tk[0] ? svnLineHtml(ljoin.text, ls[0], ls[1], tk[0]) : null);
           const right = svnDiffCell(row.rn, row.r, row.rt, "right",
-            tk && tk[1] ? svnLineHtml(rjoin.text, rs[0], rs[1], tk[1]) : null);
+            tk && tk[1] ? svnLineHtml(rjoin.text, rs[0], rs[1], tk[1]) : null,
+            { editable: row.rn > 0 && (row.rt === "ctx" || row.rt === "add"),
+              ln: row.rn, blk: -1 });
           const [lr2, rr2] = mkRow(left, right);
           lc.insertBefore(lr2, refL);
           rc.insertBefore(rr2, refR);
@@ -2981,6 +3408,9 @@ async function paintSvnDiff(panel, path) {
         }
         lrow.parentNode.removeChild(lrow);
         rrow.parentNode.removeChild(rrow);
+        // 折叠条（19px）换成了 N 行，它后面的行整体下移，中缝 ◀ 必须重算 top，
+        // 否则整排箭头还钉在旧位置、指到隔壁行（而它是写操作入口）。
+        placeArrows(false);
       };
       // 点哪一侧的折叠条都行：两栏各自独立滚动，用户可能在右栏看
       lrow.firstChild.addEventListener("click", open);
@@ -3025,11 +3455,18 @@ async function paintSvnDiff(panel, path) {
       let gi = 0;                    // 整段里的行序，和 allRows 严格对齐
 
       /** 铺一行 + 登记它的染色区间（tk 为 null 就是纯文本）。 */
-      const emitRow = (row, ls, rs, tk) => {
+      const emitRow = (row, ls, rs, tk, blk) => {
         const left = svnDiffCell(row.ln, row.l, row.lt, "",
           tk && tk[0] ? svnLineHtml(ljoin.text, ls[0], ls[1], tk[0]) : null);
+        // 右栏（本地这一侧）= 可编辑：`rt` 是 ctx / add 才有本地行号，
+        // empty 是「仓库有、本地没有」的占位，没有可写的行，不给光标。
         const right = svnDiffCell(row.rn, row.r, row.rt, "right",
-          tk && tk[1] ? svnLineHtml(rjoin.text, rs[0], rs[1], tk[1]) : null);
+          tk && tk[1] ? svnLineHtml(rjoin.text, rs[0], rs[1], tk[1]) : null,
+          { editable: row.rn > 0 && (row.rt === "ctx" || row.rt === "add"),
+            ln: row.rn, blk: blk });
+        // 块里夹在两段改动之间的那几行：染一层极淡的底，把红块和绿块连成
+        // 一片。不上色的话中间隔着几行同样的内容，看着像两处互不相干的改动。
+        if (row.blkCtx) { left.classList.add("diff-blkctx"); right.classList.add("diff-blkctx"); }
         if (!tk && !fill.done) {
           fill.rows.push({ ls: ls, rs: rs, ltx: left.lastChild, rtx: right.lastChild });
         }
@@ -3061,18 +3498,21 @@ async function paintSvnDiff(panel, path) {
           const to = fold ? n - CTX_KEEP : n;
           for (let k = 0; k < from; k++) {
             const idx = ctx[k];
-            emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null);
+            emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null, -1);
           }
           if (fold) {
             pushFoldBar({ from: ctx[CTX_KEEP], to: ctx[n - CTX_KEEP], n: n - CTX_KEEP * 2 },
               it.rows, gBase, ljoin, rjoin, fill, tkBox);
             for (let k = to; k < n; k++) {
               const idx = ctx[k];
-              emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null);
+              emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null, -1);
             }
           }
           ctx.length = 0;
         };
+        // 当前正在铺的那一块的箭头任务：块结束后要把「末行元素」回填给它。
+        // 每个 hunk 重置一次 —— 块是 hunk 内部切出来的，不会跨 hunk。
+        let curJob = null;
         for (const row of it.rows) {
           const myBlock = row.start ? bi++ : -1;
           const ls = ljoin.spans[gi], rs = rjoin.spans[gi];
@@ -3086,12 +3526,29 @@ async function paintSvnDiff(panel, path) {
           }
           // 上下文段中断了（碰到改动行）：先把这段该折的折掉
           flushCtx();
-          const m = emitRow(row, ls, rs, null);
+          // 块号一起传：右栏手改过某一行后，要把**这一块**的 ◀ 置灰
+          const m = emitRow(row, ls, rs, null, myBlock);
           // 被截断的那个 hunk 不给箭头：后端按完整 diff 算块序号，
           // 截断后界面上看到的块可能只是它的一半，点下去会改错行。
           // 箭头先攥在手里，整篇画完再统一算 top（见循环之后那段）。
-          if (myBlock >= 0 && !h.cut) {
-            arrowJobs.push({ el: svnRevertArrow(path, panel, it.hi, myBlock), row: m.lrow });
+          //
+          // 除了首行，还要跟着记**块里最后建出来的那一行**：块高不能拿
+          // 「首行高 × 行数」估 —— 块内会并进 empty 占位格、ctx 行，
+          // 末尾那几行还可能被折成一条折叠条。估出来的高和实际差几行，
+          // 箭头就越往下越偏（贴文件末尾那一块最明显，正是用户看到的）。
+          if (myBlock >= 0) {
+            curJob = null;
+            if (!h.cut) {
+              curJob = {
+                el: svnRevertArrow(path, panel, it.hi, myBlock),
+                row: m.lrow,
+                last: m.lrow,          // 首行先顶着，块内每铺一行就往后推
+                span: row.span || 1,   // 拿不到 last 时的兜底估算
+              };
+              arrowJobs.push(curJob);
+            }
+          } else if (curJob) {
+            curJob.last = m.lrow;
           }
           // panes 一起存：跳转时两栏要各滚一次，只滚一个就错行
           if (myBlock >= 0) anchors.push({ l: m.left, r: m.right, lrow: m.lrow, panes: panes });
@@ -3119,23 +3576,129 @@ async function paintSvnDiff(panel, path) {
     // 中缝 ◀ 的落点：竖带不参与滚动，所以 top 必须按左栏行的**实测**位置算。
     // 不能用「行号 × 19px + 头行数」推算：文件头 / hunk 头和代码行虽然都是
     // 单行，但字号、padding 不同，越往下偏得越多，箭头会指到隔壁改动上。
-    if (gc && arrowJobs.length) {
-      const base = lc.getBoundingClientRect().top;
+    //
+    // 做成函数是为了折叠条展开后能再算一次（见 pushFoldBar 的 open）：
+    // 展开把 19px 的折叠条换回 N 行，它后面的行整体下移，箭头却还停在
+    // 旧 top 上 —— 整排箭头指到隔壁行，而它是写操作入口，不能错。
+    // 函数声明会提升，所以 pushFoldBar 里调用它不必关心书写顺序。
+    function placeArrows(reobs) {
+      if (!gc) return;
+      // 坐标系只留一个：箭头是 .diff-gapcol 的绝对定位子元素，而 gapcol 是
+      // .diff-gapbar 的绝对定位子元素（top:0、高度 0）—— 所以箭头写进去的 `top`
+      // 就是「相对 gapbar 可视顶」的像素值。这里只做一件事：实测每一行相对
+      // gapbar 顶的位置，直接写进去，中间不再有任何隐式平移。
+      //
+      // 上一版是「视口差 + scrollTop」写 top、再给 gapcol 套 translateY(-scrollTop)，
+      // 两个值必须每次配对正确才不偏：scroll 事件、折叠条展开、染色回来后的二次
+      // 布局，任何一条路径漏同步一次，整排箭头就一起偏一截，偏出竖带的还被
+      // gapbar 的 overflow:hidden 裁掉几颗 —— 表现就是「有好几处改动，中缝却只有
+      // 一个还原按钮」。现在滚动时直接重算 top（见 svnDiffSyncCols 的 follow）。
+      const gb = gc.parentNode.getBoundingClientRect();
+      const rects = arrowJobs.map((j) => j.row.getBoundingClientRect());
+      // 可视区必须取**真正滚动的那一栏**（.diff-pane-l，overflow:auto），
+      // 不能取中缝竖带：竖带是 flex stretch 出来的，高度等于整栏的
+      // offsetHeight；而滚动容器一旦出现横向滚动条（不换行 + 长行必然出现），
+      // clientHeight 比它矮十几 px。拿竖带高度当可视底，贴文件末尾那一块
+      // 就会被夹到滚动条底下 —— 顶部那几块离底还远、夹取不生效，所以只有
+      // 最后一行看得出来（第一处对得上、最后一处偏，正是这个原因）。
+      const pane = lp;
+      const pb = pane.getBoundingClientRect();
+      // 箭头 top 是相对**竖带顶**写的，夹取却要在左栏自己的坐标系里做：
+      // 先把左栏可视顶换算到竖带坐标系（正常是 0，留这步是因为两栏的
+      // padding / 边框不保证一致）。
+      const viewTop = pb.top - gb.top;
+      const viewH = pane.clientHeight;
+      const viewBot = viewTop + viewH;
+      // 面板还在 display:none、或布局还没算出来时，所有行测出来是同一个 y，
+      // N 颗箭头会叠成一格。判据只能看「不止一块却全塌成一点」：
+      // 只有一块时 hi == lo 本来就是正常的（它就一行），以前照这个判坏 →
+      // 一直重试到 30 帧耗尽 → 一颗箭头都画不出来。
+      let bad = viewH === 0 || rects.length === 0;
+      let lo = Infinity, hi = -Infinity;
+      for (let i = 0; !bad && i < rects.length; i++) {
+        if (rects[i].height === 0) { bad = true; break; }
+        if (rects[i].top < lo) lo = rects[i].top;
+        if (rects[i].top > hi) hi = rects[i].top;
+      }
+      if (!bad && rects.length > 1 && hi - lo < 0.5) bad = true;
+      if (bad) {
+        placeArrows.tries = (placeArrows.tries || 0) + 1;
+        // 传 false：重试只是为了等布局，别反复重建观察者
+        if (placeArrows.tries <= 30) requestAnimationFrame(() => placeArrows(false));
+        return;
+      }
+      placeArrows.tries = 0;
       // 先一次性把需要的几何全读完，再统一写 style / 插 DOM。
       // 以前是「读一行 → append 一个箭头 → 读下一行」，append 之后那次
       // getBoundingClientRect 会强制同步重排，几十处改动就是几十次 reflow。
-      // (19px 行高 - 18px 箭头) / 2 ≈ 0.5px：让箭头在行内垂直居中
-      const tops = [];
-      for (const j of arrowJobs) tops.push(j.row.getBoundingClientRect().top - base + 0.5);
+      //
+      // 箭头落**整块的正中**（块高 = 末行实测底 − 首行实测顶），不是首行居中：
+      // 「删 13 行增 3 行」这种块，首行居中会让箭头贴着块顶，一眼看过去就是
+      // "偏上、没对齐"；块比可视区还高时块中心会跑到视区外，箭头被竖带
+      // overflow:hidden 裁掉 —— 于是「明明有三处改动，中缝只有一颗按钮」。
+      // 所以最后再按「块 ∩ 左栏可视区」夹一次，保证块只要还露着就点得到。
+      const ARROW_H = 18;
+      const boxes = arrowJobs.map((j, i) => ({
+        top: rects[i].top - gb.top,
+        // 块高一律用实测：末行底边 − 首行顶边。它把块内并进来的 empty 占位格、
+        // ctx 行、以及被折成一条的折叠条都算在内，跟画出来的东西严格一致。
+        // 只有拿不到末行（截断的块 / 老数据没有 last）时，才退回
+        // 「单行高 × span」这个估法 —— 那个估法正是越往文件底部偏得越多。
+        h: j.last && j.last !== j.row
+          ? Math.max(j.last.getBoundingClientRect().bottom - rects[i].top, 1)
+          : Math.max(rects[i].height, 1) * (j.span || 1),
+      }));
+      // 结构没变就只改 style：滚动时这里每帧都会被叫一次，每帧清空再 append
+      // 几十个按钮会闪、还会把焦点弄丢。
+      if (gc.children.length !== arrowJobs.length) {
+        gc.textContent = "";
+        for (let i = 0; i < arrowJobs.length; i++) gc.appendChild(arrowJobs[i].el);
+      }
       for (let i = 0; i < arrowJobs.length; i++) {
-        arrowJobs[i].el.style.top = tops[i] + "px";
-        gc.appendChild(arrowJobs[i].el);
+        const b = boxes[i], el = arrowJobs[i].el;
+        // 整块都在可视区外：这一处现在看不见，先收起来（滚回来会重算）
+        if (b.top + b.h <= viewTop || b.top >= viewBot) {
+          el.style.display = "none";
+          continue;
+        }
+        el.style.display = "";
+        // 块的正中；块高过视区时退化成「块与可视区交集」的正中
+        const visTop = Math.max(b.top, viewTop);
+        const visBot = Math.min(b.top + b.h, viewBot);
+        let t = b.top + (b.h - ARROW_H) / 2;
+        t = Math.max(t, visTop);
+        t = Math.min(t, visBot - ARROW_H);
+        el.style.top = t + "px";
+      }
+      // 兜底：除了滚动和折叠条展开，尺寸自己变的情况也有（字体加载完行高变了、
+      // 窗口缩放让折行规则生效）。左栏尺寸一变就重算。
+      //
+      // 观察者挂在 panel 上、并且**重画时先断开旧的**：gc / lc 是复用节点，
+      // 观察者却每个 paintSvnDiff 新建一个；不断开的话，旧回调还攥着上一批
+      // arrowJobs 里的箭头元素（它们已被 gc.textContent="" 摘下，但点击
+      // 处理器绑的是旧 path / 旧块号），尺寸一变就被重新塞回 gc —— 表现为
+      // 箭头越点越多、位置还按上一份 diff 算。
+      //
+      // `reobs === false` 是滚动触发的重算：那种每秒来几十次，重建观察者太贵。
+      if (reobs !== false && typeof ResizeObserver === "function") {
+        if (panel._svnArrowObs) panel._svnArrowObs.disconnect();
+        const obs = new ResizeObserver(() => {
+          // 世代对不上 = 面板已经换了内容，这个闭包作废
+          if (panel._svnGen !== gen || !gc.isConnected) {
+            obs.disconnect();
+            if (panel._svnArrowObs === obs) panel._svnArrowObs = null;
+            return;
+          }
+          placeArrows.tries = 0;
+          placeArrows(false);
+        });
+        obs.observe(lc);
+        panel._svnArrowObs = obs;
       }
     }
-    // 竖带的纵向偏移按左栏**当前**滚动位置刷一次。只在 scroll 事件里更新是不够的：
-    // 同一个文件点 ◀ 还原后会重画，滚动位置被刻意保留（不弹回顶部），
-    // 这时候不会触发 scroll，偏移量就停在上一次的值上，箭头整排错位。
-    if (gc) gc.style.transform = "translateY(" + (-lp.scrollTop) + "px)";
+    // 滚动时（svnDiffSyncCols 的 follow）通过它重算，不必把闭包传出 paintSvnDiff。
+    gc._placeArrows = () => placeArrows(false);
+    placeArrows(true);
 
     // 导航条常驻在底部滚动层**之外**，所以滚到哪儿都看得见；
     // 没有可跳的改动（纯二进制 / 只有属性变更）就整条收起来。
@@ -3261,19 +3824,17 @@ function svnSubmenu(titleText, build) {
 
   document.body.appendChild(box);
 
-  // 贴主菜单右侧；右边放不下就翻到左侧，上下越界再挪回来。
-  // base 为空（比如 old 内核没记 rect）时退回原来的"略微右移"。
-  const base = (typeof CTX_LAST_RECT !== "undefined" && CTX_LAST_RECT) || null;
-  const l = parseFloat(ctx.style.left) || 120;
-  const t = parseFloat(ctx.style.top) || 120;
-  const r = box.getBoundingClientRect();
-  let left = base ? (base.right + 2) : (l + 6);
-  if (left + r.width > window.innerWidth - 8) {
-    left = Math.max(8, (base ? base.left : l) - r.width - 2);
+  // 贴主菜单右侧；右边放不下就限宽，只有主菜单已顶到屏幕右缘才挪到左侧
+  //（老内核没有 ctxSubPlace 时退回"略微右移"，不再翻到左边盖住一级菜单）
+  if (typeof ctxSubPlace === "function") {
+    ctxSubPlace(box);
+  } else {
+    const l = parseFloat(ctx.style.left) || 120;
+    const t = parseFloat(ctx.style.top) || 120;
+    const r = box.getBoundingClientRect();
+    box.style.left = Math.min(l + 6, Math.max(8, window.innerWidth - r.width - 8)) + "px";
+    box.style.top = Math.max(8, Math.min(t, window.innerHeight - r.height - 8)) + "px";
   }
-  const top = base ? base.top : t;
-  box.style.left = left + "px";
-  box.style.top = Math.max(8, Math.min(top, window.innerHeight - r.height - 8)) + "px";
 
   function closeSub() {
     box.remove();

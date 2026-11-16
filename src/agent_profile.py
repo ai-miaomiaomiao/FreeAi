@@ -253,8 +253,12 @@ TOOL_SCHEMAS = [
             "description": (
                 "读取本机的一张图片（PNG/JPEG/BMP）并真正看到它。"
                 "主人说「看看这张图 / 这个截图」并给了路径时用它。"
-                "返回 too_big=true 说明图太大没附上，只能告诉你尺寸——"
-                "这时如实说「图太大，请缩小后再给我」，别假装看见了。"
+                "只认 PNG/JPEG/BMP。webp/gif/tiff 或图太大时，**先用 ffmpeg 转成 PNG / 缩小**"
+                "（转格式 args=[\"-i\",\"a.webp\",\"-frames:v\",\"1\",\"a.png\"]；"
+                "缩小 args=[\"-i\",\"a.png\",\"-vf\",\"scale=iw/2:-2\",\"b.png\"]），再调 image，"
+                "不要直接让主人自己处理。"
+                "返回 too_big=true 说明 ffmpeg 也压不下来，只能告诉你尺寸——"
+                "这时才如实说「图太大，请缩小后再给我」，别假装看见了。"
             ),
             "parameters": {
                 "type": "object",

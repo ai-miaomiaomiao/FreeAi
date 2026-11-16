@@ -1016,7 +1016,12 @@ async function gotoAtCursor(kind) {
 }
 
 // ---- 事件 ----
-$("edArea").addEventListener("keydown", peekKey);
+// peek 的键盘契约挂在 **document（捕获阶段）**，不能只挂 edArea：
+// Ctrl+点击也会从对比面板右栏（contenteditable 的 .tx-editable）发起，
+// 那时焦点不在 edArea 上，只挂 edArea 的话浮层弹出来却按 Esc 关不掉、
+// ↑↓ 选不了、Enter 跳不了。捕获阶段先吃，才不会被 contenteditable 的
+// 默认行为（Enter 换行）抢走。
+document.addEventListener("keydown", peekKey, true);
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Control" && !gotoMarkOn) {
@@ -1043,8 +1048,8 @@ $("edArea").addEventListener("click", () => {
 });
 
 // 点遮罩空白处关闭。用 mousedown 而不是 click：`preventDefault` 能把焦点留在
-// textarea 上，否则焦点掉到 body，Esc / ↑↓ 就没人接了（peek 的键盘契约全靠
-// edArea 的 keydown，见 `peekKey`）。
+// 原来那个编辑面（textarea / 对比右栏的 contenteditable），否则焦点掉到 body，
+// 遮罩一关 Esc / ↑↓ 就没处接了（键盘契约挂在 document 捕获阶段，见 `peekKey`）。
 // `target === currentTarget` 才算点在遮罩本身 —— 点框内部的事件会冒泡上来。
 const peekMaskEl = $("edPeekMask");
 if (peekMaskEl) {

@@ -56,6 +56,17 @@ def handoff_path(ai_dir: str, sid: str) -> str:
     return os.path.join(ai_dir, DIRNAME, agent_todo.safe_id(sid) + ".json")
 
 
+#: 「流程挂起点」：`<ai_dir>/handoff/<safe_id(sid)>.hold.json`
+#: 为什么单独一个文件、不塞进条目清单：两者生命周期不同 —— 清单会被派活 /
+#: 点完成反复改，而挂起点只在**阶段边界**写一次、续跑时清掉；混在一起每次
+#: `_update` 改写清单都得小心别把挂起点冲掉。
+HOLD_SUFFIX = ".hold.json"
+
+
+def hold_path(ai_dir: str, sid: str) -> str:
+    return os.path.join(ai_dir, DIRNAME, agent_todo.safe_id(sid) + HOLD_SUFFIX)
+
+
 # ---------------------------------------------------------------------------
 # 时间点解析
 # ---------------------------------------------------------------------------
@@ -298,6 +309,71 @@ def set_capture(ai_dir: str, sid: str, hid: str, cap) -> dict | None:
 
 def open_items(ai_dir: str, sid: str) -> list:
     return [it for it in load(ai_dir, sid) if it["status"] == "pending"]
+
+
+# ---------------------------------------------------------------------------
+# 流程挂起点：有未结人工作业时，多步流程停在阶段边界
+# ---------------------------------------------------------------------------
+# 要解决的问题：模型派完活，框架会照常把流程推进到下一步（写文档 / 交付），
+# 于是整轮在人还在干活的时候就结束了；人点「完成」时只能**重新开一轮**，
+# 前面几步的结论、证据、改动记录全丢。
+# 做法：推进前看一眼有没有未结人工作业，有就记下「停在哪个阶段之前」，
+# 人点完成后 `_kick_handoff_resume` 从这里接着跑。
+# 为什么落盘而不是放内存：派活和「人做完」之间可能隔着一次服务重启。
+
+def set_hold(ai_dir: str, sid: str, mode: str, stage: str, notes=None) -> dict:
+    """记下挂起点。返回写下去的那份（写盘失败也返回，调用方只当提示用）。
+
+    字段：
+      `mode`  本轮智能体 —— 续跑时阶段定义要按它查；模式换了就丢弃挂起点；
+      `stage` **本步**的阶段 id（人做完从这一步接着跑，不跳下一步）；
+      `notes` 已经走完各阶段的结论（续跑拼 `stage_block` 用，丢了模型会把
+              前面几步的调查重做一遍）。
+    """
+    rec = {"mode": str(mode or ""),
+           "stage": str(stage or ""),
+           "notes": [n for n in (notes or []) if isinstance(n, dict)][-10:],
+           "ts": time.time()}
+    if ai_dir and sid and rec["stage"]:
+        try:
+            agent_tools.write_json(hold_path(ai_dir, sid), rec)
+        except Exception as e:
+            print("[warn] 流程挂起点写盘失败：%s" % e)
+    return rec
+
+
+def get_hold(ai_dir: str, sid: str) -> dict | None:
+    """读挂起点。没有 / 读坏了都返回 None（当作「没停过」，从入口阶段跑）。"""
+    if not (ai_dir and sid):
+        return None
+    try:
+        data = agent_tools.read_json(hold_path(ai_dir, sid), None)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    stage = str(data.get("stage") or "")
+    if not stage:
+        return None
+    notes = data.get("notes")
+    try:
+        ts = float(data.get("ts") or 0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    return {"mode": str(data.get("mode") or ""), "stage": stage,
+            "notes": [n for n in (notes if isinstance(notes, list) else [])
+                      if isinstance(n, dict)],
+            "ts": ts}
+
+
+def clear_hold(ai_dir: str, sid: str) -> None:
+    """清挂起点（续跑跑完 / 已经没有人工作业没结了）。没有这个文件也不报错。"""
+    if not (ai_dir and sid):
+        return
+    try:
+        os.remove(hold_path(ai_dir, sid))
+    except OSError:
+        pass
 
 
 def summary_line(it: dict) -> str:

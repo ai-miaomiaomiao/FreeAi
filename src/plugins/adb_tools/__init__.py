@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import glob
 import html
+import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import threading
@@ -22,7 +24,9 @@ import time
 from .._shared import adb          # adb 路径查找 / 引号 / 路径工具
 from .._shared import device       # 设备与 ls 解析、报错归类
 from . import _logcat              # 日志行解析与过滤（含常驻 LogcatEngine）
+from . import _inject              # 点击快路径：sendevent 解析 / 坐标映射 / 拼命令
 from . import _scrcpy              # 投屏参数拼装 / 退出分类
+from . import _scrserver           # 常驻注入：scrcpy-server control socket 协议
 from . import _screen              # 定时截屏流（落盘到 .ai/adb_screen）
 from . import _timeline            # 操作时间线：定时采 dumpsys，供和 logcat 合并
 
@@ -51,8 +55,15 @@ DESCRIPTION = ("ADB 设备与日志：列设备、读写设备文件、跑 shell
 # 放在插件里而不是前端静态 HTML：插件被禁用时这段代码根本不 import，
 # 入口自然就不出现，不用前端再猜一遍。
 VIEWS = [
-    {"view": "device", "icon": "📱", "title": "设备文件（adb）", "after": "svn"},
-    {"view": "log", "icon": "📋", "title": "Logcat", "after": "device"},
+    # `scope: "local"`：这两个视图只在**本地**工作区有意义。
+    # 远程（ssh://）工作区上点了只会报"没有设备" —— 设备插在本机上，
+    # 服务器既没有 adb 服务、也没有那台设备。以前它们在远程工作区常显，
+    # 用户看着一堆点了没反应的图标。判据由 agent_viewgate 执行（不扫盘，
+    # 只看工作区自己是不是远程，连不上也不影响这个结论）。
+    {"view": "device", "icon": "📱", "title": "设备文件（adb）", "after": "svn",
+     "detect": {"scope": "local"}},
+    {"view": "log", "icon": "📋", "title": "Logcat", "after": "device",
+     "detect": {"scope": "local"}},
 ]
 
 # 前端资源（放 adb_tools/web/ 下）。device.js / logcat.js 加起来 ~2400 行，
@@ -137,13 +148,19 @@ SCHEMA = {
                                    "（文本 / id / 中心坐标 / 可滑动区域），点按前先用它拿坐标，"
                                    "别从截图上目测 —— 图上量出来的数偏几十像素就点到隔壁；"
                                    "**tap** 按 x,y 点（长按给 hold 毫秒），坐标取 ui 的 center；"
+                                   "**连续输入（拨号 / 密码 / 搜索框）用 points=\"x,y x,y …\" "
+                                   "一次点完整串**，整串只付一次 adb 往返，不要逐位调用；"
+                                   "它自带三层注入（scrcpy control socket 约 1ms → "
+                                   "零 fork 写触摸节点约 50ms → input 约 900ms），"
+                                   "返回里的「注入方式」那行写明这次走的哪条；"
                                    "**swipe** 滑屏（direction=left/right/up/down 翻页滚列表，"
                                    "或给 x1 y1 x2 y2），目标在下一屏时先滑再找；"
                                    "shell 里的 `uiautomator dump` / `cat window_dump.xml` / "
                                    "`input tap` / `input swipe` 是上面三个动作的手工劣化版"
                                    "（每条都要重连一次 adb、中心点自己算、手写 swipe 坐标连发两次"
                                    "就滑过目标页），第一次会被拦下、直接把控件表返回，原样再调一次才放行；"
-                                   "★ 操作时间线采集不在这里 —— 用内核的 **probe** 工具（它内部调用本插件跑 dumpsys）",
+                                   "★ 操作时间线采集不在这里 —— 走 handoff 的 capture 参数"
+                                   "（派活时顺带起采，人点完成自动收尾，不用你分两步走 start / timeline）",
                 },
                 "serial": {"type": "string",
                            "description": "指定设备序列号，多个设备时必须给"},
@@ -200,10 +217,21 @@ SCHEMA = {
                           "description": "ui 用：最多列几个控件，默认 100"
                                          "（all=1 时 120），上限 120。"
                                          "输出超预算会自动停并在表尾报剩余数"},
+                "deep": {"type": "boolean",
+                         "description": "ui 用：强制再走一遍 `dumpsys activity top` "
+                         "的 View Hierarchy，把 uiautomator 按可见区裁掉的控件"
+                         "补进表里（标 [VH补]）。默认只在控件树没铺满屏时自动补"},
                 "x": {"type": "integer", "description": "tap 用：横坐标（设备像素）"},
                 "y": {"type": "integer", "description": "tap 用：纵坐标（设备像素）"},
                 "hold": {"type": "integer",
                          "description": "tap 用：按住多少毫秒，给了就是长按（默认 0=短按）"},
+                "points": {"type": "string",
+                           "description": "tap 用：一次点一串坐标，"
+                                          "格式 \"x,y x,y ...\"（空格或分号分隔）。"
+                                          "给了它就不用 x / y。整串只付**一次** "
+                                          "adb 往返 —— 敲 11 位号码时比逐点点快 "
+                                          "1~3 秒，且不会有点漏掉。"
+                                          "一屏最多 40 个点"},
                 "direction": {"type": "string",
                               "enum": ["left", "right", "up", "down"],
                               "description": "swipe 用：**手指**往哪划。"
@@ -284,6 +312,9 @@ EXPOSE = {
     "scrcpy": "给界面用：投屏。入参 {serial, dry_run, extra, always_on_top}",
     "scrcpy_status": "给界面用：投屏还在不在、上次怎么退出的",
     "scrcpy_stop": "给界面用：结束投屏",
+    # 阶段收口（内核交棒时自动调，界面不用它）
+    "sweep": "给内核用：阶段结束时收口 —— AI 起的实时日志流还在跑就停掉，"
+             "返回 {stopped, lines, bytes, path}；面板起的流（origin=panel）不动",
 }
 
 DEFAULT_TIMEOUT = 30
@@ -368,6 +399,38 @@ def _timeout(args: dict) -> int:
         return max(3, min(int(args.get("timeout") or DEFAULT_TIMEOUT), 300))
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT
+
+
+def _cfg_get(name: str, default=None):
+    """读 agent_config.json 里的一个配置项（读不到 / 文件坏掉返回 default）。
+
+    只读一个键而不是把整份配置缓存起来：这份文件用户随时会手工改（改完
+    重启服务），缓存反而是坑。读一次的开销是毫秒级，只在「建常驻连接」
+    这种冷路径上调用，不进点按热路径。
+    """
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))))
+        with open(os.path.join(root, "agent_config.json"), "r",
+                  encoding="utf-8") as f:
+            return json.load(f).get(name, default)
+    except Exception:          # noqa: BLE001
+        return default
+
+
+def _cfg_flag(name: str) -> bool:
+    """读 agent_config.json 里的一个布尔开关（缺省 / 读不到一律 False）。
+
+    为什么要插件自己读一遍文件：插件 API 只给 `ctx`（工作区、ai_dir），
+    没有「服务配置」这一项；而这里要的开关（`adb_auto_root`，要不要替
+    用户 `adb root`）是**服务级**取舍 —— 它改的是设备状态，不是工作区
+    偏要记住的事，塞进工作区记忆反而会让「换个工作区行为就变了」。
+
+    路径按插件自身位置推导：<项目根>/src/plugins/adb_tools/__init__.py
+    往上四级就是 <项目根>（代码在 src/、配置在根，两者不可混用）。
+    读失败**不缓存**也不报错：配置是可选增强，坏掉就当没配。
+    """
+    return bool(_cfg_get(name))
 
 
 # ---------------------------------------------------------------------------
@@ -1203,7 +1266,8 @@ def do_scrcpy(args: dict, ctx: dict) -> dict:
     """
     project = str(args.get("workspace") or (ctx or {}).get("workspace")
                   or args.get("project") or os.getcwd())
-    cfg = _scrcpy.resolve_bin(str(args.get("scrcpy_path") or ""))
+    cfg = _scrcpy.resolve_bin(str(args.get("scrcpy_path") or _cfg_get("scrcpy_path", "") or ""),
+                              dir_hint=_cfg_get("scrcpy_dir", ""))
 
     serial = str(args.get("serial") or "").strip()
     blocked = ""
@@ -1236,7 +1300,8 @@ def do_scrcpy(args: dict, ctx: dict) -> dict:
     adb_cmd = _runner().adb
     if adb_cmd and not os.path.isabs(adb_cmd):
         adb_cmd = _scrcpy.which(adb_cmd) or adb_cmd
-    env = _scrcpy.build_env(os.environ, adb_cmd)
+    env = _scrcpy.build_env(os.environ, adb_cmd,
+                            server_path=str(_cfg_get("scrcpy_server", "") or ""))
     line = " ".join([cfg["bin"]] + argv)
     meta = {"command": line, "bin": cfg["bin"], "source": cfg["source"],
             "args": argv, "serial": serial, "ADB": env.get("ADB", "")}
@@ -1262,7 +1327,9 @@ def do_scrcpy(args: dict, ctx: dict) -> dict:
     except (FileNotFoundError, OSError) as e:
         return {"ok": False, "summary": "找不到 scrcpy",
                 "content": ("起不来：%s\n\n给的位置：%s（%s）\n"
-                            "可以在调用时指定 scrcpy_path，或把它加进 PATH。"
+                            "把它放到项目根的 scrcpy/ 目录（里面应有 scrcpy.exe 和"
+                            " scrcpy-server），或在 agent_config.json 里填 "
+                            "scrcpy_dir / scrcpy_path 指过去。"
                             % (e, cfg["bin"], cfg["source"])),
                 "data": dict(meta, error=str(e))}
 
@@ -1472,6 +1539,11 @@ def do_screen_shot(args: dict, ctx: dict) -> dict:
     if not out:
         return {"ok": False, "summary": "没有工作区",
                 "content": "截屏要落到工作区的 .ai 下，请先打开一个工作区。"}
+    # 截图前的状态判定（判据与理由见 _shot_gate）：这是**唯一**会拦截图的地方，
+    # 位置必须在真正 capture 之前 —— 图都落到盘上了再劝，等于劝过一次还白截一张。
+    blocked, note = _shot_gate(args, ctx)
+    if blocked is not None:
+        return blocked
     rec = _screen.current()
     if rec is None or not rec.running():
         # 没开流：用一个不启动线程的临时 Recorder，行为一致（同一套命名/清理）
@@ -1498,6 +1570,18 @@ def do_screen_shot(args: dict, ctx: dict) -> dict:
     body = "刚截到的画面：%s\n%s" % (path, _screen_lead(path))
     if img_w and dev:
         body += "\n" + _scale_note(img_w, img_h, dev)
+    if note:
+        body += "\n" + note
+    if isinstance(ctx, dict) and ctx:
+        # 记下「这张图对应哪一帧」（当时的动作序号 + 时刻）：下一次截图前
+        # _shot_gate 靠它判断「上一张之后界面动过没有」。
+        ctx["adb_shot_seq"] = int(ctx.get(_MEANS_SEQ) or 0)
+        ctx["adb_shot_at"] = time.time()
+        ctx["adb_shot_path"] = path
+        if note:
+            # 提示只在**截成了**之后才算用掉：截图失败时那句「这一轮还没 ui 过」
+            # 还得在下一张里出现，否则失败重试之后就再也看不到它了。
+            ctx["adb_shot_hinted"] = 1
     return {"ok": True,
             "summary": "已截一张（%.1f MB）" % (size / 1048576.0),
             "content": body,
@@ -1518,14 +1602,29 @@ def _png_size(path: str) -> tuple:
             int.from_bytes(head[20:24], "big"))
 
 
+#: 分辨率缓存（per serial）。`wm size` 是一次 adb 往返（实测 133ms），而点按
+#: 快路径每次都要用它把屏幕坐标换成设备坐标 —— 不缓存等于每点一下白付 133ms。
+#: 带 600 秒过期：改过 `wm size` override 或折叠屏换形态之后不至于长期用错的数。
+_WM = {}
+_WM_TTL = 600
+
+
 def _wm_size(args: dict) -> str:
     """设备的真实分辨率，如 "1080x2400"。拿不到返回空串。"""
+    key = str(args.get("serial") or "").strip() or "_default"
+    hit = _WM.get(key)
+    now = time.time()
+    if hit and now - hit[1] < _WM_TTL:
+        return hit[0]
     try:
         ok, out, _ = _adb([*_pre(args), "shell", "wm size"], 15)
     except Exception:      # noqa: BLE001
         return ""
     m = re.search(r"(\d+)x(\d+)", out or "") if ok else None
-    return m.group(0) if m else ""
+    if not m:
+        return ""
+    _WM[key] = (m.group(0), now)
+    return m.group(0)
 
 
 def _scale_note(img_w: int, img_h: int, dev: str) -> str:
@@ -1619,6 +1718,80 @@ def _parse_ui_xml(xml: str, keep_all: bool = False) -> list:
     return out
 
 
+def _ui_cover(xml: str, dev: str) -> str:
+    """控件树的覆盖范围 vs 屏幕尺寸，不铺满就返回一句报警（否则空串）。
+
+    为什么需要这条：`uiautomator dump` 吐的是 accessibility 的树，而它会先
+    按**可见区**裁剪 —— 节点跟可见区求交为空就整枝不进树。被裁掉那部分的
+    控件在 XML 里**根本不存在**。这不是 ui 漏读，不是 app 没画，也**不是
+    布局溢出**（实测那台车机 DecorView 到 LinearLayout 都是 0,0-1280,720，
+    铺满整屏，GridLayout 也在容器内）。
+
+    实测（Android 9 车机 `com.server.btui/.HfpMainActivity` 拨号盘）：
+    根节点 `action_bar_root` 只有 `0,0-1280,559`，屏幕 1280x720，
+    `hfp_dial_key_0` 在整份 XML 里都不存在（`all=1` 全量 22 个节点也没有），
+    底下一整行 `* 0 #` 被裁掉 —— 但那一行肉眼看得见、tap 也点得中，
+    `dumpsys activity top` 的 View Hierarchy 里它就在（绝对 354,585-482,669）。
+    模型于是把「表里没有」读成「界面上没有」，转头去截图目测、或者按网格
+    硬算坐标，两种情况都实测发生过，所以这个判断必须由工具主动说，
+    而且说了之后要自己用 View Hierarchy 补 —— 不能指望读的人自己去比对。
+
+    判据：dump 里**第一个** node 的 bounds（就是根容器，纯布局节点，
+    `_parse_ui_xml` 会把它过滤掉，所以这里直接在原文上取），和 `wm size` 比。
+    只认「锚在左上角 + 宽度过半」的根节点：真正的布局裁剪是这种形态
+    （实测就是 `0,0-1280,559`）。弹窗 / 底部弹层的根节点要么不从 (0,0) 起、
+    要么上下留白居中，它们「没铺满」是有意的，报出来只会变噪声
+    （实测 CarPlay 配对弹窗正是这种）。
+    差 5% 以内也不报：状态栏占位、圆角留白都在这条线里。
+    """
+    m = re.search(r"(\d+)\s*x\s*(\d+)", dev or "")
+    hit = _UI_NODE_RE.search(xml or "")
+    if not (m and hit):
+        return ""
+    sw, sh = int(m.group(1)), int(m.group(2))
+    if sw <= 0 or sh <= 0:
+        return ""
+    attrs = {k: v for k, v in _UI_ATTR_RE.findall(hit.group(1))}
+    b = _UI_BOUNDS_RE.search(attrs.get("bounds") or "")
+    if not b:
+        return ""
+    l, t, r, bo = (int(x) for x in b.groups())
+    if l > 5 or t > 5 or (r - l) < sw * 0.5:
+        return ""
+    tol_w, tol_h = max(8, sw * 0.05), max(8, sh * 0.05)
+    gap_r, gap_b = sw - r, sh - bo
+    if gap_r <= tol_w and gap_b <= tol_h:
+        return ""
+    where = []
+    if gap_b > tol_h:
+        where.append("底部 %d px" % gap_b)
+    if gap_r > tol_w:
+        where.append("右侧 %d px" % gap_r)
+    return ("**报警：控件树没铺满屏幕** —— 只覆盖 (%d,%d)-(%d,%d)，屏幕 %dx%d，"
+            "%s 里**根本没有节点**。\n"
+            "  这不是 ui 漏读，也不是布局溢出：uiautomator 的树是按 accessibility"
+            "的**可见区**裁过的，节点跟可见区求交为空就整枝不进树。\n"
+            "  → 下面会顺手用 `dumpsys activity top` 的 View Hierarchy 把屏外那些"
+            "控件补回表里（标 [VH补]，绝对坐标，直接 tap 就行）。\n"
+            "  → 补不回来才需要 screen_shot + image：这张表答「结构」（在不在、坐标、"
+            "文本、层级），图答「渲染」（自绘文字长什么样、图标是哪个、颜色/花屏）。"
+            % (l, t, r, bo, sw, sh, " / ".join(where) or "这块区域"))
+
+
+#: 问前台窗口的那一段 shell。`do_ui` 会把它拼进合并命令（同一次 adb 往返），
+#: 单独调用时也走这条 —— 两处必须是**同一个** grep，否则合并之后报出来的前台
+#: 和单独问的对不上，排查时会怀疑「到底哪个是真的」。
+_FOCUS_GREP = ("dumpsys window 2>/dev/null"
+               " | grep -E 'mCurrentFocus|mFocusedApp'")
+
+
+def _parse_focus(text) -> str:
+    """从 _FOCUS_GREP 的输出里取 `包名/Activity`。"""
+    hits = re.findall(r"[A-Za-z][\w.]*/[\w.$]+", text or "")
+    hits = [h for h in hits if not h.startswith("android.view.")]
+    return hits[0] if hits else ""
+
+
 def _current_focus(args: dict) -> str:
     """当前前台窗口，形如 com.android.launcher3/.activity.MainActivity。
 
@@ -1627,15 +1800,12 @@ def _current_focus(args: dict) -> str:
     不增加等待，却能省掉一整轮工具调用。
     """
     try:
-        ok, out, _ = _adb([*_pre(args), "shell",
-                           "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"], 25)
+        ok, out, _ = _adb([*_pre(args), "shell", _FOCUS_GREP], 25)
     except Exception:      # noqa: BLE001
         return ""
     if not ok:
         return ""
-    hits = re.findall(r"[A-Za-z][\w.]*/[\w.$]+", out or "")
-    hits = [h for h in hits if not h.startswith("android.view.")]
-    return hits[0] if hits else ""
+    return _parse_focus(out)
 
 
 def _window_layers(args: dict, limit: int = 8) -> list:
@@ -1667,6 +1837,136 @@ def _window_layers(args: dict, limit: int = 8) -> list:
     return names[:limit]
 
 
+#: `dumpsys activity top` 里每个 Activity 段的头：`ACTIVITY com.x/.Y 1a2b3c pid=1234`
+_VH_ACT_RE = re.compile(r"^\s*ACTIVITY\s+(\S+)\s+\S*\s*pid=(\d+)")
+#: View Hierarchy 的节点行：`<缩进><类名>{<hash> <flags> <相对父的 bounds> [#id 名]}`
+#: 第一行（DecorView@1a2b3c[MainActivity]）没有花括号，只有 `类名@hash[tag]`。
+_VH_LINE_RE = re.compile(r"^(\s+)([A-Za-z_$][\w.$]*)(.*)$")
+_VH_BOUNDS_IN_RE = re.compile(r"(-?\d+),(-?\d+)-(-?\d+),(-?\d+)")
+_VH_ID_RE = re.compile(r"\b([\w.]+):id/([\w.]+)")
+
+
+def _view_hierarchy(args: dict, focus: str = "", limit: int = 40) -> list:
+    """从 `dumpsys activity top` 的 View Hierarchy 段取控件，**含屏外那些**。
+
+    为什么需要这条路：`uiautomator dump` 的树是 accessibility 按「可见区」
+    裁过的 —— 节点跟可见区求交为空就整枝不进树，于是「肉眼看得见、tap 也
+    点得中」的控件在 ui 表里**根本不存在**。实测 Android 9 车机
+    `com.server.btui/.HfpMainActivity` 拨号盘：根节点只有 `0,0-1280,559`，
+    屏幕 1280x720，底下整行 `* 0 #` 全被裁掉，模型只能退回截图目测。
+
+    dumpsys 打的是 app 进程里真实的 View 树，没有这层裁切。代价：
+    只有类名 / 资源 id / bounds，**没有 text / content-desc**（那是
+    accessibility 才有的东西），所以它只能补坐标，补不了显示值。
+
+    bounds 是**相对父容器**的，必须按缩进维护祖先栈累加，不能当绝对坐标用：
+    实测 key_0 = `140,288-268,372`，父链累加后才是 (354,585)-(482,669)。
+    """
+    try:
+        ok, out, _ = _adb([*_pre(args), "shell", "dumpsys activity top"], 60)
+    except Exception:      # noqa: BLE001
+        return []
+    if not ok:
+        return []
+    lines = str(out or "").splitlines()
+    # 先划出每个 Activity 段，取「跟前台对得上」的那一段；对不上就取第一个
+    # 带 View Hierarchy 的段 —— 车机上 dumpsys 会把整个任务栈都打出来，
+    # 后面那些是已经 stop 的页面，坐标毫无意义。
+    heads = [i for i, s in enumerate(lines) if s.lstrip().startswith("ACTIVITY ")]
+    segs = [(i, heads[k + 1] if k + 1 < len(heads) else len(lines))
+            for k, i in enumerate(heads)]
+    chosen = None
+    pkg, _, act = (focus or "").strip().partition("/")
+    act_tail = act.lstrip(".") if act else ""
+    for s, e in segs:
+        m = _VH_ACT_RE.match(lines[s])
+        if not m or not any("View Hierarchy:" in x for x in lines[s:e]):
+            continue
+        name = m.group(1)
+        if act_tail and (name == (pkg + act if act.startswith(".") else act)
+                         or name.endswith("." + act_tail)):
+            chosen = (s, e)
+            break
+        if chosen is None:
+            chosen = (s, e)
+    if not chosen:
+        return []
+    s, e = chosen
+    start = next((i for i in range(s, e) if "View Hierarchy:" in lines[i]), -1)
+    if start < 0:
+        return []
+    base = len(lines[start]) - len(lines[start].lstrip())
+    stack = []          # [(缩进, 该容器的绝对左上 x, y)]
+    nodes, seen = [], set()
+    for line in lines[start + 1:e]:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        # 回到 View Hierarchy 的缩进 = 这段 View 树打完了（后面是 Looper 等）
+        if indent <= base:
+            break
+        m = _VH_LINE_RE.match(line)
+        if not m:
+            continue
+        cls, rest = m.group(2), m.group(3)
+        # 非节点行（`Looper (main, tid 2) {…}` 之类）不认；`DecorView@1a[Tag]`
+        # 没有点号，靠后面的 `@` 认出来。
+        if "." not in cls and not rest.startswith("@"):
+            continue
+        # 同级/回溯：缩进不再深于栈顶，就把它弹出
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        px, py = (stack[-1][1], stack[-1][2]) if stack else (0, 0)
+        bm = _VH_BOUNDS_IN_RE.search(rest)
+        if not bm:
+            # 没有 bounds 的节点（DecorView 那种）只当容器，偏移照传下去
+            stack.append((indent, px, py))
+            continue
+        l, t, r, b = (int(x) for x in bm.groups())
+        al, at, ar, ab = px + l, py + t, px + r, py + b
+        stack.append((indent, al, at))
+        # 0,0-0,0 是「没布局 / 不可见」，收进来只会引发乱点
+        if r <= l or b <= t:
+            continue
+        idm = _VH_ID_RE.search(rest)
+        if not idm or idm.group(1).startswith("android") or len(nodes) >= limit:
+            continue
+        rid = "%s:id/%s" % (idm.group(1), idm.group(2))
+        if rid in seen:
+            continue
+        seen.add(rid)
+        nodes.append({"label": idm.group(2), "text": "", "desc": "", "id": rid,
+                      "class": cls, "clickable": False, "scrollable": False,
+                      "bounds": [al, at, ar, ab],
+                      "center": [(al + ar) // 2, (at + ab) // 2],
+                      "size": [ar - al, ab - at], "from_vh": True})
+    nodes.sort(key=lambda n: (n["bounds"][1] // 24, n["bounds"][0]))
+    return nodes
+
+
+def _vh_supplement(args: dict, known, focus: str = "", xml: str = ""):
+    """把 View Hierarchy 里 uiautomator 缺的控件补上，返回 (新节点, 一句说明)。"""
+    have = {n["id"].split("/")[-1] for n in known if n["id"]}
+    # 「它已经知道的东西」按 uiautomator 原文里**有有效 bounds** 的 id 全集算
+    # （keep_all=True 才能带出纯容器）。两个坑都要避：
+    #  · 只拿 keep_all=False 那份表去比 → 漏掉纯容器，View Hierarchy 把十几个
+    #    容器当「新控件」补回来，表更吵，真控件被挤到 limit 之外；
+    #  · 直接正则扫 `resource-id=` → 把 bounds 已经被裁成 `[0,0][0,0]` 的节点
+    #    也当成「已有」，于是真正该补的 key_0 一个都不补（实测就是补了 3 个
+    #    无关容器、屏幕下方那行还是缺）。
+    have = {n["id"].split("/")[-1] for n in _parse_ui_xml(xml, keep_all=True)
+            if n["id"]} or have
+    got = _view_hierarchy(args, focus)
+    add = [n for n in got if n["id"].split("/")[-1] not in have]
+    if not add:
+        return [], ("`dumpsys activity top` 的 View Hierarchy 里也没补到新控件 —— "
+                    "那块东西要么真没画，要么没写 id；只剩 screen_shot + image 这条路。")
+    return add, ("已用 `dumpsys activity top` 的 View Hierarchy **补齐 %d 个**"
+                 "被 uiautomator 裁掉的控件（表里标 [VH补]，坐标是绝对坐标，"
+                 "直接 tap）。这条路只有类名 / id / 坐标，**没有 text**，"
+                 "读显示值仍要 ui 一次。" % len(add))
+
+
 #: 控件表的字符预算（只约束正文，不含表头那几行）。
 #:
 #: 为什么要单独设：回灌上限是 `agent_llm.DEFAULT_TOOL_RESULT_LIMIT = 12000`
@@ -1691,10 +1991,40 @@ def _render_nodes(nodes, limit, want_all):
     lines = []
     used = 0
     shown = 0
+    noted = False       # 已经给过「无文本」的全称解释了吗（见下面的标注分支）
     for i, n in enumerate(nodes[:limit], 1):
-        tag = "  [可滑动]" if n["scrollable"] else ""
-        if not (n["clickable"] or n["scrollable"]):
-            tag += "  [容器]" if want_all else "  （不可点，可能要点它的父控件）"
+        has_txt = bool(n["text"] or n["desc"])
+        if n.get("from_vh"):
+            # 从 dumpsys 的 View Hierarchy 补来的：它天生没有 text，也不能从
+            # clickable/scrollable 判断（dumpsys 那行没有这两个属性），
+            # 不能再套下面的「无文本 / 不可点」标注 —— 那会让模型以为
+            # 这些是自绘噪声，转头回去截图目测。
+            tag = "  [VH补：uiautomator 判为屏外，坐标可直接点]"
+        else:
+            tag = "  [可滑动]" if n["scrollable"] else ""
+            if not (n["clickable"] or n["scrollable"]):
+                # 有 text 却不能点 —— 这是**显示值**（输入框里的号码、当前频率、
+                # 开关状态）。它存在的意义就是被读，不是被点：验收输入/状态时
+                # 「再 ui 一次」就能读到结果，完全不必截图。旧文案写的是
+                # 「不可点，可能要点它的父控件」，把这行唯一的可读证据说成了
+                # "点歪了"，模型于是根本不拿它验收，转而截图 —— 这是拨号那几轮
+                # 反复截图的最初原因。
+                tag += ("  [显示值]" if has_txt
+                        else ("  [容器]" if want_all else "  （不可点）"))
+            # text/desc 全空：纯图标按钮，或 app 用 onDraw 自绘、dump 里确实没有字。
+            # 不标注的话模型会以为「再 dump 一次也许就有内容」，于是原地重试、
+            # 再去截图复核 —— 实测就是这么掉进截图循环的。
+            # 但**空 text 不等于 dump 不到**：控件在树里就一定带着 text 属性，框里
+            # 没内容时它才是空串（拨号框 `hfp_dial_num` 空时读成 ""，输完 10000
+            # 再读就是 10000）。判断"读不读得到"看它有没有出现在表里，不看这次
+            # 的值空不空 —— 别据此断言自绘。
+            # 只第一次给全称，其余给短标记：一句话省不下这张表，但也不能每行都
+            # 塞 20 个字把 UI_TEXT_BUDGET 吃光（Android 15 媒体界面 30 个可点控件里
+            # 有 13 个是这种）。
+            if not has_txt:
+                tag += ("  （无文本：自绘或纯图标，内容 dump 不到，坐标照样可信）"
+                        if not noted else "  （无文本）")
+                noted = True
         one = ("[%2d] %s  center=(%d,%d)  区域=%dx%d%s%s%s" % (
             i, n["label"][:40], n["center"][0], n["center"][1],
             n["size"][0], n["size"][1],
@@ -1719,28 +2049,62 @@ def _render_nodes(nodes, limit, want_all):
 def do_ui(args: dict, ctx: dict) -> dict:
     """当前界面的可点控件表（带中心坐标），用来精确点击。"""
     remote = "/sdcard/window_dump.xml"
-    ok, out, err = _adb([*_pre(args), "shell", "uiautomator dump " + remote], 90)
-    if not ok:
+    # 一次 adb 拿齐三样：dump 的输出 / 控件树 XML / 前台窗口。
+    # 改前这里是 **3 次往返**（dump 2338ms + cat 53ms + dumpsys|grep 130ms
+    # ≈ 2.5s），合并后只多付 shell 内部那 180ms，两次 adb 启动开销全免。
+    # 大头动不了：`uiautomator dump` 内部等 idle 是固定的 2.3s，实测
+    # `/dev/tty` 2326ms、`--compressed` 2313ms、连续两次 2361/2844ms，
+    # 参数级没有可调的 —— 所以只能省往返，不能指望它变快。
+    #
+    # dump 的 stdout+stderr 故意留着（不丢 >/dev/null）：失败时那句话就是
+    # 唯一的线索（"could not get idle state" 之类），丢掉只能报「失败」不给原因。
+    # 也不用 `uiautomator dump /dev/tty`：一样慢，而 Android 9 车机不一定
+    # 吐得出来 —— 落文件 + cat 是唯一稳的。
+    ok, out, err = _adb(
+        [*_pre(args), "shell",
+         "uiautomator dump %s 2>&1; echo __DUMP_END__; cat %s 2>/dev/null;"
+         " echo __XML_END__; %s" % (remote, remote, _FOCUS_GREP)], 90)
+    raw = str(out or "")
+    dump_txt, _, rest = raw.partition("__DUMP_END__")
+    xml, _, focus_txt = rest.partition("__XML_END__")
+    focus = _parse_focus(focus_txt)
+    if "<hierarchy" not in xml:
         layers = _window_layers(args)
+        if "dumped to" in dump_txt.lower():
+            # dump 自己说成功了，那就是文件读不回来（权限 / 路径不对 / 被清了）
+            head = ("dump 说成功了（%s），但读回来不是控件树。\n"
+                    "换个路子：screen_shot + image 看画面。"
+                    % dump_txt.strip()[:200])
+        else:
+            head = ("uiautomator dump 失败：%s\n"
+                    "最常见的原因是界面一直在动（动画 / 视频 / 地图转场），"
+                    "uiautomator 等不到 idle；或者这界面是自绘的。\n"
+                    % ((dump_txt or err or "").strip()[:300]))
         return {"ok": False, "summary": "取不到控件树",
-                "content": ("uiautomator dump 失败：%s\n"
-                            "最常见的原因是界面一直在动（动画 / 视频 / 地图转场），"
-                            "uiautomator 等不到 idle；或者这界面是自绘的。\n"
-                            % ((err or out or "").strip()[:300]))
-                           + ("正在渲染的窗口：\n"
-                              + "\n".join("  " + s for s in layers) + "\n"
-                              if layers else "")
-                           + "下一步：等界面停下来再 ui 一次；还不行用 all=1 看全部节点；"
-                             "最后才 screen_shot + image 看画面。",
+                "content": (head
+                            + ("正在渲染的窗口：\n"
+                               + "\n".join("  " + s for s in layers) + "\n"
+                               if layers else "")
+                            + "下一步：等界面停下来再 ui 一次；还不行用 all=1 看全部节点；"
+                              "最后才 screen_shot + image 看画面。"),
                 "data": {"layers": layers}}
-    ok2, xml, err2 = _adb([*_pre(args), "shell", "cat " + remote], _timeout(args))
-    if not ok2 or "<hierarchy" not in (xml or ""):
-        return {"ok": False, "summary": "读不到控件树文件",
-                "content": ("dump 说成功了，但读回来不是控件树：%s\n"
-                            "换个路子：screen_shot + image 看画面。"
-                            % ((err2 or xml or "").strip()[:300]))}
     want_all = str(args.get("all") or "").strip().lower() in ("1", "true", "yes", "all")
     nodes = _parse_ui_xml(xml, keep_all=want_all)
+    dev = _wm_size(args)
+    # 控件树覆盖范围体检（判据见 _ui_cover 的注释）：dump 只吐当前窗口的
+    # View 树，窗口没铺满屏时，被裁掉那部分的控件**在 XML 里根本不存在**。
+    cover = _ui_cover(xml, dev)
+    deep = str(args.get("deep") or "").strip().lower() in ("1", "true", "yes")
+    vh_note = ""
+    # 既然已经判定「这张表缺了一块」，就在这里当场补回来：dumpsys 的
+    # View Hierarchy 是 app 进程里的真实 View 树，没有 accessibility 那层
+    # 可见区裁切。让模型拿着半张表自己去换算坐标 / 去截图，正是这条报警
+    # 想掐掉的退化路径。deep=1 则无条件补（表看着铺满了也可能少东西）。
+    if cover or deep:
+        vh_nodes, vh_note = _vh_supplement(args, nodes, focus, xml)
+        if vh_nodes:
+            nodes = nodes + vh_nodes
+            nodes.sort(key=lambda n: (n["bounds"][1] // 24, n["bounds"][0]))
     raw_total = len(nodes)
     # 过滤前的全量单独留一份：零命中分支要把它整个列出来，
     # 只报 raw_total 这个数字的话模型看不到"控件树其实是好的"。
@@ -1760,8 +2124,29 @@ def do_ui(args: dict, ctx: dict) -> dict:
         limit = 120 if want_all else 100
     limit = max(1, min(limit, 120))
     total = len(nodes)
-    dev = _wm_size(args)
-    focus = _current_focus(args)
+    # 自绘文本 / 纯图标：这类节点 text 和 desc 都为空（app 用 onDraw 画的字，
+    # 或者干脆只有 id 没写 desc），label 只能落到 id 尾段。它们的**坐标照样
+    # 可信** —— ui 答不了的只是「它显示的内容对不对」。所以只在真出现时提
+    # 一句，且必须说清「别为了找坐标去截图」，否则这句提示反而会把模型推回
+    # 截图那条路（Android 15 媒体界面 30 个可点控件里有 13 个是这种）。
+    # 注意统计对象用 `nodes or raw_nodes`：过滤零命中时 `nodes` 是空的，
+    # 但表里列的是**全量那份**（raw_nodes），只按 nodes 数会得出「0 个」
+    # 这种跟正文自相矛盾的结论。
+    no_txt = sum(1 for n in (nodes or raw_nodes) if not (n["text"] or n["desc"]))
+    extra = ([cover] if cover else [])
+    if vh_note:
+        extra.append(vh_note)
+    if no_txt:
+        extra.append("其中 %d 个节点 text/desc 都空（纯图标按钮，或 app 用 onDraw "
+                     "自绘的文字，表里标了「无文本」）：它们的**坐标照样可信**，"
+                     "该点就点，不要为了「再 dump 一次看看有没有文字」原地重查。"
+                     "截图只用来答**这张表答不了**的问题（图标是哪个、自绘图文、"
+                     "颜色/花屏、动画中间态），想看就截、截几张取决于要看几帧。"
+                     "**输入框、当前值、开关状态这类有 text 的显示值不在上面的"
+                     "统计里** —— 它们标 [显示值]，再 ui 一次就能读到。"
+                     % no_txt)
+    # focus 已经在上面那条合并命令里取到了（省掉一次 dumpsys 往返）：
+    # 原来这里是一次独立的 `dumpsys window | grep`，约 130ms。
     kind = "节点" if want_all else "可点控件"
     if kw:
         # 先报全量、再报命中。顺序是有意的：模型看到的第一句必须是
@@ -1785,7 +2170,7 @@ def do_ui(args: dict, ctx: dict) -> dict:
             # 于是「滑一屏再用同一个 filter」这种最正常的重试，第三次根本执行不了。
             # 自绘的卡片 / 地图 / 图片在控件树里可能只是一块没有文字的空白区域，
             # 按 label/id 永远匹配不到，那也不该算失败。
-            lines = [head,
+            lines = [head] + extra + [
                      "**控件树是好的**（上面那句里的全量就是证据），只是没有节点"
                      "匹配「%s」。这不等于「它不在界面上」，常见三种原因：" % kw,
                      "  ① 目标还没滚进可见区 —— 先滑一下再看："
@@ -1806,8 +2191,9 @@ def do_ui(args: dict, ctx: dict) -> dict:
                              "device": dev, "nodes": raw_nodes[:limit]}}
         layers = _window_layers(args)
         return {"ok": False, "summary": "没有可点控件",
-                "content": ("%s\n这个界面没有暴露可点控件"
-                            "（多半是自绘界面 / 动画进行中 / 全屏渲染）。\n" % head)
+                "content": ("%s\n%s这个界面没有暴露可点控件"
+                            "（多半是自绘界面 / 动画进行中 / 全屏渲染）。\n"
+                            % (head, "".join(x + "\n" for x in extra)))
                            + ("正在渲染的窗口：\n"
                               + "\n".join("  " + s for s in layers) + "\n"
                               if layers else "")
@@ -1815,10 +2201,14 @@ def do_ui(args: dict, ctx: dict) -> dict:
                              "（含容器和 SurfaceView）；它也是空的，"
                              "才用 screen_shot + image 看画面。",
                 "data": {"total": 0, "layers": layers}}
-    lines = [head]
+    lines = [head] + extra
     lines.extend(_render_nodes(nodes, limit, want_all))
+    # 这里**不提** `shell command="input tap"`：那条路每条都重连一次 adb、
+    # 比 tap 的 scrcpy control socket 慢约 900 倍，而且它就在 shell 旁路
+    # 守卫的拦截名单里（见本文件工具描述「手工劣化版」那段）。
+    # 写在表尾等于把模型往慢路径上推 —— 上一版真出过这个副作用。
     lines.append("点第 N 个：adb action=tap x=<center.x> y=<center.y>"
-                 "（或 adb action=shell command=\"input tap X Y\"）")
+                 "（坐标直接用上面的 center，别从截图上目测）")
     # 对话框会把底下那个界面整个挡在 dump 外面：这时候"控件只有三四个"
     # 不代表桌面/列表是空的，而是被盖住了（实测把 CarPlay 配对弹窗当成
     # "桌面没有 navi 卡片"，转头去查 launcher 进程）。
@@ -1920,29 +2310,750 @@ def _num(raw, default=0):
         return default
 
 
-def do_tap(args: dict, ctx: dict) -> dict:
-    """点一下（或长按）。坐标取自 adb action=ui 的 center。"""
-    x, y = _num(args.get("x"), -1), _num(args.get("y"), -1)
-    if x < 0 or y < 0:
-        return {"ok": False, "summary": "缺坐标",
-                "content": "需要 x / y 两个参数（设备像素，取 adb action=ui 里的 center）。"}
-    hold = _num(args.get("hold"), 0)
+# ---------------------------------------------------------------------------
+# 点击注入方式：sendevent 快路径
+# ---------------------------------------------------------------------------
+# 实测同一台机器：`adb shell echo` 48ms，`adb shell input tap` 931ms。
+# 差的 880ms 不是 adb 往返，而是 `input` 每次 exec app_process 冷启动一个 JVM
+# （详见 _inject.py 开头）。所以换传输层没用，只有换注入手段。
+# sendevent 是原生小程序，直接写 /dev/input/eventN，整条点击合成一条
+# shell 命令发过去 —— 但要能写设备节点。探不过就**永久回落** input。
+#: 每台设备只探一次：{key: {"node": 节点或 None, "why": 为什么不能用}}
+_INJECT = {}
+
+
+def _inject_key(args: dict) -> str:
+    return str(args.get("serial") or "").strip() or "_default"
+
+
+def _probe_dev(args: dict) -> dict:
+    """真正跑一趟探测（两次 adb 往返），**不**读缓存、也不动 adb root。
+
+    三件事怎么问清：
+      · 哪个节点是触摸屏 —— `getevent -pl`，顺手用 echo 把 abi 一起打出来
+        （一次往返拿两样，省掉单独一条 getprop）
+      · input_event 多宽 —— `getprop ro.product.cpu.abilist`
+      · 能不能零 fork 写节点 —— **写 0 字节试权限**（`print -n '' >> 节点`）。
+        空串不产生任何事件，所以判失败时也不会在屏幕上"点出一个空点"；
+        旧实现拿一次真实点击当探针，Enforcing 的机器上那一下就白点了。
+        同一条命令里顺手确认 `print` 是 shell 内建 —— 外部的 print 每次
+        都要 fork，零 fork 就无从谈起。
+    """
+    # 输出在**设备侧**先按解析器真正会读的四种行过滤：`add device` /
+    # `name:` / `ABS_MT_*` / 含 BTN_TOUCH 的 KEY 行。其余设备的事件码一律
+    # 丢掉 —— 车机上 `getevent -pl` 动辄几 KB（主屏 + 副屏 + 一堆按键
+    # 子设备），全拉回来只会让这条命令更接近输出上限，而解析器一个字节
+    # 都用不上。过滤是无损的：`parse_getevent` 只认这四类行。
+    ok, out, err = _adb(
+        [*_pre(args), "shell",
+         "getevent -pl 2>/dev/null"
+         " | grep -E 'add device|name:|ABS_MT_|BTN_TOUCH'"
+         "; echo __ABI__; getprop ro.product.cpu.abilist"], 25)
+    if not ok:
+        return {"node": None,
+                "why": "getevent -pl 跑不通：%s"
+                       % (((err or out or "").strip()[:120]) or "无输出")}
+    body, _, abi_txt = str(out or "").partition("__ABI__")
+    node, why = _inject.pick_touch_device(_inject.parse_getevent(body))
+    abi = (abi_txt or "").strip().splitlines()
+    abi = abi[0].strip() if abi else ""
+    hit = {"node": node, "why": why, "abi": abi,
+           "size": _inject.event_size(abi)}
+    if node:
+        # 判内建必须看 `type` 的输出：`command -v print` 对内建同样返回
+        # "print" + rc=0（mksh 实测），拿它当判据会把每台 Android 都误判成
+        # "外挂 print" 然后永久回落 input —— 白改。
+        chk = ("if type print 2>/dev/null | grep -q builtin;"
+               " then echo PRINT=builtin; else echo PRINT=ext; fi ; "
+               "if print -n '' >> %s 2>/dev/null; then echo W=ok;"
+               " else echo W=deny; fi" % node["dev"])
+        _ok, out2, err2 = _adb([*_pre(args), "shell", chk], 15)
+        txt = str(out2 or "")
+        if "W=ok" not in txt:
+            hit["node"] = None
+            # denied=1 只是「**权限**不够」，不是「找不到触摸节点」也不是
+            # 「print 不是内建」—— 只有这一种可能靠 `adb root` 救回来，
+            # 所以后面只对 denied 才去试 / 去提示。
+            hit["denied"] = True
+            hit["why"] = ("设备节点 %s 不可写（%s），只能走 input"
+                          % (node["dev"],
+                             ((err2 or "").strip()[:80]
+                              or "没有 root / SELinux 不放行")))
+        elif "PRINT=ext" in txt:
+            hit["node"] = None
+            hit["why"] = ("这台设备的 sh 没有内建 print（写节点得 fork 外部"
+                          "命令，省不掉时间），只能走 input")
+    return hit
+
+
+def _adb_try_root(args: dict) -> str:
+    """替用户 `adb root` 一次，成功返回空串、失败返回原因。
+
+    **默认不调**（只有 agent_config.json 里显式写了 `"adb_auto_root": true`
+    才走到这里）：`adb root` 会重启 adbd、把 shell 从 u:r:shell:s0 换到
+    u:r:su:s0 —— 改的是**设备状态**，不只是本工具的设置。用完之后要复原得
+    自己 `adb unroot`，所以这不该由工具擅自决定。
+
+    成功之后必须**等 adbd 回来**再返回：adbd 一重启，紧接着发的探测命令会
+    撞上 "device offline"，探针就会误判成「节点还是写不了」。
+    """
+    ok, out, err = _adb([*_pre(args), "root"], 25)
+    txt = ((out or "") + " " + (err or "")).strip()
+    if not ok or "cannot run as root" in txt or "adbd cannot" in txt:
+        return txt[:120] or "adb root 失败"
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        ok2, out2, _ = _adb([*_pre(args), "shell", "echo ok"], 5)
+        if ok2 and "ok" in (out2 or ""):
+            return ""
+        time.sleep(0.4)
+    return "adb root 之后设备一直没回来（adb devices 看看是不是 offline）"
+
+
+def _debuggable_hint(args: dict, why: str) -> str:
+    """节点写不了时，把「这台机器还有没有救」说清楚。
+
+    为什么值得多一次 getprop：只回一句「只能走 input」的话，用户看到
+    900ms 就以为是天花板 —— 而 Android 上这一条命令能把同一次点击降到
+    50ms。不说清楚，等于把唯一的解法藏起来。
+
+    只有 `ro.debuggable=1`（userdebug/eng）的 build 才允许 `adb root`，
+    所以查不到 / 不是 1 就原样返回，不瞎给建议。
+    """
+    try:
+        ok, out, _ = _adb([*_pre(args), "shell", "getprop ro.debuggable"], 15)
+    except Exception:      # noqa: BLE001
+        return why
+    if ok and (out or "").strip() == "1":
+        return (why + "；不过这台 ro.debuggable=1：`adb root` 之后同一次点击"
+                "从约 930ms 降到约 50ms（会重启 adbd，点完可以 adb unroot 复原；"
+                "嫌麻烦就把 agent_config.json 的 adb_auto_root 设成 true，"
+                "本工具会自己来）")
+    return why
+
+
+def _inject_probe(args: dict) -> dict:
+    """探一次「触摸节点 / ABI / 能不能零 fork 写节点」，按设备缓存。
+
+    为什么必须缓存：探测是两次 adb 往返（约 230ms）。点按是热路径
+    （一次操作连点十几下很常见），每下都探一次等于把省下的 800ms 还回去。
+
+    `adb root` 只在**两种**情况下发生：配置里开了 adb_auto_root，或者用户
+    自己已经 root 过（那探针本来就过了）。否则只把「有这条路」写进 why。
+    """
+    key = _inject_key(args)
+    hit = _INJECT.get(key)
+    if hit is not None:
+        return hit
+    hit = _probe_dev(args)
+    if hit.get("denied"):
+        note = ""
+        if _cfg_flag("adb_auto_root"):
+            bad = _adb_try_root(args)
+            if not bad:
+                again = _probe_dev(args)
+                if again.get("node"):
+                    again["why"] = ("已按 agent_config 的 adb_auto_root 替你"
+                                    " adb root，快路径可用")
+                    _INJECT[key] = again
+                    return again
+                note = "（已经 adb root，但节点仍然写不了）"
+            else:
+                note = ("（adb_auto_root 开着，但 adb root 没成功：%s）" % bad)
+        hit["why"] = _debuggable_hint(args, hit.get("why") or "") + note
+    _INJECT[key] = hit
+    return hit
+
+
+def _sendevent_taps(args: dict, points, hold: int):
+    """走一次零 fork 注入，**一串坐标合成一条命令**。返回 (ok, out, err, cmd)。
+
+    不该走这条路时返回 None。三种情况：没有唯一触摸节点 / 读不到分辨率 /
+    节点写不了或 print 不是内建 —— 三种都在 `_inject_probe` 里就断定了
+    （探针写 0 字节，不产生事件），这里不再拿真实点击试错。
+
+    为什么批量走同一条命令：点与点之间必须留 ~60ms（实测不留会被吞键），
+    而每点单独发一次 adb 就多付一次 48ms 往返 + 一次调度。11 个数字键
+    合成一条，时间花在「点间等待」上而不是「往返」上。
+
+    权限错的兜底保留：探针过得去、真写 payload 却仍报权限错的情况虽然罕见
+    （SELinux 策略会按写入长度/次数放行），但一旦发生就是"点了没反应"，
+    所以见到权限错照样记账永久回落，调用方紧接着用 input 重发这一次。
+    """
+    p = _inject_probe(args)
+    node = p.get("node")
+    if not node:
+        return None
+    m = re.match(r"(\d+)x(\d+)", _wm_size(args) or "")
+    if not m:
+        return None
+    cmd = _inject.seq_tap_cmd(node, points, int(m.group(1)), int(m.group(2)),
+                              hold_ms=hold, size=int(p.get("size") or 24))
+    ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
+    if not ok and _inject.is_perm_error((out or "") + " " + (err or "")):
+        _INJECT[_inject_key(args)] = {
+            "node": None,
+            "why": "设备节点 %s 不可写，没有 root，改用 input"
+                   % node["dev"]}
+        return None
+    return ok, out, err, cmd
+
+
+def _sendevent_tap(args: dict, x: int, y: int, hold: int):
+    """单点版（老签名）—— 内部就是 `_sendevent_taps` 一个点。
+
+    保留它是因为它是对外的一层约定：签名一变，所有调用处都得跟着动，
+    而这里没有任何新东西可给单点加。
+    """
+    return _sendevent_taps(args, [(x, y)], hold)
+
+
+def _sendevent_swipe(args: dict, x1: int, y1: int, x2: int, y2: int, dur: int):
+    """滑动也走零 fork。返回 (ok, out, err, cmd)；不该走这条路时返回 None。
+
+    为什么值得：`input swipe` 要付一次 JVM 冷启动（约 900ms）+ 滑块时长。
+    这里按下 → 8 帧移动 → 抬起，只有 8 次 sleep 要 fork，实测整条
+    740ms（input swipe 同一段 1330ms）。手感也更接近真手指：位置是有
+    间隔地一点点挪过去，而不是"起点跳到终点"。
+    """
+    p = _inject_probe(args)
+    node = p.get("node")
+    if not node:
+        return None
+    m = re.match(r"(\d+)x(\d+)", _wm_size(args) or "")
+    if not m:
+        return None
+    cmd = _inject.swipe_cmd(node, x1, y1, x2, y2,
+                            int(m.group(1)), int(m.group(2)), dur,
+                            size=int(p.get("size") or 24))
+    ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
+    if not ok and _inject.is_perm_error((out or "") + " " + (err or "")):
+        _INJECT[_inject_key(args)] = {
+            "node": None,
+            "why": "设备节点 %s 不可写，没有 root，改用 input" % node["dev"]}
+        return None
+    return ok, out, err, cmd
+
+
+# ---------------------------------------------------------------------------
+# 点击注入方式（第 1 层）：scrcpy-server 常驻 + control socket
+# ---------------------------------------------------------------------------
+# 三层顺序：control socket（约 1ms）→ print 零 fork（约 52ms，一次 adb 往返）
+# → input（约 900ms，每次冷启动 JVM）。三层的成本与原理分别写在
+# _scrserver.py / _inject.py 的文件头里。
+#
+# 这一层为什么要常驻：socket 本身几乎不要钱（写 64 字节 0.2ms），贵的是
+# **建连一次**（推 jar + 起 app_process + 等服务端 accept，实测 2~3 秒）。
+# 所以按设备缓存一条长连接，点按热路径上只剩一次 sendall。
+#: 每台设备一条：{serial: {sock, proc, port, scid, jar, ver, log, t}}
+_SCR = {}
+#: 建不起来的原因 + 时间戳：{serial: (t, why)}。带 TTL 是为了「插上设备
+#: 之前先点了一次」这种时序問題不至于把这台设备永久判死 —— 过一会儿再试。
+_SCR_DEAD = {}
+#: 最近一次连接中断的原因（只为把回落理由写在返回里，不进判定）
+_SCR_LAST = {}
+_SCR_LOCK = threading.Lock()
+#: 建不起来之后多久再试一次（秒）
+_SCR_RETRY = 300
+#: 点与点之间的间隔。和 print 路同一个值：不留空会被吞键（实测）。
+_SCR_GAP = 60
+#: Windows 下别弹黑框（adb shell 会开一个控制台窗口）
+_NO_WIN = 0x08000000 if os.name == "nt" else 0
+
+
+def _scr_key(args: dict) -> str:
+    return str(args.get("serial") or "").strip() or "_default"
+
+
+def _scr_dead(args: dict, why: str) -> None:
+    """记下「这台设备这一层用不了」，并带上时间戳（过 _SCR_RETRY 秒再试）。"""
+    _SCR_DEAD[_scr_key(args)] = (time.time(), str(why or "未知原因"))
+    _SCR_LAST[_scr_key(args)] = str(why or "未知原因")
+
+
+def _scr_why(args: dict) -> str:
+    """这一层现在为什么没在用（给回落提示用，没原因就返回空串）。"""
+    hit = _SCR_DEAD.get(_scr_key(args))
+    if hit and time.time() - hit[0] < _SCR_RETRY:
+        return hit[1]
+    return _SCR_LAST.get(_scr_key(args)) or ""
+
+
+def _scr_live(args: dict) -> bool:
+    """这台设备的常驻连接还活着吗（纯内存判断，不碰 adb）。
+
+    用来跳过 `_require_device`：那条 `adb devices` 要新起一个 adb.exe，
+    实测 29ms —— 比一次 socket 注入本身（0.2ms）贵两个数量级。连接活着
+    就说明设备在线、服务端在跑，没必要再问一遍。
+    """
+    st = _SCR.get(_scr_key(args))
+    return bool(st) and st.get("sock") is not None \
+        and st["proc"].poll() is None
+
+
+def _scr_reap(args: dict, scid: int) -> None:
+    """建连之前把「同一个 scid 的旧现场」清掉。
+
+    为什么必须有这一步：本服务被强杀时（start.bat 重启、任务管理器结束），
+    设备上的 server 进程和 `adb forward` 都不会自己消失。下次重建时
+    - 旧 server 还占着 `scrcpy_<scid>` 这个 abstract socket，新 server
+      bind 直接 EADDRINUSE 崩掉，而我们只会看到「连上了立刻 EOF」；
+    - forward 条目越攒越多（实测两轮测试就留下两条），端口永远不回收。
+    scid 是按设备唯一派生的，只清自己的，不会碰到用户手动开的投屏。
+    """
+    name = "localabstract:" + _scrserver.socket_name(scid)
+    try:
+        ok, out, _e = _adb(["forward", "--list"], 10)
+    except Exception:          # noqa: BLE001
+        ok, out = False, ""
+    for line in str(out or "").splitlines():
+        if name not in line:
+            continue
+        m = re.search(r"tcp:(\d+)", line)
+        if not m:
+            continue
+        try:
+            _adb([*_pre(args), "forward", "--remove", "tcp:%s" % m.group(1)], 10)
+        except Exception:      # noqa: BLE001
+            pass
+    try:
+        _adb([*_pre(args), "shell", _scrserver.kill_cmd(scid)], 10)
+    except Exception:          # noqa: BLE001
+        pass
+    # 给 pkill 一点时间让 socket 真正释放：紧接着就起新 server 的话，
+    # 偶尔还会撞上上一轮还没退干净的进程。
+    time.sleep(0.25)
+
+
+def _scr_jar(args: dict) -> str:
+    """找 scrcpy-server 这个 jar：配置优先，其次 scrcpy 安装目录旁边。
+
+    为什么允许配置：这个文件不叫 `scrcpy.exe`，很多人是从解压目录里单独
+    拷出来用的，PATH 上根本不会有它；而 `scrcpy.exe` 在 PATH 上时，jar
+    一定和它在同一个目录（发行包就是这么打的）—— 所以「按 scrcpy 的位置
+    推一下」能覆盖绝大多数情况，剩下的用 `scrcpy_server` 兜。
+    """
+    p = str(_cfg_get("scrcpy_server", "") or "").strip()
+    if p and os.path.isfile(p):
+        return p
+    binp = str(args.get("scrcpy_path") or _cfg_get("scrcpy_path", "") or "")
+    base = os.path.dirname(_scrcpy.resolve_bin(
+        binp, dir_hint=_cfg_get("scrcpy_dir", "")).get("bin") or "")
+    if not base:
+        return ""
+    for name in ("scrcpy-server", "scrcpy-server.jar"):
+        cand = os.path.join(base, name)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _scr_teardown(args: dict, st: dict) -> None:
+    """拆掉一条常驻连接：关 socket、杀进程、撤 forward。
+
+    forward 必须撤：它是 adb server 的**全局**状态，留着不会自己消失，
+    攒多了 `adb forward --list` 一屏都是死端口，而且下次同 scid 再建会
+    报 "cannot rebind"。
+    """
+    sock = (st or {}).get("sock")
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    proc = (st or {}).get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    port = (st or {}).get("port")
+    if port:
+        try:
+            _adb([*_pre(args), "forward", "--remove", "tcp:%d" % port], 10)
+        except Exception:      # noqa: BLE001
+            pass
+    scid = (st or {}).get("scid")
+    if scid is not None:
+        try:
+            _adb([*_pre(args), "shell", _scrserver.kill_cmd(scid)], 10)
+        except Exception:      # noqa: BLE001
+            pass
+
+
+def _scr_drop(args: dict, why: str = "") -> None:
+    """丢掉这台设备的连接（下次调用会重建）。why 只用于回落提示。"""
+    key = _scr_key(args)
+    st = _SCR.pop(key, None)
+    if st is not None:
+        _scr_teardown(args, st)
+    if why:
+        _SCR_LAST[key] = why
+
+
+def _scr_build(args: dict):
+    """真正建一条常驻连接。成功返回状态字典，失败返回 None（已记原因）。
+
+    步骤里每一步失败的后果都不一样，所以错误信息必须带上是哪一步 ——
+    实测踩过的坑：版本号填错时 `adb forward` **照样成功**，客户端只是
+    拿到一个立刻 EOF 的空连接，不把 server 自己的日志接出来根本不知道
+    是版本对不上（见 _scrserver.py 文件头第 1 条）。
+    """
+    jar = _scr_jar(args)
+    if not jar:
+        _scr_dead(args, "本机没找到 scrcpy-server（它应该和 scrcpy.exe 一起放在"
+                        "项目根的 scrcpy/ 目录；放别处就在 agent_config.json 里"
+                        "把 scrcpy_server 配成完整路径）")
+        return None
+    ver = _scrserver.jar_version(jar)
+    if not ver:
+        _scr_dead(args, "读不出 %s 里的服务端版本号，起不了 server"
+                        "（换成官方发行包里那份 scrcpy-server 再试）"
+                  % os.path.basename(jar))
+        return None
+    key = _scr_key(args)
+    scid = _scrserver.scid_for(key)
+    remote = "/data/local/tmp/wa-scrcpy-%s.jar" % ver
+
+    # 先清旧现场（上一轮进程被强杀时留下的 server / forward），见 _scr_reap
+    _scr_reap(args, scid)
+
+    # 已经推过同样大小的就不重推：733KB 虽小，但每次重建都推一遍要在
+    # 点按流程里平白多等 1 秒多。大小不同说明换了版本，必须重推。
+    size = os.path.getsize(jar)
+    ok, out, _err = _adb([*_pre(args), "shell",
+                          "stat -c %%s %s 2>/dev/null" % remote], 15)
+    if not ok or str(out or "").strip() != str(size):
+        ok, out, err = _adb([*_pre(args), "push", jar, remote], 120)
+        if not ok:
+            _scr_dead(args, "推 scrcpy-server 到设备失败：%s"
+                      % (((err or out or "").strip()[:150]) or "无输出"))
+            return None
+
+    # tcp:0 = 让 adb 自己挑一个空闲端口（省掉「先探测空闲端口再 bind」的
+    # 竞态），它会把选中的端口号打出来。
+    ok, out, err = _adb([*_pre(args), "forward", "tcp:0",
+                         "localabstract:" + _scrserver.socket_name(scid)], 20)
+    m = re.search(r"\d+", str(out or ""))
+    if not ok or not m:
+        _scr_dead(args, "adb forward 失败：%s"
+                  % (((err or out or "").strip()[:150]) or "无输出"))
+        return None
+    port = int(m.group(0))
+
+    log = []
+    proc = subprocess.Popen(
+        [_runner().adb, *_pre(args), "shell",
+         _scrserver.server_cmd(remote, ver, scid)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, creationflags=_NO_WIN)
+
+    def _pump():
+        # 服务端日志必须接住：它在设备上跑，出错只体现在这几行里
+        # （版本不匹配、SELinux、jar 损坏）。不接住就只剩「点了没反应」。
+        try:
+            for line in iter(proc.stdout.readline, b""):
+                log.append(line.decode("utf-8", "replace").rstrip())
+                del log[:-_SCR_LOG_MAX]
+        except Exception:      # noqa: BLE001
+            pass
+
+    threading.Thread(target=_pump, daemon=True).start()
+
+    st = {"sock": None, "proc": proc, "port": port, "scid": scid,
+          "jar": remote, "ver": ver, "log": log, "t": time.time()}
+    deadline = time.time() + 15
+    last = ""
+    sock = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            last = "server 启动后立刻退出：%s" % (" / ".join(log[-3:])
+                                                 or "无输出")
+            break
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            sock.settimeout(3.0)
+            meta = b""
+            while len(meta) < _scrserver.META_LEN:
+                chunk = sock.recv(_scrserver.META_LEN - len(meta))
+                if not chunk:
+                    break
+                meta += chunk
+            if len(meta) < _scrserver.META_LEN:
+                # 连上了却立刻 EOF：server 崩了或者 forward 指到了一个
+                # 不存在的 abstract socket。不能把这种当成功。
+                raise OSError("control socket 立刻断开（只读到 %d/%d 字节）"
+                              % (len(meta), _scrserver.META_LEN))
+            st["dev"] = _scrserver.parse_meta(meta)
+            st["sock"] = sock
+            return st
+        except OSError as exc:
+            last = str(exc)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            sock = None
+            time.sleep(0.2)
+
+    _scr_teardown(args, st)
+    _scr_dead(args, "建不起 control socket：%s%s"
+              % (last, ("（" + " / ".join(log[-2:]) + "）") if log else ""))
+    return None
+
+
+#: 服务端日志留几行（够定位，又不至于把内存拖大）
+_SCR_LOG_MAX = 20
+
+
+def _scr_ensure(args: dict):
+    """拿到这台设备的常驻连接，必要时建一次。返回状态字典或 None。"""
+    key = _scr_key(args)
+    st = _SCR.get(key)
+    if st is not None:
+        if st["proc"].poll() is None and st.get("sock") is not None:
+            return st
+        _scr_drop(args, "常驻 server 已经退出（客户端断开后它会自己退）")
+    hit = _SCR_DEAD.get(key)
+    if hit and time.time() - hit[0] < _SCR_RETRY:
+        return None
+    with _SCR_LOCK:
+        st = _SCR.get(key)
+        if st is not None and st["proc"].poll() is None:
+            return st
+        hit = _SCR_DEAD.get(key)
+        if hit and time.time() - hit[0] < _SCR_RETRY:
+            return None
+        if hit:
+            _SCR_DEAD.pop(key, None)
+        # 配置开关只在这里读一次（读一次文件约 0.5ms，但这是点按热路径，
+        # 每点都读一次毫无必要）。关掉之后会和其它失败一样进 _SCR_DEAD，
+        # 由 TTL 管着重试，不是每次点按都来读一遍盘。
+        if _cfg_get("adb_scrcpy_inject", True) is False:
+            _scr_dead(args, "配置里 adb_scrcpy_inject=false，这一层关掉了")
+            return None
+        try:
+            st = _scr_build(args)
+        except Exception as exc:      # noqa: BLE001
+            _scr_dead(args, "建 control socket 时出错：%s: %s"
+                      % (type(exc).__name__, exc))
+            return None
+        if st is None:
+            return None
+        _SCR[key] = st
+        return st
+
+
+def _scr_tap(args: dict, points, hold: int):
+    """第 1 层注入：往常驻 socket 写 control 消息。
+
+    返回 `(说明, 注入方式)`；这一层不可用返回 None（调用方继续往下回落，
+    **不在这里重试**：重建一次要 2~3 秒，来不及救这一次点按，而且下一次
+    调用本来就会重建）。
+
+    一个点就是一次 sendall（DOWN+UP 合成 64 字节）。多点之间还是留 60ms，
+    但那是**本地 sleep**，不 fork 任何东西 —— 所以 11 位号码的耗时从
+    print 路的约 1 秒降到约 0.7 秒，而且是"每点多等 60ms"这个物理下限，
+    再压就吞键。
+    """
+    st = _scr_ensure(args)
+    if st is None:
+        return None
+    m = re.match(r"(\d+)x(\d+)", _wm_size(args) or "")
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    sock = st["sock"]
+    try:
+        for i, (x, y) in enumerate(points):
+            if hold > 0:
+                sock.sendall(_scrserver.touch_msg(
+                    _scrserver.ACTION_DOWN, x, y, w, h))
+                time.sleep(max(hold, 200) / 1000.0)
+                sock.sendall(_scrserver.touch_msg(
+                    _scrserver.ACTION_UP, x, y, w, h))
+            else:
+                sock.sendall(_scrserver.tap_payload(x, y, w, h))
+            if i != len(points) - 1:
+                time.sleep(_SCR_GAP / 1000.0)
+    except OSError as exc:
+        _scr_drop(args, "control socket 写失败：%s" % exc)
+        return None
+    head = ("INJECT_TOUCH %s" % " ".join("(%d,%d)" % p for p in points))
+    if len(points) > 1:
+        head = "%s ×%d" % (head[:60], len(points))
+    how = ("scrcpy control socket（一次点击约 1ms = 写 64 字节，"
+           "常驻转发端口，不新起任何进程）"
+           if len(points) == 1 else
+           "scrcpy control socket（%d 个点各 64 字节，点间 60ms 是"
+           "本地 sleep，不 fork）" % len(points))
+    return head + "（64 字节/点）", how
+
+
+def _scr_swipe(args: dict, x1: int, y1: int, x2: int, y2: int, dur: int):
+    """第 1 层滑动：按下 → 若干帧 MOVE → 抬起。返回 (说明, 注入方式) 或 None。
+
+    整条滑动的耗时就是 `dur` 本身（print 路是 740ms 起，因为 8 次 sleep
+    各要 fork 一个 /system/bin/sleep；`input swipe` 更贵，得多付一次 JVM
+    冷启动）。手感也更像真手指：位置一格一格挪过去。
+    """
+    st = _scr_ensure(args)
+    if st is None:
+        return None
+    m = re.match(r"(\d+)x(\d+)", _wm_size(args) or "")
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    frames = _scrserver.swipe_frames(x1, y1, x2, y2, w, h, dur)
+    sock = st["sock"]
+    try:
+        for wait, payload in frames:
+            sock.sendall(payload)
+            if wait:
+                time.sleep(wait)
+    except OSError as exc:
+        _scr_drop(args, "control socket 写失败：%s" % exc)
+        return None
+    return ("INJECT_TOUCH (%d,%d)→(%d,%d) %d 帧"
+            % (x1, y1, x2, y2, len(frames)),
+            "注入方式：scrcpy control socket（整条约 %dms = 滑动时长本身，"
+            "帧间是本地 sleep）" % max(120, dur))
+
+
+#: 一次最多点多少个点。不是防手滑，是防**命令行超长**：每个点在 mksh 里
+#: 转义后约 870 个字符（216 字节 × 4），Windows 的 CreateProcess 命令行
+#: 上限 32KB —— 24 点约 21KB，留足余量。键盘最多 15 个键，正常场景用不满。
+_MAX_TAPS = 24
+
+
+def _input_one(pt, hold: int) -> str:
+    """回落路径（走 `input`）的单点命令。"""
+    x, y = pt
     if hold > 0:
         # 长按就是原地点住：input swipe 同坐标 + 时长，比 input tap 可靠
-        cmd = "input swipe %d %d %d %d %d" % (x, y, x, y, max(hold, 200))
-        what = "长按 %dms" % max(hold, 200)
+        return "input swipe %d %d %d %d %d" % (x, y, x, y, max(hold, 200))
+    return "input tap %d %d" % (x, y)
+
+
+def _tap_points(args: dict):
+    """(points, 错误说明)。多点是 `points` 首选，`x`/`y` 也兼容逗号写法。
+
+    `points` 为什么是新的字符串参数、而不是让 `x` 收逗号串：工具表里 `x`
+    声明的是 `integer`，改成 string 有被上游参数校验直接拒掉的风险 ——
+    那种失败连函数都进不来，提示还看不出是参数类型问题。新加一个 string
+    参数的代价是 0。
+    """
+    raw = str(args.get("points") or "").strip()
+    if raw:
+        pts = []
+        for chunk in re.split(r"[;\s|]+", raw):
+            chunk = chunk.strip().strip("([").rstrip(")]")
+            if not chunk:
+                continue
+            m = re.match(r"^(-?\d+)\s*,\s*(-?\d+)$", chunk)
+            if not m:
+                return None, ("points 里有一段读不出坐标：%r。格式是 "
+                              "\"x,y x,y ...\"（空格或分号分隔）" % chunk)
+            pts.append((int(m.group(1)), int(m.group(2))))
+        if not pts:
+            return None, "points 给了但是空的"
+        if len(pts) > _MAX_TAPS:
+            return None, ("一次最多 %d 个点（再多命令行会超长），收到 %d 个"
+                          % (_MAX_TAPS, len(pts)))
+        return pts, ""
+    xs = str(args.get("x") if args.get("x") is not None else "")
+    ys = str(args.get("y") if args.get("y") is not None else "")
+    if "," in xs or "," in ys:
+        ax = [int(v) for v in re.findall(r"-?\d+", xs)]
+        ay = [int(v) for v in re.findall(r"-?\d+", ys)]
+        if len(ax) != len(ay):
+            return None, ("x 给了 %d 个坐标、y 给了 %d 个，数量必须一致"
+                          % (len(ax), len(ay)))
+        if not ax:
+            return None, "x / y 里没有读得出来的坐标"
+        if len(ax) > _MAX_TAPS:
+            return None, "一次最多 %d 个点，收到 %d 个" % (_MAX_TAPS, len(ax))
+        return list(zip(ax, ay)), ""
+    x, y = _num(args.get("x"), -1), _num(args.get("y"), -1)
+    # (0,0) 也算"没给"：工具表要求每个参数都传，用不上时只能填 0，而 (0,0)
+    # 是屏幕左上角 —— 真按它点一下就是"什么都没发生"，还会被读成"点了但没反应"。
+    if x < 0 or y < 0 or (x == 0 and y == 0):
+        return None, ("需要 x / y（设备像素，取 adb action=ui 里的 center），"
+                      "或 points=\"x,y x,y ...\" 一次点一串")
+    return [(x, y)], ""
+
+
+def do_tap(args: dict, ctx: dict) -> dict:
+    """点一下（或长按，或一次点一串）。坐标取自 adb action=ui 的 center。
+
+    三层注入，从上往下试（成本见各层文件头）：
+      ① scrcpy control socket —— 写 64 字节，约 1ms
+      ② print 零 fork 写设备节点 —— 一次 adb 往返，约 50ms
+      ③ input —— 每次冷启动 JVM，约 900ms
+    多点一律**在本地串起来**发：点间 60ms 是必须的（不留空会被吞键），
+    但那是本地 sleep，不再为每个点付一次 adb 往返。
+    """
+    points, bad = _tap_points(args)
+    if not points:
+        return {"ok": False, "summary": "缺坐标", "content": bad}
+    hold = _num(args.get("hold"), 0)
+    many = len(points) > 1
+
+    hit = _scr_tap(args, points, hold)
+    if hit is not None:
+        cmd, how = hit
+        ok, out, err = True, "", ""
     else:
-        cmd = "input tap %d %d" % (x, y)
-        what = "点击"
-    ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
-    body = "%s (%d,%d)：%s" % (what, x, y, cmd)
+        fast = _sendevent_taps(args, points, hold)
+        if fast is not None:
+            ok, out, err, cmd = fast
+            how = ("print 零 fork（%d 个点一条命令，点间各 fork 一次 sleep，"
+                   "约 %.1fs + 一次 adb 往返）"
+                   % (len(points), len(points) * 0.09)
+                   if many else
+                   "print 零 fork（一次点击约 50ms，等于一次 echo 往返）")
+            why_sc = _scr_why(args)
+            if why_sc:
+                how += "；没走 control socket：%s" % why_sc
+        else:
+            # 回落也别逐点各发一次 adb：串成一条命令，代价是每点一次 JVM
+            # 冷启动（约 900ms），但往返只付一次。
+            cmds = [_input_one(p, hold) for p in points]
+            cmd = " ; sleep 0.06 ; ".join(cmds) if many else cmds[0]
+            ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
+            why = (_inject_probe(args).get("why") or "").strip()
+            if many:
+                how = ("input（%d 个点，每点一次 JVM 冷启动约 900ms，但只付"
+                       "一次 adb 往返%s）"
+                       % (len(points), ("；快路径不可用：" + why)
+                          if why else ""))
+            else:
+                how = "input（每次约 900ms%s）" % (("；快路径不可用：" + why)
+                                                  if why else "")
+
+    what = ("长按 %dms" % max(hold, 200)) if hold > 0 else "点击"
+    coord = " ".join("(%d,%d)" % p for p in points)
+    # 整串 payload 转义后有几 KB，原样回灌会把返回体撑爆：截断，但把长度说清。
+    shown = cmd if len(cmd) <= 400 else "%s …（共 %d 字符）" % (cmd[:400], len(cmd))
+    body = "%s %s：%s\n注入方式：%s" % (what, coord, shown, how)
     if not ok:
         return {"ok": False, "summary": "点按失败",
                 "content": body + "\n失败：" + ((err or out or "").strip()[:300])}
-    return {"ok": True, "summary": "%s (%d,%d)" % (what, x, y),
-            "content": body + "\n下一步：adb action=ui 再 dump 一次，确认控件真的变了"
-                              "（没变就换坐标，别原地重复点同一处）",
-            "data": {"x": x, "y": y, "hold": hold, "cmd": cmd}}
+    return {"ok": True,
+            "summary": ("%s %d 个点" % (what, len(points))) if many
+                       else ("%s (%d,%d)" % (what, points[0][0], points[0][1])),
+            "content": body + "\n下一步：**只有还需要新坐标时才 ui**（换界面、换目标）。"
+                              "别用「再 dump 一次看变了没有」验收 —— 拨号盘数字键、"
+                              "键盘、开关这类界面点完控件树**本来就不变**，"
+                              "那个判据在这里恒为「没变」，会让你原地重复点同一点。\n"
+                              "  · 验收界面跳转：ui 看前台包名 / 控件数变了没有\n"
+                              "  · 验收输入 / 状态：**再 ui 一次**，标 [显示值] 的那行就是结果"
+                              "（如 `hfp_dial_num  10000`、当前频率、开关状态）。"
+                              "只有整张表都读不到（无文本节点）才 screen_shot\n"
+                              "  · 原样重复点同一坐标，结果不会变（目标本身要双击/连点的除外）：没反应先 ui 复看落点，或换坐标 / 先滑屏",
+            "data": {"points": [list(p) for p in points], "count": len(points),
+                     "hold": hold, "cmd": shown}}
 
 
 #: 滑动方向 → (起点比例, 终点比例)。比例按屏幕宽高算。
@@ -2016,15 +3127,31 @@ def do_swipe(args: dict, ctx: dict) -> dict:
                 "up": "手指向上划（看下面内容）",
                 "down": "手指向下划（下拉 / 回顶部）"}[direction]
 
-    cmd = "input swipe %d %d %d %d %d" % (x1, y1, x2, y2, dur)
-    ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
+    hit = _scr_swipe(args, x1, y1, x2, y2, dur)
+    if hit is not None:
+        cmd, how = hit
+        ok, out, err = True, "", ""
+    else:
+        fast = _sendevent_swipe(args, x1, y1, x2, y2, dur)
+        if fast is not None:
+            ok, out, err, cmd = fast
+            how = "注入方式：print 零 fork（约 740ms，帧间 sleep 各 fork 一次）"
+            why_sc = _scr_why(args)
+            if why_sc:
+                how += "；没走 control socket：%s" % why_sc
+        else:
+            cmd = "input swipe %d %d %d %d %d" % (x1, y1, x2, y2, dur)
+            ok, out, err = _adb([*_pre(args), "shell", cmd], _timeout(args))
+            why = (_inject_probe(args).get("why") or "").strip()
+            how = "注入方式：input（约 900ms%s）" % (("；快路径不可用：" + why)
+                                                   if why else "")
     if not ok:
         return {"ok": False, "summary": "滑动失败",
                 "content": "%s 失败：%s" % (cmd, (err or out or "").strip()[:300])}
     return {"ok": True, "summary": "滑了一下",
-            "content": "%s\n%s\n下一步：adb action=ui 看内容变了没有 —— "
+            "content": "%s\n%s\n%s\n下一步：adb action=ui 看内容变了没有 —— "
                        "目标出现了就别再滑；没变说明到底了或者滑错了区域，"
-                       "换方向或换 from_x/from_y 再试一次。" % (what, cmd),
+                       "换方向或换 from_x/from_y 再试一次。" % (what, cmd, how),
             "data": {"cmd": cmd, "duration": dur,
                      "from": [x1, y1], "to": [x2, y2]}}
 
@@ -2100,6 +3227,17 @@ def do_probe_start(args: dict, ctx: dict) -> dict:
 
     extra = str(args.get("cmd") or "").strip()
     sources = str(args.get("sources") or "adb,win").strip()
+    # 采集归属：谁起的这次采集。界面上那条「采集中」横幅是**全页面共享**的
+    # （采集器是进程级单例），没有归属的话，在 B 会话看到的就是一条无主横幅
+    # —— 用户的原话是「我看不出哪个会话在采集」。
+    #
+    # 身份只能由调用方带进来：这个函数只有 args 和 ctx，HTTP 那条路（界面轮询
+    # /api/plugin/…）的 ctx 是空的，所以前端把自己的 session_id / ws / 标题
+    # 一起塞进 payload；AI 侧起采（handoff 的 capture）由 agent_actions 填。
+    owner = {"sid": str(args.get("session_id") or "").strip(),
+             "ws": str(args.get("workspace") or args.get("ws") or "").strip(),
+             "title": str(args.get("owner_title") or "").strip(),
+             "kind": str(args.get("owner_kind") or "tool").strip()}
     # 设备只在采集源含 adb 时才必须有：`sources=win` 是纯电脑侧排查
     # （谁抢了前台、切窗口后设备没反应），跟 adb 一点关系都没有，
     # 这时候还要求"至少一台设备在线"就把这条路堵死了。
@@ -2113,7 +3251,7 @@ def do_probe_start(args: dict, ctx: dict) -> dict:
     except Exception:              # noqa: BLE001 —— 找不到 adb 不该阻止纯 win 采集
         adb_path = ""
     p = _timeline.start(adb_path, str(args.get("serial") or "").strip(),
-                        out, interval, secs, extra, sources)
+                        out, interval, secs, extra, sources, owner)
     time.sleep(min(1.0, interval + 0.4))     # 先采一批，别让第一眼是空的
     st = p.status()
     return {
@@ -2141,10 +3279,14 @@ def do_probe_stop(args: dict, ctx: dict) -> dict:
     if p is None:
         return {"ok": True, "summary": "没有在采集", "content": ""}
     st = p.status()
+    # 谁起的这次采集，一起回给界面 —— 点「结束采集」的那个会话可能并不是
+    # 起采集的会话（横幅是全页面共享的），分析结果落在谁的对话里要写清楚。
+    who = (st.get("owner") or {}).get("title") or ""
     return {
         "ok": True,
         "summary": "已停止采集（%d 秒，%d 条）" % (st["elapsed"], st["count"]),
         "content": ("已停止。现在可以调 timeline 拉这段时间的时间线来分析。"
+                    + ("（这次采集由「%s」发起）" % who if who else "")
                     if st["count"] else
                     "已停止，但一条都没采到 —— 设备可能没连上或 dumpsys 被禁。"),
         "data": st,
@@ -2347,6 +3489,22 @@ def _entry_brief(e: dict) -> dict:
     return out
 
 
+def _head_note(eng) -> str:
+    """告诉模型「文件头第一行有电脑/车机两个时间」，免得它拿电脑时间去搜车机日志。
+
+    这句话本身就是最常踩的坑：正文行首是**车机**时钟（实测差 8 小时），
+    模型按自己这一侧的 `date` 去 search_text 会 0 命中，然后误判「日志丢了」。
+    """
+    dev = getattr(eng, "dev_clock_text", "") or ""
+    path = getattr(eng.sink, "log_file", "") or ""
+    if not path:
+        return "（本次没有落盘，save_to_file=false）"
+    if not dev:
+        return "文件头第一行记了电脑时间（车机时间没取到）。正文行首是车机时钟。"
+    return ("文件头第一行记了「电脑时间 · 车机时间 %s（含时差）」。"
+            "正文每行行首是**车机**时钟，别拿电脑时间去搜。" % dev)
+
+
 def do_logcat_start(args: dict, ctx: dict) -> dict:
     _use_ctx(ctx)
     # 先把"没指定"解析成真实序列号再进引擎 —— 引擎按序列号复用，
@@ -2392,9 +3550,11 @@ def do_logcat_start(args: dict, ctx: dict) -> dict:
         tail = [_entry_brief(e) for e in eng.visible[-INIT_TAIL:]]
     return {"ok": True, "summary": "实时日志已启动（%s）" % eng.runner.adb,
             "content": "正在抓 %s，缓冲区 %s。\n崩溃缓冲（crash）也在内，"
-                       "所以 native 崩溃、tombstone 都能收到。"
+                       "所以 native 崩溃、tombstone 都能收到。\n"
+                       "%s"
                        % (eng.serial or "默认设备",
-                          ",".join(eng.buffers or _logcat.DEFAULT_BUFFERS)),
+                          ",".join(eng.buffers or _logcat.DEFAULT_BUFFERS),
+                          _head_note(eng)),
             "data": {"status": st, "cursor": cursor, "entries": tail}}
 
 
@@ -2948,18 +4108,39 @@ def do_logcat(args: dict, ctx: dict) -> dict:
         extra=str(args.get("extra") or "").strip())
 
     # -d：一次性 dump 完退出。要实时流得开长连接，那是另一套（原版 engine 的做法）
-    cmd = [*_pre(args), parts[0], "-d", *parts[1:]]
-    if pid:
-        cmd += ["--pid", pid]
+    #
+    # ---- 下推 `-t`：只让设备吐最近若干行 ----
+    # 实测设备侧 `logcat -d -b main,system,crash` 全量是 **101898 行 / 8.1MB**：
+    # adb 传输 721ms + 本地 split_lines/parse_line 十万行 385ms ≈ 1.1 秒，
+    # 而最后只 `kept[-want:]` 取 200 条 —— 99.8% 是白抓白解析。
+    # `-t N` 是 logcat 自己的参数（只输出最近 N 行），实测 `-t 500` 只要 109ms。
+    #
+    # 但下推不能是唯一路径：过滤条件筛的可能是**很早**的日志（崩溃过几分钟
+    # 才来看现场），裁掉就凭空消失了。所以只在「抓回的行数已经贴到 -t 上限、
+    # 而命中数还不够 want」时补一次全量 —— 语义仍是「过滤后取最近 want 条」，
+    # 那 1.1 秒只在真要老日志时才付。
+    #
+    # 为什么 -t 给 want*50（下限 2000、上限 20000）而不是 want 本身：
+    # 本地还要按级别/tag/正文过滤，2000 行里常常只剩几条；给 50 倍是留够
+    # 「同一 tag 夹在一堆无关日志中间」的余量。5000 条以上不下推 —— 那时候
+    # 全量的 8MB 本来就要能装下，-t 省不了什么还多一层截断风险。
+    extra = str(args.get("extra") or "").strip()
+    tail_n = 0
+    if want < 5000 and not re.search(r"(?:^|\s)-[tT](?:\s|$)", extra):
+        tail_n = min(max(want * 50, 2000), 20000)
 
-    ok, out, err = _adb(cmd, max(_timeout(args), 60))
-    if not ok:
-        return {"ok": False, "summary": "adb logcat 失败",
-                "content": (err or out).strip()[:MAX_TEXT]}
+    def _dump(limit_n):
+        """limit_n=0 表示不下推（全量）。-t 必须排在 filterspec 之前。"""
+        c = [*_pre(args), parts[0], "-d"]
+        if limit_n:
+            c += ["-t", str(limit_n)]
+        c += list(parts[1:])
+        if pid:
+            c += ["--pid", pid]
+        return _adb(c, max(_timeout(args), 60))
 
-    entries = parse_logcat(out)
-
-    # ---- 过滤 ----
+    # ---- 过滤条件先建好 ----
+    # 下面要「边抓边判这一档够不够」，所以 matcher 必须比抓取先就位。
     level = str(args.get("level") or "V").upper()
     levels = args.get("levels")
     if not isinstance(levels, (list, tuple)) or not levels:
@@ -2979,15 +4160,50 @@ def do_logcat(args: dict, ctx: dict) -> dict:
         "show_markers": show_markers,
     })
 
-    kept = []
-    for e in entries:
-        if e.get("marker"):
-            if show_markers:
-                kept.append(e)
-            continue
-        probe = dict(e, msg=e.get("message", ""))       # Matcher 认 msg 字段
-        if m.test(probe, pkg):
-            kept.append(e)
+    def _flt(ents):
+        """按 m 过一遍（marker 行只在 show_markers 时保留）。"""
+        hit = []
+        for e in ents:
+            if e.get("marker"):
+                if show_markers:
+                    hit.append(e)
+                continue
+            probe = dict(e, msg=e.get("message", ""))   # Matcher 认 msg 字段
+            if m.test(probe, pkg):
+                hit.append(e)
+        return hit
+
+    # ---- 抓：先 -t 小档，不够再按**命中密度**估一次要多少行 ----
+    # 实测设备侧各档很便宜（demo_device_p / 全量 10 万行）：
+    #     -t 2000  → 114ms / 2105 行
+    #     -t 20000 → 138ms / 20971 行
+    #     -t 50000 → 249ms / 52417 行
+    #     全量     → 569ms 传输 + 385ms 本地解析 ≈ 1.1s
+    # 带 tag / 级别过滤时第一档常常凑不够 want（实测 ActivityManager:E
+    # 在 2000 行里只有 47 条），这时**不能直接跳全量**：按第一档的命中
+    # 密度反推需要多少行（47/2000 → 要 200 条约 8500 行），补一档就够。
+    # 命中 0 条时估不出来（可能 tag 写错了），那种情况才走全量 ——
+    # 必须让「设备上确实没有」这个结论有全量做证据。
+    lim, tried = tail_n, 0
+    kept, entries = [], []
+    while True:
+        ok, out, err = _dump(lim)
+        if not ok:
+            return {"ok": False, "summary": "adb logcat 失败",
+                    "content": (err or out).strip()[:MAX_TEXT]}
+        entries = parse_logcat(out)
+        kept = _flt(entries)
+        if len(kept) >= want:
+            break
+        # 没触顶 = 设备本来就没这么多行，再放大拿到的是同一份，别白跑一趟
+        if not lim or len(entries) < lim * 0.9:
+            break
+        tried += 1
+        if tried >= 2 or not kept:
+            lim = 0                      # 已经补过一档 / 密度为 0：走全量
+        else:
+            need = int(want * len(entries) / float(len(kept)) * 1.3) + 200
+            lim = 0 if need > 50000 else need
 
     kept = kept[-want:]
 
@@ -3354,7 +4570,32 @@ def _act_text(action: str, args: dict, ok: bool) -> str:
     return text[:240] + ("" if ok else "（失败）")
 
 
-def _note_adb(action: str, args: dict, ok: bool, host_ms: int, ai: bool) -> None:
+#: 本轮「手段」记账（ctx 每条用户消息重建，跨阶段共享）。
+#: 只用来判断**下一次该给什么**，不是配额 —— 用户明确否过「每种动作限 N 次」。
+_MEANS_UI = "adb_ui_ok"        # 成功取到过控件表几次
+_MEANS_SEQ = "adb_act_seq"     # 动过界面几次（ui / tap / swipe 都算）
+
+
+def _note_means(action: str, ok: bool, ctx) -> None:
+    """记「这个界面我到底看过 / 动过没有」。
+
+    为什么需要：截图是唯一「看一眼就有结果」的动作，所以永远是最省事的那条
+    路；光在描述里写「先 ui 再截图」改不掉它 —— 模型不知道自己这一轮看没看过
+    控件树，也不知道那张图之后界面动没动过。这两个数就是给它自己看的。
+    """
+    if not ok or not isinstance(ctx, dict):
+        return
+    try:
+        if action == "ui":
+            ctx[_MEANS_UI] = int(ctx.get(_MEANS_UI) or 0) + 1
+        if action in ("ui", "tap", "swipe"):
+            ctx[_MEANS_SEQ] = int(ctx.get(_MEANS_SEQ) or 0) + 1
+    except Exception:          # noqa: BLE001 —— 记账失败绝不能影响 adb 本身
+        pass
+
+
+def _note_adb(action: str, args: dict, ok: bool, host_ms: int, ai: bool,
+              ctx=None) -> None:
     """把这次 adb 动作记进**两处**：常驻动作表 + probe 时间线（若在采）。
 
     记的是「谁在什么时候动了设备」，不是 adb 的输出 —— 输出在 logcat 和
@@ -3383,6 +4624,160 @@ def _note_adb(action: str, args: dict, ok: bool, host_ms: int, ai: bool) -> None
         pass
 
 
+def _ui_table_text(args: dict, ctx: dict) -> str:
+    """顺手跑一遍 `do_ui`，把控件表当正文的一段返回（截断到预算内）。
+
+    为什么在别的动作里顺手跑它：模型被挡/被提示之后最需要的就是坐标，
+    只回一句「先 ui」它还得再花一轮，等于把一次调用拆成两次。
+    """
+    try:
+        sub = dict(ctx or {})
+        sub.update({k: v for k, v in (args or {}).items()
+                    if k in ("serial", "filter", "all", "limit", "timeout")})
+        ui = do_ui(sub, ctx)
+    except Exception as e:         # noqa: BLE001 —— 辅助信息不能因为取它而报错
+        return "（顺手取控件表失败：%s: %s）" % (type(e).__name__, e)
+    return str(ui.get("content") or "")[:MAX_TEXT]
+
+
+#: 上一张截图之后过了这么久，就不再判「同一帧」—— 期间人可能自己动过界面，
+#: 我们看不到（没有 adb 动作），所以时间一到就当画面可能变了，放行。
+_SHOT_SAME_FRAME_SECS = 90
+
+
+def _shot_blocked_result(args: dict, ctx: dict) -> dict:
+    """「同一帧」时返回给模型的东西：不截，但把该看的都给出去。"""
+    prev = str(ctx.get("adb_shot_path") or "")
+    lines = ["这张图没截：上一张之后**没有任何 tap / swipe / ui**，界面还是那一帧，"
+             "图不会比上一张多一个像素（同一界面连截几张是纯白花上下文）。"]
+    if prev:
+        lines.append("上一张就在这里：%s" % prev)
+    lines.extend([
+        "判据是「有没有新信息」，不是张数 —— 真要看新的那一帧，先动界面"
+        "（tap / swipe）再截，或者换界面再截。",
+        "要验的若本来就不是渲染（状态对不对 / 有没有跳转 / 功能生没生效），"
+        "答案不在这张图里：",
+        "  · 控件在不在、在哪：`adb action=ui`（下面就是现成的）",
+        "  · 逻辑有没有生效：`adb action=logcat`；要看「我这一下之后」的完整现场，"
+        "用 logcat_start 起流 → 操作 → logcat_stop，原始日志会落盘可回查",
+        "",
+        "---- 当前界面控件表（`adb action=ui` 的输出）----",
+        _ui_table_text(args, ctx),
+    ])
+    return {"ok": False,
+            "summary": "没截：与上一张同一帧，没有新信息",
+            "content": "\n".join(lines)[:MAX_TEXT],
+            "data": {"blocked": True, "reason": "same_frame", "prev": prev}}
+
+
+def _shot_gate(args: dict, ctx: dict):
+    """截图前的状态判定，返回 `(拦截结果 or None, 追加到正文的提示)`。
+
+    为什么必须在截图**之前**判：截图是唯一「看一眼就有结果」的动作，不设门
+    它就永远是最省事的那条路（改文案改不掉，实测改了五轮）。这里不设张数上限
+    —— 真要看几帧是合理的，只看**有没有新信息**：
+      ① 上一张之后没有任何 tap / swipe / ui → 同一帧，拦一次（第二次放行，
+         和 `_guard_ui_shell` 同一套「只拦一次」，不然真需要连拍就被卡死）；
+      ② 这一轮还没 ui 过就截图 → 不拦，但把控件表塞进返回，并说清图只答渲染。
+    """
+    if not ctx:
+        return None, ""                # 界面按钮 / EXPOSE 调用不拦
+    seq = int(ctx.get(_MEANS_SEQ) or 0)
+    prev = ctx.get("adb_shot_seq")
+    last = float(ctx.get("adb_shot_at") or 0)
+    same = (prev is not None and int(prev) == seq
+            and (time.time() - last) < _SHOT_SAME_FRAME_SECS)
+    if same and not int(ctx.get("adb_shot_blocked") or 0):
+        ctx["adb_shot_blocked"] = 1
+        return _shot_blocked_result(args, ctx), ""
+    note = ""
+    if not int(ctx.get(_MEANS_UI) or 0) and not int(ctx.get("adb_shot_hinted") or 0):
+        note = ("\n★ 这一轮还没 `adb action=ui` 过。图只答**渲染**（花屏 / 位置 / "
+                "颜色 / 图标长什么样），不答「点得对不对、状态变没变、有没有跳转」"
+                "—— 那些在控件表和日志里。下面顺手贴一份当前控件表，坐标直接用 "
+                "center。\n\n---- 当前界面控件表 ----\n" + _ui_table_text(args, ctx))
+    return None, note
+
+
+def _logcat_tail_note(res: dict) -> dict:
+    """一次性 logcat 的返回尾巴补一条事实：这次的现场已经整段落在盘上。
+
+    这个动作只回最近 N 行，而排查要的往往是「那几秒的全部行」；文件本来就在，
+    说一句就不用再抓一遍（再抓一遍还会因为缓冲滚动拿不到原来那段）。
+    只认**流正在跑**时的 current.log —— 没起流时那个文件是上次留下的旧内容，
+    拿它当「本次现场」会指向完全错误的结论。
+    """
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res
+    try:
+        eng = _ENGINE["obj"]
+    except Exception:          # noqa: BLE001
+        return res
+    if eng is None or not eng.running():
+        return res
+    path = str(getattr(getattr(eng, "sink", None), "log_file", "") or "")
+    if not path or not os.path.exists(path):
+        return res
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return res
+    res = dict(res)
+    res["content"] = (str(res.get("content") or "")
+                      + "\n\n（这条动作只回最近几条。**完整现场**已落盘在 %s（%s），"
+                        "要某几秒的全部行就直接 search_text / read_file 读它，"
+                        "不要再 logcat 一遍。）"
+                      % (path, ("%.1f MB" % (size / 1048576.0)) if size > 1048576
+                         else ("%.0f KB" % (size / 1024.0))))
+    return res
+
+
+def sweep(payload: dict = None) -> dict:
+    """阶段收口：AI 起的实时日志流还开着就停掉，并交代落盘在哪。
+
+    为什么必须有这一下：「logcat_start 之后记得 stop」是**模型的责任**，而它会
+    忘 —— 实测一条流挂了 8 分钟没人收，日志刷到 4 万行还在涨，后面的截图 / ui
+    全落在了错误的前提上。把收口挂在阶段边界（内核交棒时调），这件事就不再需要
+    模型记得。
+
+    只停 AI 自己起的那条（origin 为空）：面板起的（origin="panel"）用户还在看，
+    顺手停掉等于把人家的排查现场掐了。
+    """
+    try:
+        eng = _ENGINE["obj"]
+    except Exception:          # noqa: BLE001
+        eng = None
+    # 没建过引擎 = 这一轮压根没抓过日志。不为了「问一句」去构造 Runner
+    # （那会去找 adb.exe，可能白付一次磁盘扫描）。
+    if eng is None:
+        return {"ok": True, "stopped": False, "lines": 0, "bytes": 0, "path": ""}
+    try:
+        running = eng.running()
+    except Exception:          # noqa: BLE001
+        running = False
+    if not running:
+        return {"ok": True, "stopped": False, "lines": 0, "bytes": 0, "path": ""}
+    if (getattr(eng, "origin", "") or "") == "panel":
+        return {"ok": True, "stopped": False, "skipped": "panel",
+                "lines": 0, "bytes": 0, "path": ""}
+    path = str(getattr(getattr(eng, "sink", None), "log_file", "") or "")
+    try:
+        lines = int(getattr(eng.sink, "received", 0) or 0)
+    except Exception:          # noqa: BLE001
+        lines = 0
+    try:
+        do_logcat_stop(dict(payload or {}), {})
+    except Exception as e:     # noqa: BLE001 —— 收口失败不该让交棒失败
+        return {"ok": False, "stopped": False, "error": "%s: %s"
+                % (type(e).__name__, e), "lines": lines, "path": path}
+    try:
+        size = os.path.getsize(path) if (path and os.path.exists(path)) else 0
+    except OSError:
+        size = 0
+    return {"ok": True, "stopped": True, "lines": lines,
+            "bytes": size, "path": path}
+
+
 def _run(args: dict, ctx: dict) -> dict:
     args = args or {}
     ctx = ctx or {}
@@ -3404,9 +4799,14 @@ def _run(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": why, "content": why}
 
     if action in _NEEDS_DEVICE:
-        ok, why = _require_device(args)
-        if not ok:
-            return {"ok": False, "summary": "没有可用设备", "content": why}
+        # 点按 / 滑动在常驻连接活着时跳过设备探测：`adb devices` 要新起一个
+        # adb.exe（实测 29ms），比一次 socket 注入贵两个数量级，而连接活着
+        # 本身就证明设备在线。真断了也跑不掉 —— socket 写失败会往下回落，
+        # 回落里第一条 adb 命令就会把真实原因报回来。
+        if not (action in ("tap", "swipe") and _scr_live(args)):
+            ok, why = _require_device(args)
+            if not ok:
+                return {"ok": False, "summary": "没有可用设备", "content": why}
 
     # shell 是一条完全敞开的旁路：在这里手写 uiautomator / input 时，
     # 拼错没人拦、失败还能 grep 空输出糊过去，所以必须单独上一道门。
@@ -3424,7 +4824,10 @@ def _run(args: dict, ctx: dict) -> dict:
         res = {"ok": False, "summary": f"{type(e).__name__}: {e}",
                "content": f"ADB 操作出错：{type(e).__name__}: {e}"}
     _note_adb(action, args, bool(res.get("ok")), int(t0 * 1000),
-              ai=bool(ctx))
+              ai=bool(ctx), ctx=ctx)
+    _note_means(action, bool(res.get("ok")), ctx)
+    if action == "logcat":
+        res = _logcat_tail_note(res)
     return res
 
 

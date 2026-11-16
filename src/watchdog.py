@@ -63,15 +63,30 @@ CHECK_INTERVAL = 4.0
 #: 拉起后等端口监听的最长时间。等到了才算启动成功，等不到就记一笔再重来。
 START_TIMEOUT = 45.0
 
-#: 连续拉起失败这么多次就退避一段时间，避免疯狂重启刷日志、烧 CPU。
-MAX_FAST_FAILS = 5
-COOLDOWN = 60.0
+#: 服务重启的指数退避：每次拉起失败就翻倍，成功就回到 1 秒，封顶 60 秒。
+#: 曲线 1/2/4/8/16/32/60 —— 服务起不来时固定间隔重试会把整机拖死
+#: （每次都 spawn 一个 Python 进程 + 端口探测），所以必须越失败越慢。
+RESTART_BACKOFF_MIN = 1.0
+RESTART_BACKOFF_MAX = 60.0
+
+#: 服务连续跑够这么久，才认为这次真的起来了，把退避收回 1 秒。
+#: 没有这条，`起来几秒又崩` 会一直按 1 秒重试 —— 等于没退避。
+STABLE_SECONDS = 60.0
 
 #: 日志超过这个大小就轮转一份 .1（只留一代，够查问题了）。
 LOG_MAX_BYTES = 2 * 1024 * 1024
 
-#: 防止 10 秒内反复重启把自己搞成风暴：两次拉起至少间隔这么久。
-MIN_RESTART_GAP = 10.0
+#: 托盘重启的退避：30 秒起，每次翻倍，封顶 5 分钟。
+#: 托盘不该常死；这条曲线是为了让"托盘一上来就崩"的 bug 不会变成无限刷进程。
+TRAY_BACKOFF_MIN = 30.0
+TRAY_BACKOFF_MAX = 300.0
+
+#: 托盘的进程名判据用不到也没关系 —— 现在优先问互斥体（见 `_tray_running`）。
+TRAY_MUTEX = "Local\\WebAIAgentTray"
+
+#: 看门狗自己的单实例互斥体名。**必须和 tray.py 里的常量逐字一致**：
+#: 托盘靠它判断"守护在不在"，对不上不会报错，只会永远显示"守护:无"。
+WATCHDOG_MUTEX = "Local\\WebAIAgentWatchdog"
 
 #: 托盘脚本。看门狗负责把它拉起来 —— 让看门狗当唯一"总开关"，
 #: 托盘和服务要死一起死、要活一起活，用户不用记两套启动方式。
@@ -340,7 +355,10 @@ def _resolve_python() -> str:
     for cand in ("python.exe", "python"):
         try:
             r = subprocess.run([cand, "-c", "import sys;print(sys.executable)"],
-                               capture_output=True, timeout=10, text=True)
+                               capture_output=True, timeout=10, text=True,
+                               # 只是试探解释器路径，别在桌面上闪一个黑框
+                               creationflags=getattr(subprocess,
+                                                     "CREATE_NO_WINDOW", 0))
             p = (r.stdout or "").strip()
             if r.returncode == 0 and p and os.path.exists(p):
                 return p
@@ -419,16 +437,50 @@ def _wait_ready(proc: subprocess.Popen | None, timeout: float = START_TIMEOUT) -
 # 托盘
 # ---------------------------------------------------------------------------
 
+def _mutex_exists(name: str):
+    """这个会话里有没有同名互斥体。True 有 / False 没有 / None 查不了。
+
+    用 OpenMutexW 只查存在性，不会干扰持有者；一次系统调用，不 spawn 子进程。
+    比原来 spawn PowerShell 查 CIM 快几个数量级，也不会因为超时被误判成"不在"。
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.restype = ctypes.c_void_p
+        k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenMutexW(0x00100000, False, name)     # SYNCHRONIZE
+    except Exception:
+        return None
+    if not h:
+        return False
+    try:
+        k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:
+        pass
+    return True
+
+
 def _tray_running() -> bool:
     """托盘进程还活着吗。
 
-    用 CIM 查命令行，和托盘自己的判据一致：这样即使看门狗被单独重启，
-    也不会再拉出第二个托盘（托盘自己也有一层单实例保护，双保险）。
+    先问托盘的互斥体（`Local\\WebAIAgentTray`，见 tray.py 的 `_acquire_guard`）：
+    托盘活着就一定持有它，进程一死系统自动释放，没有残留 —— 这是最准也最便宜的
+    判据。问不到（老版本托盘、非 Windows）才退回数进程。
+
+    为什么要留回落：旧版本托盘没有互斥体，退回数进程至少还能把它认出来，
+    免得升看门狗时又拉出第二个图标。
     """
     if os.name != "nt":
         return False
     if not os.path.exists(TRAY_SCRIPT):
         return False
+    m = _mutex_exists(TRAY_MUTEX)
+    if m is not None:
+        return m
     ps = ("Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" | "
           "Where-Object { $_.CommandLine -like '*tray.py*' } | "
           "ForEach-Object { $_.ProcessId }")
@@ -464,7 +516,7 @@ def _acquire_guard():
     k32.CreateMutexW.restype = ctypes.c_void_p
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
     try:
-        h = k32.CreateMutexW(None, 0, "Local\\WebAIAgentWatchdog")
+        h = k32.CreateMutexW(None, 0, WATCHDOG_MUTEX)
     except Exception:
         return True                 # 拿不到就别拦着，宁可多跑一个也别谁都不跑
     err = ctypes.get_last_error()
@@ -558,12 +610,13 @@ def run_forever() -> int:
 
     proc: subprocess.Popen | None = None
     fails = 0                 # 连续探测失败次数
-    fast_fails = 0            # 连续"拉起后立刻又挂"的次数
-    last_launch = 0.0
+    backoff = RESTART_BACKOFF_MIN   # 下次拉起失败后的等待（1,2,4,8…封顶 60）
+    up_since = 0.0            # 服务从什么时候开始连续活着（用来判断"稳定"）
+    tray_backoff = TRAY_BACKOFF_MIN  # 下次补托盘的等待（30,60,…封顶 300）
     last_tray = 0.0           # 上次尝试拉起托盘的时间
 
-    # 托盘：右下角显示状态。它崩了也补一次，但间隔拉长（30s），
-    # 免得托盘代码有 bug 时和看门狗互相刷重启。
+    # 托盘：右下角显示状态。崩了就补一次，但间隔按退避曲线拉长，
+    # 免得托盘代码有 bug 时和看门狗互相刷重启、把整机拖死。
     _launch_tray()
     last_tray = time.time()
 
@@ -577,19 +630,29 @@ def run_forever() -> int:
 
     while True:
         try:
-            # 托盘顺带看一眼：它不该常死，30 秒最多补一次
-            if time.time() - last_tray >= 30.0:
+            # 托盘顺带看一眼：按退避曲线补，托盘正常在跑就把间隔收回 30s
+            if time.time() - last_tray >= tray_backoff:
                 last_tray = time.time()
-                if not _tray_running():
-                    _log("托盘不在了，重新拉起。")
+                if _tray_running():
+                    tray_backoff = TRAY_BACKOFF_MIN
+                else:
+                    _log("托盘不在了，重新拉起（下次补拉前等 %.0fs）。" % tray_backoff)
                     _launch_tray()
+                    tray_backoff = min(tray_backoff * 2, TRAY_BACKOFF_MAX)
 
             alive, proc = check_once(proc)
             if alive:
                 if fails:
                     _log("服务恢复正常。")
                 fails = 0
-                fast_fails = 0
+                if up_since == 0.0:
+                    up_since = time.time()
+                # 只有稳定跑够 STABLE_SECONDS 才把退避收回 1s。否则「起来几秒
+                # 又崩」会一直按 1s 重试，等于没退避 —— 那正是拖死整机的形态。
+                if time.time() - up_since >= STABLE_SECONDS and backoff != RESTART_BACKOFF_MIN:
+                    _log("服务已稳定运行 %.0fs，重启退避回到 %.1fs。"
+                         % (STABLE_SECONDS, RESTART_BACKOFF_MIN))
+                    backoff = RESTART_BACKOFF_MIN
                 time.sleep(CHECK_INTERVAL)
                 continue
 
@@ -602,48 +665,41 @@ def run_forever() -> int:
                 continue
 
             # ---- 确认死亡，准备重启 ----
-            if time.time() - last_launch < MIN_RESTART_GAP:
-                time.sleep(min(CHECK_INTERVAL, 2.0))
-                continue
-
-            if fast_fails >= MAX_FAST_FAILS:
-                _log("连续 %d 次拉起后立刻退出，退避 %.0fs 再试。"
-                     "（去看 %s 和 agent.log 里的报错）"
-                     % (fast_fails, COOLDOWN, os.path.join(".ai", "watchdog-child.log")))
-                _log_child_error("服务连续启动失败，根因多半如下：")
-                time.sleep(COOLDOWN)
-                fast_fails = 0
-                fails = 0
-                continue
-
             _log("服务已死亡（连续 %d 次探测失败），开始恢复…" % fails)
+            up_since = 0.0
             if not _kill_stale():
                 # 旧实例还在占端口：这时硬拉新实例只会多出一个进程（重复回微信），
                 # 所以让这一轮空转，下一轮再杀一次。冻结的进程通常是杀不掉的那类，
                 # 日志里已经点明了，用户也看得懂。
-                fast_fails += 1
-                time.sleep(CHECK_INTERVAL)
+                _log("旧实例仍占着端口，%.1fs 后再试。" % backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
                 continue
             proc = _launch()
-            last_launch = time.time()
             fails = 0
 
             if proc is None:
-                fast_fails += 1
-                time.sleep(CHECK_INTERVAL)
+                _log("拉起失败（进程没起来），%.1fs 后重试。" % backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
                 continue
 
             if _wait_ready(proc):
+                # 注意：这里**不能**把 backoff 收回 1s —— 端口监听成功只说明
+                # "这次起来了"，起来几秒又崩的话按 1s 重试等于没退避。
+                # 收回退避由上面「稳定运行 STABLE_SECONDS」那条统一负责。
                 _log("服务已恢复（PID %d，端口 %d 已监听）。" % (proc.pid, PORT))
-                fast_fails = 0
             else:
-                fast_fails += 1
                 code = proc.poll()
-                _log("拉起后 %.0fs 内端口仍未就绪（进程%s）。"
+                _log("拉起后 %.0fs 内端口仍未就绪（进程%s），%.1fs 后再试。"
                      % (START_TIMEOUT,
-                        "退出码 %s" % code if code is not None else "仍在运行"))
+                        "退出码 %s" % code if code is not None else "仍在运行",
+                        backoff))
                 _log_child_error("这次启动失败，子进程输出如下：")
                 proc = None
+                time.sleep(backoff)
+                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
+                continue
 
             time.sleep(CHECK_INTERVAL)
 

@@ -826,6 +826,9 @@
     flex: 1; overflow: auto; padding: 14px 18px; background: var(--bg);
     font-size: 14px; line-height: 1.75; word-break: break-word;
   }
+  /* 预览容器可聚焦（tabindex=0，为了不把按键让给文件树），但不画焦点框：
+     它占满整个编辑区，浏览器默认描边只是一圈噪音。 */
+  .md-view:focus { outline: none; }
   /* 媒体预览（media_preview 插件）：和 markdown 预览共用 #edPreviewBox，
      所以这里只补它自己那几个元素 —— 容器本身（.md-view）样式照旧。
      padding 去掉：看图的画布越大越好，四周留白反而浪费编辑区。 */
@@ -851,9 +854,17 @@
   .md-view .mp-hint .mp-sub {
     margin-top: 6px; font-size: 12px; opacity: .75; word-break: break-all;
   }
+  /* 标题一律主色。**不按"当前章节"上色** —— 那要 preview.js 给标题打 on 类，
+     插件 js 没刷新 / 页面没重画时右边就是黑的，看着像高亮丢了；而且文档大多从
+     ## / ### 起跳，只染 h1 等于多数文档一点都不亮。恒蓝是纯 CSS，不依赖时序。 */
   .md-view h1, .md-view h2, .md-view h3,
-  .md-view h4, .md-view h5, .md-view h6 { margin: 1.2em 0 .5em; line-height: 1.3; }
-  .md-view h1 { font-size: 1.7em; border-bottom: 1px solid var(--border); padding-bottom: .3em; }
+  .md-view h4, .md-view h5, .md-view h6 {
+    margin: 1.2em 0 .5em; line-height: 1.3; color: var(--accent);
+  }
+  .md-view h1 {
+    font-size: 1.7em;
+    border-bottom: 1px solid var(--border); padding-bottom: .3em;
+  }
   .md-view h2 { font-size: 1.4em; border-bottom: 1px solid var(--border); padding-bottom: .25em; }
   .md-view h3 { font-size: 1.18em; }
   /* h4/h5/h6 以前没写 font-size，落到 UA 默认：h4 = 1em、h5 = .83em、h6 = .67em。
@@ -861,13 +872,14 @@
      h5/h6 更糟，比正文还小，暗色主题下几乎读不出来。
      MD 里 #### 是最常用的分节层级（见 md/ 下几十篇记录），必须能一眼认出是标题。
      中文黑体只有 400/700 两档，font-weight:600 会被渲染成 700，靠字重分不开，
-     只能用「形状 + 字号 + 颜色」区分 —— 左侧竖线是技术文档里最省版面的标记法。 */
+     只能用「形状 + 字号」区分 —— 左侧竖线是技术文档里最省版面的标记法。
+     color 不写：标题色统一由上面那条共用规则给，这里再写一遍会盖掉它。 */
   .md-view h4 {
-    font-size: 1em; font-weight: 700; color: var(--text);
+    font-size: 1em; font-weight: 700;
     border-left: 3px solid var(--accent); padding-left: .55em;
   }
-  .md-view h5 { font-size: .95em; font-weight: 700; color: var(--text); }
-  .md-view h6 { font-size: .9em; font-weight: 700; color: var(--muted); }
+  .md-view h5 { font-size: .95em; font-weight: 700; }
+  .md-view h6 { font-size: .9em; font-weight: 700; }
   .md-view > *:first-child { margin-top: 0; }
   /* markdown 目录（md_preview 插件）：标题够多时左侧出一条可收起的目录。
      走 data-* 标记改 .md-view 布局，和上面媒体预览 `[data-media="1"]` 是同一
@@ -888,14 +900,26 @@
     font-size: 12px; line-height: 1; padding: 3px 5px; border-radius: 4px;
   }
   .mdx-t:hover { background: var(--hover); color: var(--text); }
-  /* 目录项：长标题一行截断，靠 title 提示看全 —— 让它折行会把侧栏撑成两倍高 */
-  .mdx-i {
+  /* 目录项：长标题一行截断，靠 title 提示看全 —— 让它折行会把侧栏撑成两倍高。
+     选择器都带 `.md-view` 前缀的原因：目录项是 `<a>`（preview.js 生成），
+     正文链接那条 `.md-view a { color: var(--accent) }` 是 (0,1,1)，光写 `.mdx-i`（0,1,0）
+     打不过它 —— 整列目录（含非当前项）全被染成主色，「当前项」与其它项同色，
+     看起来就是高亮没了。加上 `.md-view` 变成 (0,2,0) 才反过来。 */
+  .md-view .mdx-i {
     display: block; padding: 3px 8px; color: var(--muted); cursor: pointer;
     border-radius: 4px; text-decoration: none;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .mdx-i:hover { background: var(--hover); color: var(--text); }
-  .mdx-i.on { color: var(--accent); background: var(--hover); font-weight: 600; }
+  .md-view .mdx-i:hover { background: var(--hover); color: var(--text); }
+  /* 当前章节：靠左侧竖条 + 主色文字认，**不靠字重** —— 中文黑体只有 400/700
+     两档，font-weight:600 会被渲染成 700，和非当前项拉不开差距。
+     竖条用 inset box-shadow 而不是 border-left / padding：缩进是 preview.js
+     按标题级别写进行内 padding-left 的（preview.js:73），改 padding 会吃掉层级
+     缩进，border-left 还会让当前行整体右移 2px 抖一下。 */
+  .md-view .mdx-i.on {
+    color: var(--accent); background: var(--hover); font-weight: 600;
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
   /* 正文自带滚动和留白（.md-view 的 padding 已被 data-toc 归 0），
      min-width:0 是给长代码块 / 表格的：不写会被内容撑宽，横向滚动条跑到整块外面 */
   .mdx-body {
@@ -1352,6 +1376,9 @@
     font: 12px/1.6 Consolas, "Cascadia Mono", monospace;
     border-left: 2px solid var(--border); padding: 2px 0 2px 10px;
     margin-bottom: 3px;
+    /* 宽度上限以前挂在 .tools 容器上；段引擎把工具行直接铺进 .inner / .dt-body
+       （不再套 .tools 那一层），约束收在这里，两个窗口的排版才和以前一致。 */
+    max-width: min(680px, 100%);
     /* 默认收成一行：工具名 + 参数 + 结果横向排，超宽裁掉省略号。
        以前是 word-break: break-all，参数一长就折成七八行，把正文顶到屏幕外。
        想看全文：点行展开，或鼠标悬停看 title。 */
@@ -1363,6 +1390,10 @@
     overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0;
   }
   .tool-row .tn { color: var(--accent); font-weight: 500; flex: 0 0 auto; }
+  /* 还在跑的工具行：名字转绿，跑完自动回蓝。只换名字颜色，不加边框 / 底色 /
+     动画 —— 一屏几十条工具行同时脉动比不标识更吵。running 和 failed 不会同时
+     出现（失败的必然已经有结果），所以不用管两者优先级。 */
+  .tool-row.running .tn { color: var(--ok); }
   .tool-row.failed .tn { color: var(--danger); }
   .tool-row .ta { color: var(--muted); }
   .tool-row .tr { color: var(--ok); }
@@ -1913,6 +1944,9 @@
   }
   .bd-status { flex: 0 0 auto; color: var(--muted); }
   .bd-status.run { color: var(--accent); }
+  /* 卡住了（DT.term.stuck）：这一句是可点的「⟳ 重开终端」，得看着像在报警 */
+  .bd-status.bad { color: #f85149; }
+  .bd-status.bad:hover { text-decoration: underline; }
   .bd-body { flex: 1; min-height: 0; display: flex; }
   /* position: relative 是聊天区那个「跳到最新」浮动按钮的定位基准 */
   .bd-pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
@@ -2247,6 +2281,11 @@
     background: rgba(63,185,80,.22);
     box-shadow: inset 3px 0 0 rgba(63,185,80,.85);
   }
+  /* 同一块里夹在两段改动之间的上下文行：极淡的蓝底，把左红右绿连成一片。
+     不上的话中间隔着几行一模一样的内容，看着就是两处互不相干的改动 ——
+     而它其实是一次"这行注释换成了那个定时器"。块与块之间的 ctx 不上色，
+     边界才分得清。 */
+  .diff-cell.diff-blkctx { background: rgba(88,166,255,.07); }
   /* 对边没有对应行：留一条浅底 + 斜纹。
      纯浅底和「空白行」分不出来，用户会以为那边就是空的；
      斜纹是通用约定，一眼就知道「这一侧确实没有对应内容」。 */
@@ -2254,6 +2293,12 @@
     background: rgba(127,127,127,.07);
     background-image: repeating-linear-gradient(
       45deg, rgba(127,127,127,.06) 0 6px, transparent 6px 12px);
+    /* 占位格必须撑满整行：普通格子是 `flex: 0 0 auto`（按内容收缩），
+       而 empty 这一侧既没有行号也没有正文，内容宽度≈0 → 只剩左右 padding
+       那 40px，斜纹块缩成行号旁一小条、右边整片空着，两栏逐行镜像就不再
+       "看齐"了（截图反馈的"错位"就是这个）。行宽由 .diff-col 统一给，
+       这里让它吃掉整行即可。 */
+    flex: 1 1 auto;
   }
   /* 折叠条：⋯ 未改动 N 行，点击展开 ⋯。
      nowrap + ellipsis 与 .diff-file / .diff-hunk 同一套规则 —— 折行会让
@@ -2270,12 +2315,31 @@
   }
   .diff-fold:hover { color: var(--text); background: var(--hover); }
   .diff-cell.diff-right { border-left: 1px solid var(--border); }
+  /* ---- 右栏可直接编辑（svn.js 的 svnDiffCell opt.editable） ----
+     只给本地这一侧确实有行的格子开 contenteditable（svnDiffCell 里判 rt）。
+     为什么不做成整屏 rich text：一行的内容是刷过语法染色的 span 树，
+     编辑时浏览器会在中间劈开 / 合并这些节点，一旦允许回车，行数就变了，
+     而回写是按「本地行号」定位的（见 svn.js 那段长注释）。
+     这里只保证「光标形状 + 改过的行看得出来」，不改变任何版式。 */
+  .diff-cell .tx.tx-editable { cursor: text; }
+  .diff-cell .tx.tx-editable:focus { outline: none; }
+  /* 正在编辑的那一格：底色比红绿块更实一点，才看得出光标落在哪儿
+     （红绿块的背景在 .diff-cell 上，这里加一道内阴影做「当前行」提示） */
+  .diff-cell .tx.tx-editable:focus {
+    box-shadow: inset 0 0 0 1px var(--accent); border-radius: 2px;
+  }
+  /* 已经改过、还没存盘的行：左侧一道黄条。红绿是「和仓库比」的结果，
+     黄条是「你刚动过」的状态，两者会同时出现，所以不能只靠换底色。 */
+  .diff-cell.diff-edited { box-shadow: inset 3px 0 0 rgba(210,153,34,.9); }
+  .diff-cell.diff-edited .ln { color: var(--text); }
   /* 中缝的 ◀ 放在「左栏右侧一条独立竖带」里，不再往左栏的行内塞。
      行内那版的可见性全靠 `position: sticky; right: 0`：而行宽是 max-content
      （一行能到几千 px），那块在正常流里早就在可视区外面，sticky 拉不回来 ——
      表现就是箭头整排不见。另外每行插一块不透明背景，左栏右沿还会留一条色带。
      竖带本身不滚（没有滚动条），箭头用绝对定位钉在里面；
-     竖向靠 .diff-gapcol 的 translateY 跟随左栏（svnDiffSyncCols 里写）。 */
+     竖向**只靠 top** 跟随左栏：JS 按行相对 gapbar 的实测位置写 top（svn.js 的
+     placeArrows），竖带自身不做任何 transform —— 一旦这里再加平移，
+     就等于把滚动量算两次，滚一下整排就偏。 */
   .diff-gapbar {
     flex: 0 0 22px; position: relative; overflow: hidden;
     background: var(--bg);
@@ -2284,7 +2348,6 @@
      超出竖带的部分由父级 overflow:hidden 裁掉（滚出去的箭头就看不见了）。 */
   .diff-gapcol {
     position: absolute; top: 0; left: 0; width: 100%;
-    will-change: transform;
   }
   /* 左右栏之间的拖动条：6px 太窄不好点，用负 margin 扩出热区。 */
   .diff-bar {
@@ -2380,6 +2443,9 @@
     position: fixed; z-index: 80; min-width: 178px; padding: 5px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
     box-shadow: 0 8px 26px rgba(0,0,0,.2);
+    /* 长菜单（文件树右键十几条）不给上限就会跑出视口底边：
+       openContextMenu 里的 clamp 只挪位置，压不住高度 */
+    max-height: calc(100vh - 16px); overflow-y: auto; overflow-x: hidden;
   }
   .ctx button {
     display: block; width: 100%; text-align: left; padding: 7px 10px;

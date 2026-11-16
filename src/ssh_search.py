@@ -37,9 +37,12 @@ CONFIG_FILE = os.path.join(ROOT_DIR, ".ai", "ssh_remotes.json")
 #: UNC：\\\\host\\share\\rest  /  //host/share/rest
 _UNC_RE = re.compile(r"^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)(.*)$")
 
-#: 和 code_search 插件保持同一份黑名单（不 import 它，避免插件→内核的反向依赖）
+#: 和 code_search 插件保持同一份黑名单（不 import 它，避免插件→内核的反向依赖）。
+#: **不含 `.ai`**：那是工作区记忆 / 设计文档 / 日志落盘区，搜索必须能进去
+#: （本地 `ALLOW_HIDDEN` 同样放行它）。放行之后 rg 还得带 `--hidden` 才真进得去，
+#: 见下面两处 rg_args。
 SKIP_DIRS = (
-    ".git", ".svn", ".hg", "node_modules", "__pycache__", ".ai",
+    ".git", ".svn", ".hg", "node_modules", "__pycache__",
     ".idea", ".vscode", ".gradle", "build", "dist", "out", "out_sys",
     "target", "venv", ".venv", "env", ".tox", ".mypy_cache", ".pytest_cache",
     "obj", "bin", "Debug", "Release",
@@ -279,6 +282,62 @@ def run(cfg, command, timeout=60) -> tuple:
             pass
 
 
+def run_cancellable(cfg, command, timeout=60, should_cancel=None) -> tuple:
+    """同 `run`，但边等边看 `should_cancel`；被取消时返回 ``rc == -2``。
+
+    为什么不能直接用 `run`：它是 `out.read()` 阻塞到 EOF —— 远程 rg 搜一棵
+    大仓要跑几分钟，这期间停止标记一点用都没有，用户看到的就是「点了停止
+    还在跑」。这里改成 100ms 一片地读，插空检查标记；取消时直接关通道，
+    远程那条 rg 收到 SIGPIPE 自己就退了，不会在服务器上空转到超时。
+
+    （和 `ssh_workspace.run_stream` 同一套逻辑，但那份在另一个模块里，
+    ssh_search 被 ssh_workspace import，反向依赖会成环，所以这里单放一份。）
+    """
+    cli = _connect(cfg)
+    try:
+        _in, out_ch, _err_ch = cli.exec_command(command, timeout=timeout)
+        ch = out_ch.channel
+        buf, ebuf = [], []
+        deadline = time.time() + max(1, timeout)
+        while True:
+            if should_cancel is not None and should_cancel():
+                try:
+                    ch.close()
+                except Exception:       # noqa: BLE001
+                    pass
+                return -2, "".join(buf), "".join(ebuf) or "已取消"
+            if ch.recv_ready():
+                buf.append(ch.recv(65536).decode("utf-8", "replace"))
+                continue
+            if ch.recv_stderr_ready():
+                ebuf.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+                continue
+            if ch.exit_status_ready():
+                break
+            if time.time() > deadline:
+                try:
+                    ch.close()
+                except Exception:       # noqa: BLE001
+                    pass
+                ebuf.append("\n[超时 %.0fs]" % timeout)
+                break
+            time.sleep(0.1)
+        while ch.recv_ready():
+            buf.append(ch.recv(65536).decode("utf-8", "replace"))
+        while ch.recv_stderr_ready():
+            ebuf.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+        try:
+            code = ch.exit_status
+        except Exception:               # noqa: BLE001
+            code = -1
+        return code, "".join(buf), "".join(ebuf)
+    finally:
+        try:
+            cli.close()
+        except Exception:
+            pass
+
+
 def test(cfg) -> dict:
     """点「测试连接」：跑一条最简单的命令确认能通。"""
     t0 = time.time()
@@ -355,17 +414,21 @@ def candidates(cfg, scope, pattern, *, include="", exclude="",
 
     # 服务器上优先 rg，没有就退回 grep。两边的参数形态不一样，分开拼。
     rg_args = ["--files-with-matches", "--no-messages", "--color", "never",
-               "--no-ignore"]
+               "--no-ignore", "--hidden"]
     if ignore_case:
         rg_args.append("-i")
     if not regex:
         rg_args.append("-F")
-    for d in SKIP_DIRS:
-        rg_args += ["--glob", "!" + d]
     if inc_globs:
         rg_args += [a for p in inc_globs for a in ("--glob", p)]
     if exc:
         rg_args += [a for p in exc for a in ("--glob", "!" + p)]
+    # 排除规则**必须写在 include 之后**：rg 的 `--glob` 后写的覆盖先写的，
+    # 先排除再 `--glob *.kt` 会把 .git 里的 .kt 又加回来。
+    # 两段都要写（`!d` 挡目录本身、`!d/**` 挡里面）—— 加了 `--hidden` 之后
+    # rg 会真的进版本库内部，只写前者等于没挡。
+    for d in SKIP_DIRS:
+        rg_args += ["--glob", "!" + d, "--glob", "!" + d + "/**"]
     # 每个参数都单独引用：`--glob *.kt` 不引的话会被服务器上的 shell 展开成
     # 当前目录里的文件名，搜索直接错位。目标路径交给 $T（可能是多个目录）。
     rg_cmd = " ".join(_sh(a) for a in (["rg"] + rg_args + ["-e", pattern])) + " $T"
@@ -419,11 +482,15 @@ def candidates(cfg, scope, pattern, *, include="", exclude="",
 
 def grep_lines(cfg, scope, pattern, *, include="", exclude="", regex=False,
                ignore_case=True, whole_word=False, limit=200, context=0,
-               files_only=False) -> tuple:
-    """远程内容搜索，返回 ``(hits, matched, truncated)``。
+               files_only=False, should_cancel=None) -> tuple:
+    """远程内容搜索，返回 ``(hits, matched, truncated, aborted)``。
 
     hits 的元素写成 ``本地路径:行号: 内容``（上下文行用 `-` 分隔），
     和本机 rg 那条路的输出逐字一致 —— 调用方不用为远程再写一套格式化。
+
+    ``should_cancel`` 传 `run_cancellable`：远程搜一棵大仓要跑几分钟，
+    用阻塞的 `run` 的话用户点了停止也只能干等。``aborted=True`` 表示被叫停，
+    这时 hits 是**中断前**已经拿到的部分，调用方不能当成"没搜到"。
     """
     remote_scope = to_remote(cfg, scope)
     if not remote_scope:
@@ -441,7 +508,7 @@ def grep_lines(cfg, scope, pattern, *, include="", exclude="", regex=False,
     root_last = remote_scope.rstrip("/").rsplit("/", 1)[-1]
     inc_dirs = [d for d in inc_dirs if d and d != root_last]
 
-    rg_args = ["--no-messages", "--color", "never", "--no-ignore"]
+    rg_args = ["--no-messages", "--color", "never", "--no-ignore", "--hidden"]
     if files_only:
         rg_args.append("--files-with-matches")
     else:
@@ -450,8 +517,10 @@ def grep_lines(cfg, scope, pattern, *, include="", exclude="", regex=False,
         rg_args += ["--glob", p]
     for p in exc:
         rg_args += ["--glob", "!" + p.lstrip("!")]
+    # 两段都要：`!.git` 只挡目录本身，`!.git/**` 才挡里面 —— 加了 `--hidden`
+    # 之后 rg 会真的进版本库内部，只写前者等于没挡（日志会掺进一堆对象文件）。
     for d in SKIP_DIRS:
-        rg_args += ["--glob", "!" + d]
+        rg_args += ["--glob", "!" + d, "--glob", "!" + d + "/**"]
     if ignore_case:
         rg_args.append("-i")
     if whole_word:
@@ -496,7 +565,9 @@ def grep_lines(cfg, scope, pattern, *, include="", exclude="", regex=False,
         "if command -v rg >/dev/null 2>&1; then %s; else %s; fi"
         % (_sh(remote_scope), tloop, rg_cmd, grep_cmd)
     )
-    _rc, out, _err = run(cfg, script, timeout=90)
+    _rc, out, _err = run_cancellable(cfg, script, timeout=90,
+                                     should_cancel=should_cancel)
+    aborted = _rc == -2
 
     hits, matched, truncated = [], 0, False
     for raw in (out or "").splitlines():
@@ -524,4 +595,4 @@ def grep_lines(cfg, scope, pattern, *, include="", exclude="", regex=False,
         if len(hits) >= limit:
             truncated = True
             break
-    return hits, matched, truncated
+    return hits, matched, truncated, aborted

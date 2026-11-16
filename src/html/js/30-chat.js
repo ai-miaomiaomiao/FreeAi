@@ -94,6 +94,10 @@ function scrollToBottomTo(tab, force) {
   if (!t) return;
   // 自动跟随是按标签记的：后台标签在自己滚，不该影响前台那个
   if (force) t.autoScroll = true;
+  // 判据只剩这一个开关：开着才贴底。谁把它关了、为什么关，全在 25-tabs.js
+  // 的 scroll 监听里（只看人手的滚动方向）—— 这里不再检查「用户刚动过手没」，
+  // 因为人手上翻的那一下已经把 autoScroll 置 false 了，重复判一次只会让
+  // 「滚到底之后紧接着来的流式输出」被白挡 200ms（看着像卡住）。
   if (t.autoScroll === false) return;
   scrollBoxToEnd(t.box);
 }
@@ -119,8 +123,10 @@ function nowMs() {
  *    「视口跑到最老的地方」。宁可不滚：切回来本来就有 forceScrollToBottom。
  * 2. **目标值必须夹到 [0, scrollHeight - clientHeight]**。调用方常传
  *    `scrollHeight` 想贴底，但贴底的合法上限是 `scrollHeight - clientHeight`；
- *    多出来的那截会被浏览器夹掉、并在 scroll 事件里报出一个和 `_progTop`
- *    不相等的值（差一个 clientHeight），握手因此漏判。
+ *    多出来的那截会被浏览器夹掉，落点就不是调用方要的那个位置。
+ *
+ * 这里**不再**给滚动打「程序性」标记（`_progTop` / `_progAt` 已全删）：
+ * 25-tabs.js 的跟随开关只认人手的滚动方向，程序滚多少脚都不会影响它。
  *
  * `tag` 只在 `window.__scrollDebug = true` 时打进 console，用来查「这一脚是谁踢的」。
  */
@@ -130,11 +136,8 @@ function setBoxTop(b, want, tag) {
   const max = Math.max(0, b.scrollHeight - b.clientHeight);
   const v = Math.max(0, Math.min(max, Number(want) || 0));
   const cur = b.scrollTop;
-  // 已经在目标位置（误差 1px 内）就别动：不写 `_progTop`，
-  // 免得下次人手滚到这儿被握手误跳过。
+  // 已经在目标位置（误差 1px 内）就别动
   if (Math.abs(v - cur) < 1) return cur;
-  b._progTop = v;          // 二重保险 1：值相等握手
-  b._progAt = nowMs();     // 二重保险 2：程序写入时间窗
   b.scrollTop = v;
   if (typeof window !== "undefined" && window.__scrollDebug) {
     try { console.log("[scroll]", tag || "?", cur, "->", v, "(max " + max + ")"); } catch (e) { }
@@ -147,8 +150,8 @@ function setBoxTop(b, want, tag) {
  *
  * 为什么需要它：`scrollTop` 只认「值握手」和「真实输入」两种解释，而有一类
  * 位置变化**没有任何人赋值** —— 是浏览器在内容变矮时自己把 `scrollTop` 夹小的。
- * 前面几次修的就是这类：`reset_text` 清理型分支先 `h.bubble.remove()`、`sealSegment`
- * 把正文清空、`trimMessages` 砍掉最旧几行，`scrollHeight` 在一帧内掉掉几百上千像素，
+ * 前面几次修的就是这类：切会话重铺、`trimMessages` 砍掉最旧几行，
+ * `scrollHeight` 在一帧内掉掉几百上千像素，
  * 浏览器就把 `scrollTop` 夹到新的上限，视口看起来就是「跳到很老的地方」。
  * 此时既没有 scroll 赋值可握手，也可能没有真实输入 —— 靠监听判不出来，
  * 只能在动 DOM **之前**把位置记下来，等布局稳定后量一次，差得离谱就还原。
@@ -187,10 +190,17 @@ function scrollBoxToEnd(b) {
   // 抢主线程，手感就是"划一下顿一下"。
   if (b._toEndQueued) return;
   b._toEndQueued = true;
-  // 两帧都走 setBoxTop：以前第二帧是裸写 `b.scrollTop = b.scrollHeight`，
-  // 而那时候 `_progTop` 早被第一帧消费掉了，于是这一脚被 scroll 监听判成
-  // 用户上翻 —— 交付前后「跟随态被误关」一半是它干的。
-  const go = () => { setBoxTop(b, b.scrollHeight, "toEnd"); };
+  // 两帧都走 setBoxTop：第二帧才是图片/表格撑高之后的那一脚，
+  // 落点必须和第一帧一样夹在合法范围内（裸写 `scrollHeight` 会被浏览器夹掉）。
+  //
+  // 执行前再确认一次开关：这两帧可能是**人手滚动之前**就排好的，等它们跑起来
+  // 用户已经把视口翻上去了（`autoScroll` 被置 false），这时还贴底就是把他
+  // 一把拽回来 —— 观感「滚一下被弹下来」，思考中尤其明显。
+  const go = () => {
+    const tb = b._tab;
+    if (tb && tb.autoScroll === false) return;
+    setBoxTop(b, b.scrollHeight, "toEnd");
+  };
   if (typeof requestAnimationFrame !== "function") {
     b._toEndQueued = false;
     setTimeout(go, 0);
@@ -206,7 +216,7 @@ function scrollBoxToEnd(b) {
 /**
  * 把一张交付卡片的**顶边**送到视口下沿，而不是把内容滚到底。
  *
- * 卡片是追加在正文下方的新气泡（`botBubble` 走 appendChild），而正文 —— 也就是
+ * 卡片是追加在正文下方的新气泡，而正文 —— 也就是
  * 卡片「总结」段的那段话 —— 才是用户正在读的东西。滚到底等于把正文整体顶出屏幕上沿，
  * 卡片越高顶得越多（工具调用 / 改动文件 / 核验三块常常半屏以上），而且每次交付都
  * 必然走这条，所以观感是「一交付就往上跳一截」。贴底时滚到「卡片顶边 + PEEK」只移动
@@ -227,10 +237,9 @@ function scrollBoxToEnd(b) {
  * 但上面那一脚可能已经滚过了头，这时恰恰要把它拉回来才算「正文不动」。
  * 内容不足一屏时目标值为负，由浏览器自己夹到 0。
  *
- * 真正的赋值走 `setBoxTop`（见上面的注释），它在**容器**上记 `_progTop` / `_progAt`：
- * 25-tabs.js 的 scroll 监听靠这两个标记认「这一脚是程序踢的」。两帧里每一次
- * 真的赋值都要打招呼 —— 只打第一帧的话第二帧就是裸奔，那正是「跟随态被误关」
- * 的成因之一。
+ * 真正的赋值走 `setBoxTop`（见上面的注释）。它会夹取落点：调用方要的是
+ * 「卡片顶边 + PEEK」，而贴底时这个值可能超出 `scrollHeight - clientHeight`，
+ * 裸写就会被浏览器夹成一个更靠上的位置。
  */
 const CARD_PEEK = 8;
 function scrollCardIntoView(tab, card) {
@@ -466,16 +475,32 @@ function paintUserBubble(b, text, linkify) {
   return b;
 }
 
+/** 比气泡内容用：空白折叠再比（Markdown 渲染后的空白与源文本不一一对应）。 */
+function squashSpace(s) {
+  return String(s || "").replace(/\s+/g, " ").trim();
+}
+
 function addUserTo(tab, text, attachmentNames, prepend) {
-  const inner = addRow("user", tab, prepend);
-  if (!inner) return null;
-  const b = document.createElement("div");
-  b.className = "bubble";
   let content = text || "";
   // 名字由 attachLabel 生成，已经自带图标（📎 / 📄 / 📁 / 🖼），这里不再加前缀
   if (attachmentNames && attachmentNames.length) {
     content = attachmentNames.join("、") + (content ? "\n\n" + content : "");
   }
+  // 相邻重复守卫：末尾已经是「同一句话、后面还没有回复」的用户行时直接复用它。
+  // 触发场景很具体：按发送就先画一条，后端 busy 时那条并没进会话（见 send 里
+  // h.busyError 分支），用户再按一次，于是上下两条一模一样的用户气泡，历史里只有一条。
+  const box = tab ? tab.box : curBox();
+  const last = (!prepend && box) ? box.lastElementChild : null;
+  const old = (last && last.classList.contains("user"))
+    ? last.querySelector(".bubble") : null;
+  if (old && squashSpace(old.textContent) === squashSpace(content)) {
+    old._reused = true;    // 复用的是已有行，调用方别把它当本轮临时气泡摘掉
+    return old;
+  }
+  const inner = addRow("user", tab, prepend);
+  if (!inner) return null;
+  const b = document.createElement("div");
+  b.className = "bubble";
   paintUserBubble(b, content);
   inner.appendChild(b);
   return b;
@@ -489,12 +514,28 @@ function addBotTo(tab, prepend) {
   const inner = addRow("bot", tab, prepend);
   if (!inner) return null;
   // noScroll：往回铺历史时别把视口滚到底（stat 行/工具行都会顺手滚一下）
-  const holders = { inner, tools: null, bubble: null, stat: null, text: "",
-                    tab, noScroll: !!prepend };
+  const holders = { inner, stat: null, text: "", tab, noScroll: !!prepend };
   // 熄屏中断时要把提示写到「当前」这一个气泡上；后台标签的气泡不该被它抢走。
   // 往回加载历史时更不能抢：那不是"正在生成的那一条"。
   if (!prepend && (!tab || (curTab() && curTab() === tab))) S.lastBot = holders;
   return holders;
+}
+
+/**
+ * 人工作业回执：一行灰字，**不占用户气泡**。
+ *
+ * 它说的是「人把哪件活做完了」，是框架事件；用户从没打过这句话。
+ * 往回铺历史（prepend）时也不许滚动 —— 否则往回翻一页就被弹到底部。
+ */
+function addHandoffTo(tab, text, prepend) {
+  const h = addBotTo(tab, prepend);
+  if (!h) return;
+  const d = document.createElement("div");
+  d.className = "notice";
+  d.textContent = text || "";
+  h.inner.appendChild(d);
+  h.noScroll = true;
+  if (!prepend) scrollToBottom();
 }
 
 
@@ -548,8 +589,6 @@ function thinkScrollEnd(d) {
   const b = d && d.querySelector(".think-body");
   if (!b) return;
   b.scrollTop = b.scrollHeight;
-  // 记下"这个位置是我自己写的"：scroll 监听靠它区分程序性赋值和用户拖动。
-  d._progTop = b.scrollTop;
   d._follow = true;
 }
 
@@ -577,8 +616,36 @@ function thinkBindScroll(d) {
     let px = ev.deltaY;
     if (ev.deltaMode === 1) px *= line;
     else if (ev.deltaMode === 2) px *= page;
-    d._follow = false;
-    d._progTop = -1;          // 人工滚动，别让 scroll 监听误判成程序性赋值
+    // 块内部还有余量 → 照旧由块自己吃掉；已经到头 → 把这一下让给会话。
+    //
+    // 以前无条件 preventDefault：滚到顶 / 滚到底也不外溢（CSS 还给 .think-body
+    // 加了 overscroll-behavior: contain），指针停在展开的思考块上时整页就滚不动，
+    // 用户读长思考时"想往上翻会话"完全没反应。现在只在块真的还有空间时接管。
+    // 找不到所属标签（块刚被搬走 / 历史回放）就维持原样，由块自己吃掉。
+    const max = Math.max(0, b.scrollHeight - b.clientHeight);
+    // 块内还有空间、而且是往上滚 → 用户在读旧内容，停跟随。
+    // 已经在底部时别置 false：往下滚没有 scroll 事件来把它恢复回来。
+    if (px < 0 && max > 0) d._follow = false;
+    const atEdge = (px < 0 && b.scrollTop <= 0) || (px > 0 && b.scrollTop >= max - 1);
+    // 用户读到这里想翻会话：只在能确定它属于主界面会话时才外溢。
+    // 判据是有没有 `_thinkH`（只有本文件的 thinkDockApply 会设它）：任务台的块
+    // （37-detached.js 的 dtThinkBlock）和历史回放的块都没有，这里退化成原来的
+    // "块自己吃掉"。**不能无条件兜底 curTab()** —— 那会拿任务台里的一下滚轮
+    // 去滚主界面的会话容器。
+    const th = d._thinkH;
+    const tab = atEdge && th ? (th.tab || curTab()) : null;
+    if (tab && tab.box && tab.box.isConnected) {
+      ev.preventDefault();
+      const box = tab.box;
+      const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
+      // 认成用户滚动：这一下由本函数自己搬到会话上，会话的 scroll 监听看不到
+      // 前置的 wheel（已被拦下），不手写这两笔，跟随开关就不会跟着变。
+      tab._userScrollAt = nowMs();
+      if (px < 0) tab.autoScroll = false;                 // 往上翻会话 → 停跟随
+      else if (gap - px < 80) tab.autoScroll = true;      // 往下滚到底 → 重新跟随
+      setBoxTop(box, box.scrollTop + px, "thinkEdge");
+      return;
+    }
     b.scrollTop += px;
     ev.preventDefault();      // 不传给 .sess-panel
     ev.stopPropagation();
@@ -587,8 +654,10 @@ function thinkBindScroll(d) {
   const body = d.querySelector(".think-body");
   if (!body) return;
   body.addEventListener("scroll", () => {
-    if (Math.abs(body.scrollTop - (d._progTop || 0)) < 2) return;
-    d._follow = false;
+    // 块自己的跟随开关也只认几何：贴到底就开始跟，往上翻就停。
+    // 不再用 `_progTop` 值握手 —— 程序性赋值（thinkScrollEnd 贴底、非跟随态
+    // 恢复位置）落到底部时本来就该保持跟随，落在中间本来就该是"用户在读旧内容"。
+    d._follow = body.scrollHeight - body.scrollTop - body.clientHeight < 8;
   }, { passive: true });
 }
 
@@ -674,14 +743,10 @@ function paintThinking(h, d) {
     body.textContent = h.reasoning;
     if (open) {
       if (d._follow) thinkScrollEnd(d);
-      else {
-        // 思考块是**独立**的滚动容器（`.think-body`，有自己的 max-height），
-        // 它不归 setBoxTop 管 —— 那个函数只处理消息区。这里保留裸写，
-        // 但必须同时记 `_progTop`，否则 thinkBindScroll 的 scroll 监听会
-        // 把这次恢复当成用户滚动、把 `_follow` 关掉。
-        body.scrollTop = keep;
-        d._progTop = body.scrollTop;
-      }
+      // 非跟随态：把位置原样恢复。`.think-body` 是独立滚动容器，不归 setBoxTop
+      // 管，裸写就行 —— 恢复到底部还是中部，由 scroll 监听的几何判定
+      // （`scrollHeight - scrollTop - clientHeight < 8`）自己收敛，不需要标记。
+      else body.scrollTop = keep;
     }
   }
   // 刚搬进停靠位的块：重新插入会把内部滚动清零，跟随态的话再贴回最新一次
@@ -734,32 +799,337 @@ function finishThinking(h) {
   paintThinking(h, d);
 }
 
+// ---------------------------------------------------------------------------
+// 回复的段模型：和任务台共用 02-segs-paint.js 这一套渲染
+// ---------------------------------------------------------------------------
+// 以前主界面是命令式建 DOM（delta 累加 h.text 再整段重画、trace 直接 append
+// 工具行、stage 直接 append 分隔），任务台是「维护 segs 快照 → 引擎增量铺」。
+// 同一件事两份实现，同一个 bug 要修两遍（37-detached.js 里「主界面早有这一行、
+// 任务台漏了这个分支」那类注释就是代价）。
+//
+// 现在主界面也维护一份 segs，追加 / 回填 / 替换的规则**照抄后端**的
+// `_chat_live_append` / `_chat_live_tool` / `_chat_live_reset`
+// （web_agent.py:2109 / :2199 / :2146）—— 两边吃同一份数据形状，才能走同一个
+// 渲染器；历史行和实时行长得一样，也由同一条代码保证。
+//
+// `h.text` 的含义没变：**当前这一段**正文（收尾定稿、任务历史、错误合并读它）。
+function chatSt(h) {
+  if (h.st) return h.st;
+  h.st = {
+    history: [], histKeys: [], histEls: [], histSid: "", histMore: null,
+    live: "", segs: [], trace: "", busy: "", running: true,
+    liveEl: h.inner, segKeys: [], segEls: [], segMoreEl: null,
+    toolRows: [], toolCap: 0, traceSig: "", anchorH: 0,
+    paintedSid: "", forceBottom: false,
+  };
+  h.painter = segsPainter({
+    st: h.st,
+    // 段直接铺在 .inner 里（和以前的 .tools / .bubble 同级），不套中间层
+    getLog: () => h.inner,
+    curKey: () => (h.tab ? (h.tab.key || "") : "") + "|" + (h.segId || ""),
+    // 主界面从来不调 paint(true)：历史行走自己的 renderMessages / paintAssistant，
+    // 引擎的 reset 分支在这条链上不会执行，makeRow / makeMore 只是必填占位。
+    makeRow: () => document.createElement("div"),
+    makeMore: () => null,
+    // 实时行就是 .inner 本身（不套中间层）；引擎认得这种注入，不会 appendChild 自环。
+    makeLiveRow: () => h.inner,
+    makeTraceRow: (t) => makeTraceRow({ name: t.name || "", args: t.args || "",
+                                       result: t.result || "", run: t.run }),
+    makeStageLine: (s) => buildStageDone({
+      kind: s.kind || "stage_done", name: s.name || "",
+      conclusion: s.text || "", auto: !!s.auto, final: !!s.final, flow: s.flow || "",
+    }),
+    parseTrace: (s) => parseTrace(s),
+    mdInto: (node, raw) => chatSegMd(h, node, raw),
+    // 往回铺历史（prepend）时不许把视口拽到底：那是用户正在翻的地方
+    nearBottom: () => !h.noScroll && nearBottom(h.tab),
+    pinHook: () => {},
+    pinBottom: () => { if (!h.noScroll) scrollToBottomTo(h.tab); },
+    // restoreViewport 要 {box, top, at, tab} 才认（少一个就静默 return）。
+    // 引擎给的快照里 box 已经有了：补上 tab，_userScrollAt 那段"用户自己动过就不抢"才生效。
+    restoreView: (log, snap) => restoreViewport({
+      box: snap.box || log, top: snap.top, at: snap.at, tab: h.tab || null,
+    }),
+    // 主界面的工具行从来不折（历史里也全列出来）：同一块界面别出现两种折叠规矩
+    maxTools: 1000000,
+    bodyClass: "bubble",
+    bodySel: ".bubble",
+    // 空串 = 不加类名（段直接铺在 .inner 里，没有"实时行"这个节点可标）
+    liveClass: "",
+  });
+  return h.st;
+}
+
+/**
+ * 某一段正文落地：末尾那段走 90ms 防抖（逐字流不跳），其余同步定稿。
+ *
+ * 防抖那一条是主界面独有的要求 —— 任务台是拉快照，主界面是吃 delta；
+ * 半截表格语法跳来跳去、每秒一次整篇重排都得靠它挡。
+ */
+function chatSegMd(h, node, raw) {
+  const st = h.st;
+  const els = st ? st.segEls : [];
+  const tail = els.length ? els[els.length - 1] : null;
+  const streaming = !!(st && st.running && tail && tail.el === node);
+  renderBubble(node, raw, !streaming);
+}
+
+function chatPaint(h) {
+  if (!h) return;
+  if (!h.painter) chatSt(h);
+  // 一段都还没有：别让引擎走兜底分支建出那个空气泡（界面上就是个空框）
+  if (!h.st || !h.st.segs.length) return;
+  // 合成到一帧一次：主界面吃的是 delta（一秒几十包），每包都按段数查一遍 DOM
+  // 是白烧；任务台那边是 1 秒一拍，所以它不需要这一层。
+  if (h._paintQueued) return;
+  h._paintQueued = true;
+  const run = () => {
+    h._paintQueued = false;
+    if (h.st && h.st.segs.length && h.painter) h.painter.paint(false);
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else setTimeout(run, 16);
+}
+
+/** 立即重铺：reset / 错误行这类「这一下就得看到结果」的场合用。 */
+function chatPaintNow(h) {
+  if (!h) return;
+  if (!h.painter) chatSt(h);
+  if (!h.st || !h.st.segs.length) return;
+  h._paintQueued = false;
+  h.painter.paint(false);
+}
+
+/** 这一轮最后一个正文段（工具行 / 阶段行不算）。 */
+function segTailText(st) {
+  for (let i = st.segs.length - 1; i >= 0; i--) {
+    const s = st.segs[i];
+    if (s && s.kind === "text") return s;
+  }
+  return null;
+}
+
+/** 封段：下一个 delta 另起一个 text 段。 */
 function sealSegment(h) {
-  if (h.bubble && h.bubble.textContent) {
-    h.bubble = null;
-    h.tools = null;
-    h.text = "";   // 必须一起清！否则下一段 delta 追加到旧文本上，前一段会整段重复
-  }
+  h.segOpen = false;
+  h.text = "";
 }
 
-function botTools(h) {
-  if (!h.tools) {
-    const d = document.createElement("div");
-    d.className = "tools";
-    h.inner.appendChild(d);
-    h.tools = d;
+/** 正文增量：连续正文并进同一段，中间夹了工具行就自然另起一段。 */
+function chatDelta(h, s) {
+  const st = chatSt(h);
+  let last = st.segs[st.segs.length - 1];
+  if (!h.segOpen || !last || last.kind !== "text") {
+    last = { kind: "text", text: "" };
+    st.segs.push(last);
+    h.segOpen = true;
   }
-  return h.tools;
+  last.text += s;
+  h.text += s;
+  chatPaint(h);
+  // 统计行永远是最后一行（stats 比正文晚到，但收尾重跑时可能反过来）：
+  // 新的正文段是 append 到 .inner 末尾的，不挪一下统计行就夹到正文前面去了。
+  if (h.stat && h.stat.parentNode === h.inner) h.inner.appendChild(h.stat);
 }
 
-function botBubble(h) {
-  if (!h.bubble) {
-    const b = document.createElement("div");
-    b.className = "bubble";
-    h.inner.appendChild(b);
-    h.bubble = b;
+/** 工具调用：建一段。参数 / 结果稍后回填到同一个 id 上（同 `_chat_live_tool`）。 */
+function chatTool(h, id, name) {
+  const st = chatSt(h);
+  sealSegment(h);
+  // run：这一行还在跑（绿色），拿到结果 / 这一轮收尾后置 false（蓝色）。
+  // 只进内存段模型，不进 messageSegs —— 历史里的工具行天然是完成态。
+  const seg = { kind: "tool", id: String(id || ""), name: String(name || ""),
+                args: "", result: "", ok: true, run: true };
+  st.segs.push(seg);
+  chatPaint(h);
+  // 秒表：后端执行期间一条事件都不发，没有这一行「跑 20 秒的搜索」和「卡死」
+  // 在界面上完全一样（用户报的就是这个）。直接改节点而不走段模型：它每秒一跳，
+  // 走模型等于每秒重铺一次；而这段时间本来就没有事件，引擎不会来抢这一行。
+  const t0 = Date.now();
+  seg._tick = setInterval(() => {
+    const i = h.st ? h.st.segs.indexOf(seg) : -1;
+    const n = i >= 0 ? h.st.segEls[i] : null;
+    const tr = n && n.el ? n.el.querySelector(".tr") : null;
+    if (!tr) { clearInterval(seg._tick); seg._tick = 0; return; }
+    tr.textContent = "运行中 " + Math.round((Date.now() - t0) / 1000) + "s";
+    // 兜底补色：凡是有秒表的行就一定在跑，不管段模型是从哪条路径铺出来的
+    // （任务台的快照、主界面的 SSE 都在这条链上），一秒内必定绿。
+    n.el.classList.toggle("running", !!seg.run);
+  }, 1000);
+}
+
+function chatToolFind(h, id) {
+  const st = h && h.st;
+  if (!st) return null;
+  const tid = String(id || "");
+  for (let i = st.segs.length - 1; i >= 0; i--) {
+    const s = st.segs[i];
+    if (s && s.kind === "tool" && String(s.id || "") === tid) return s;
   }
-  return h.bubble;
+  return null;
+}
+
+/** 参数到了：压成一行短串（全文留在 title 里，见 toolArgsBrief）。 */
+function chatToolArgs(h, id, args) {
+  const seg = chatToolFind(h, id);
+  if (!seg) return;
+  seg.args = (typeof args === "string") ? args : toolArgsBrief(seg.name, args);
+  chatPaint(h);
+}
+
+function chatToolResult(h, id, ok, summary) {
+  const seg = chatToolFind(h, id);
+  if (!seg) return;
+  if (seg._tick) { clearInterval(seg._tick); seg._tick = 0; }
+  seg.result = String(summary || "");
+  seg.ok = ok !== false;
+  seg.run = false;
+  chatPaint(h);
+}
+
+/** 把这一轮挂着的秒表全停掉（chatFlush 调用），顺手摘掉还亮着的运行态。 */
+function chatTicksStop(st) {
+  const segs = st && st.segs;
+  if (!segs) return;
+  for (const s of segs) if (s && s._tick) { clearInterval(s._tick); s._tick = 0; }
+  // 结果事件丢了（断流 / id 对不上）的工具段收不到 chatToolResult，run 会一直挂着。
+  // 这里一并置回完成态，节点同改 —— 不指望后面还有一次重绘来纠正。
+  segs.forEach((s, i) => {
+    if (!s || !s.run) return;
+    s.run = false;
+    const n = st.segEls && st.segEls[i];
+    if (n && n.el) n.el.classList.remove("running");
+  });
+}
+
+/** 轨迹文本：拆成工具行，同一条轨迹重复下发（补发 / 重放）只画一次。 */
+function chatTrace(h, raw) {
+  const st = chatSt(h);
+  if (!h.traceRows) h.traceRows = new Set();
+  let add = 0;
+  for (const t of parseTrace(raw)) {
+    const key = t.name + "|" + t.args;
+    if (h.traceRows.has(key)) continue;
+    h.traceRows.add(key);
+    st.segs.push({ kind: "tool", name: t.name || "", args: t.args || "",
+                   result: t.result || "", ok: t.ok !== false });
+    add++;
+  }
+  if (!add) return;
+  sealSegment(h);
+  chatPaint(h);
+}
+
+/** 流程某一步开始（只占一行标题，正文不占）。 */
+function chatStage(h, s) {
+  const st = chatSt(h);
+  sealSegment(h);
+  st.segs.push({ kind: "stage", name: String((s && (s.name || s.label)) || "") });
+  chatPaint(h);
+}
+
+/** 流程某一步的结论。 */
+function chatStageDone(h, d) {
+  const st = chatSt(h);
+  sealSegment(h);
+  st.segs.push({
+    kind: "stage_done", name: String((d && d.name) || ""),
+    text: String((d && d.conclusion) || ""), auto: !!(d && d.auto),
+    final: !!(d && d.final), flow: (d && d.flow) || "",
+  });
+  chatPaint(h);
+}
+
+/**
+ * reset_text：交卷卡片 / 抹掉正文里手写的调用标记 / 打回清屏。
+ *
+ * 段操作照抄后端的 `_chat_live_reset`：**只替换末尾那段正文**，前面画过的段和
+ * 工具行留着。以前这里是整块 DOM 重建（remove 气泡再画、或 innerHTML 重画整段），
+ * 用户看到的是「结果把过程盖掉了」加上交付那一下整篇 markdown 重算。
+ */
+function chatResetText(h, raw) {
+  const st = chatSt(h);
+  const next = String(raw || "");
+  const tail = segTailText(st);
+  const prose = (tail && tail.text) || "";
+  const isCard = /^\s*\*\*(工具调用|已停止|已中断)\*\*/.test(next);
+  // 打回：后端发的是真空串，而这一轮确实说过话 —— 那段正是被驳回的原因，
+  // 留下来，重跑另起一段（以前跟着「清理型」一起删，上一轮正文当场消失）。
+  const isBack = !next && !!prose.trim()
+    && /打回|驳回/.test(h.inner ? h.inner.textContent : "");
+  if (isCard && cardHasSummary(next) && prose.trim()) {
+    // 交付卡片：过程留着（它就是这一轮说的话），卡片去掉重复的「总结」段另起一段
+    h.segOpen = false;
+    const cardSeg = { kind: "text", text: stripCardSummary(next) };
+    st.segs.push(cardSeg);
+    h.segOpen = true;
+    h.text = next;
+    chatPaintNow(h);
+    // 卡片不滚到底：它是追加在正文下方的，滚到底会把正文整体顶出屏幕上沿，
+    // 而正文（卡片「总结」段那段话）才是用户在读的。只在原本就贴底时动。
+    const n = st.segEls.length ? st.segEls[st.segEls.length - 1] : null;
+    if (n && n.el) {
+      // 卡片是一次性到齐的、不是流式：立刻定稿。走 90ms 防抖的话这一刻卡片还是
+      // 空白，下面「滚到卡片顶边」量到的高度是 0，等于不滚（交付就跳到底了）。
+      renderBubble(n.el, cardSeg.text, true);
+      if (!h.tab || h.tab.autoScroll !== false) scrollCardIntoView(h.tab, n.el);
+    }
+    return;
+  }
+  h.segOpen = false;
+  if (isBack || !next) {
+    // 纯清屏（打回 / 正文里 XML 标记的清理）：界面上本来就没有多余内容
+    h.text = "";
+    return;
+  }
+  // 已停止 / 已中断的卡片、以及清理型 reset：换掉末尾那段正文
+  if (tail) {
+    if (tail.text === next) { h.text = next; return; }   // 源没变：DOM 一个字都不动
+    tail.text = next;
+  } else {
+    st.segs.push({ kind: "text", text: next });
+  }
+  h.segOpen = true;
+  h.text = next;
+  chatPaint(h);
+}
+
+/** 收尾：把防抖里那次重绘立刻定稿，本轮不再当「流式」。 */
+function chatFlush(h) {
+  const st = h && h.st;
+  if (!st) return;
+  st.running = false;
+  // 秒表必须在这一刻全收：工具段的「运行中 Ns」定时器平时只在 chatToolResult 里清，
+  // 结果事件丢了（断流 / id 对不上）就一直跳，而且会跨轮累积 —— 段还留在 st.segs 里，
+  // 每秒写一次 textContent，白白让页面永远醒着。
+  chatTicksStop(st);
+  const seg = segTailText(st);
+  if (!seg) return;
+  const n = st.segEls[st.segs.indexOf(seg)];
+  if (!n || !n.el) return;
+  if (n.el._mdTimer) { clearTimeout(n.el._mdTimer); n.el._mdTimer = 0; }
+  renderBubble(n.el, seg.text || "", true);
+}
+
+/** 末尾补一段提示（断流 / 熄屏 / 已停止）：不覆盖已经画过的段。 */
+function chatNote(h, text) {
+  const st = chatSt(h);
+  h.segOpen = false;
+  st.segs.push({ kind: "text", text: String(text || "") });
+  chatPaint(h);
+}
+
+/** 错误行并进末尾那段正文，并把这一段标红。 */
+function chatError(h, msg) {
+  const st = chatSt(h);
+  const tail = segTailText(st);
+  h.text = (h.text ? h.text + "\n\n" : "") + "（错误：" + msg + "）";
+  if (tail) tail.text = h.text;
+  else st.segs.push({ kind: "text", text: h.text });
+  h.segOpen = true;
+  chatPaintNow(h);
+  const n = st.segEls.length ? st.segEls[st.segEls.length - 1] : null;
+  if (n && n.el) n.el.classList.add("error");
 }
 
 // 历史里的工具轨迹是 agent_llm._make_trace 拼出来的一段纯文本，每行长这样：
@@ -858,6 +1228,12 @@ function segsPaintedText(segs) {
 function renderMessages(history, tab) {
   clearMessages(tab);
   paintRecords(history, tab || null, false);
+  // 中途插话（tryInject）画的那条 `.row.inject` 不在历史里 —— 后端吸收之后才会
+  // 变成一条真的。clearMessages 已经把整个面板清空，所以这里通常是空转；
+  // 显式再摘一遍是把这个契约写下来：重铺的结果里只许有历史行，
+  // 否则同一句话会和重画出来的那条并排显示两遍。
+  const bx = tab ? tab.box : curBox();
+  if (bx) for (const n of bx.querySelectorAll(".row.inject")) n.remove();
   // 历史里**没有**选择题卡片（它属于某一步工具调用，历史里只留那条 ask_user 轨迹行）。
   // 已经收尾的那些（答过 / 失效）照账本补回成一行记录 —— 不补的话，切一次标签
   // 那张"✓ 已选择：X"就凭空消失，用户以为没选上。
@@ -885,6 +1261,17 @@ function paintRecords(history, tab, prepend) {
   if (prepend) order.reverse();
   for (const i of order) {
     const m = all[i];
+    // 人工作业回执是**框架事件**（人把哪件活做完了），不是用户说的话。
+    // 以前它当 user 消息入库，界面就冒出一条带机器指令的用户气泡 ——
+    // 用户看到"自己没发过的提问"。见后端 Session.append(kind=)。
+    if (m.kind === "handoff") {
+      addHandoffTo(tab, m.content || "", prepend);
+      continue;
+    }
+    // 用户中途补充：当轮已经画过一条 .inject 气泡（见 30-chat 的插入回收），
+    // 后端又把它落进历史（Session.append(kind="inbox")，为的是多步流程下一步
+    // 还能看到）—— 这里回放时跳过，否则同一句话出现两个气泡。
+    if (m.kind === "inbox") continue;
     if (m.role === "user") {
       addUserTo(tab, m.content || "", null, prepend);
       continue;
@@ -912,66 +1299,79 @@ function paintAssistant(h, m) {
     d.querySelector(".think-body").textContent = h.reasoning;
     paintThinking(h, d);         // 默认折叠：标题写「点这里展开」
   }
+  const st = chatSt(h);
+  st.segs = messageSegs(m);
+  st.running = false;            // 历史是定稿：正文直接落地，不走逐字防抖
+  chatPaintNow(h);
+  // 这一轮的用量（耗时 / tokens / 缓存命中）跟着记录存在界面文件里，
+  // 刷新后照样把那行统计画回去 —— 以前只有流式那一刻能看到。
+  if (m.stats) addStatRow(h, m.stats);
+}
+
+/**
+ * 一条 assistant 记录 → 段序列（形状和后端 `_chat_live` 的 segs 一样）。
+ *
+ * 以前这里是命令式一段段建 DOM（工具→容器、阶段→分隔、正文→气泡），和
+ * handleEvent 的实时路径各写一份，于是同一个规则要改两处、同一个 bug 两处都犯。
+ * 现在两边都先归约成 segs 再交给 02-segs-paint.js —— 历史行和实时行长得一样，
+ * 由同一条代码保证。
+ *
+ * 有两种形状：
+ *   · 新记录有 `segs`：这一轮**真实画过的段**（旁白 / 工具行按到达顺序交错），
+ *     照它铺就能 1:1 还原当时的样子 —— 这是界面文件存在的理由；
+ *   · 老记录只有 `trace` + 正文：退回以前的铺法（工具全堆开头 + 一段正文）。
+ */
+function messageSegs(m) {
+  const out = [];
   if (Array.isArray(m.segs) && m.segs.length) {
     for (const s of m.segs) {
       if (!s) continue;
       if (s.kind === "tool") {
-        botTools(h).appendChild(makeTraceRow({
-          name: s.name || "", args: s.args || "", result: s.result || "",
-        }));
-      } else if (s.kind === "stage") {
-        // 多步流程的分隔：只画一条线，不打断下面的正文
-        addStageBar(h, { label: s.text || "", index: 0, total: 0 });
-      } else if (s.kind === "stage_done") {
-        addStageDone(h, { name: s.name || "", auto: !!s.auto, conclusion: s.text || "",
-                          final: !!s.final, flow: s.flow || "" });
+        out.push({ kind: "tool", id: s.id, name: s.name || "", args: s.args || "",
+                   result: s.result || "", ok: s.ok !== false });
+      } else if (s.kind === "stage" || s.kind === "stage_done") {
+        out.push({ kind: s.kind, name: s.name || "", text: s.text || "",
+                   auto: !!s.auto, final: !!s.final, flow: s.flow || "" });
       } else if (s.text) {
-        // 历史正文也过一遍净化：模型偶尔会把上下文里的 <trace> 原样复述出来
-        botBubble(h).innerHTML = mdToHtml(sanitizeText(s.text));
-        sealSegment(h);      // 下一段另起气泡 / 工具容器
+        out.push({ kind: "text", text: String(s.text) });
       }
     }
   } else {
-    // 先按轨迹还原工具行，再写正文 —— 和实时渲染的顺序（工具→正文）一致。
     for (const t of parseTrace(m.trace)) {
-      botTools(h).appendChild(makeTraceRow(t));
+      out.push({ kind: "tool", name: t.name || "", args: t.args || "",
+                 result: t.result || "", ok: t.ok !== false });
     }
-    sealSegment(h);
   }
-  // 这一段是「结果」：**先画过程**（模型这一轮说的那段，就是总结），
-  // 再画卡片，且卡片去掉重复的「总结」段 —— 否则同一段话出现两遍。
+  // 这一段是「结果」：**先画过程**（模型这一轮说的那段，就是总结），再画卡片，
+  // 且卡片去掉重复的「总结」段 —— 否则同一段话出现两遍。
   // 已停止 / 已中断的卡片没有「总结」段（末尾是「停止前」），整张画出来即可。
   const card = m.card || "";
   const proc = card ? (m.content || "") : "";
   // 「过程」能不能单独画：有正文、没被截断、并且 segs 里还没画过正文
-  // （用 segsPaintedText 而不是 segsEndWith：content 现在是多段旁白的拼接，
-  // 和「最后一段正文」永远不相等，接 segsEndWith 会恒 true → 正文画两遍）
-  const keepProc = !!proc && !isClippedReply(proc) && !segsPaintedText(m.segs);
+  const painted = out.some((s) => s.kind === "text" && String(s.text || "").trim());
+  const keepProc = !!proc && !isClippedReply(proc) && !painted;
   if (card && cardHasSummary(card) && keepProc) {
-    botBubble(h).innerHTML = mdToHtml(sanitizeText(proc));
-    sealSegment(h);
-    botBubble(h).innerHTML = mdToHtml(sanitizeText(stripCardSummary(card)));
-  } else if (card && cardHasSummary(card) && proc && !isClippedReply(proc)) {
+    out.push({ kind: "text", text: proc });
+    out.push({ kind: "text", text: stripCardSummary(card) });
+  } else if (card && cardHasSummary(card)) {
     // 过程已经在 segs 里画过了：只补卡片（照样去掉总结段，别又画一遍）
-    botBubble(h).innerHTML = mdToHtml(sanitizeText(stripCardSummary(card)));
+    out.push({ kind: "text", text: stripCardSummary(card) });
   } else if (card) {
-    // 没有「总结」段（已停止 / 已中断）或正文被截断：整张画出来最稳
-    botBubble(h).innerHTML = mdToHtml(sanitizeText(card));
-  } else if (m.content && !segsPaintedText(m.segs)) {
-    // 没有 segs（老记录）或 segs 里一段正文都没有，才按 content 补一份。
-    // 有 segs 的话上面循环已经 1:1 画过了，这里再画就是同一段话出现两遍。
-    botBubble(h).innerHTML = mdToHtml(sanitizeText(m.content));
+    out.push({ kind: "text", text: card });
+  } else if (m.content && !painted) {
+    // 没有 segs（老记录）或 segs 里一段正文都没有，才按 content 补一份
+    out.push({ kind: "text", text: String(m.content) });
   }
-  // 这一轮的用量（耗时 / tokens / 缓存命中）跟着记录存在界面文件里，
-  // 刷新后照样把那行统计画回去 —— 以前只有流式那一刻能看到。
-  if (m.stats) addStatRow(h, m.stats);
+  return out;
 }
 
 // 历史里的一条工具轨迹还原成工具行。抽出来是因为 renderMessages 和
 // handleEvent 的 trace 分支以前各写了一份一模一样的建节点代码。
 function makeTraceRow(t) {
   const d = document.createElement("div");
-  d.className = "tool-row";
+  // 工具名配色：运行中绿（.running），跑完 / 历史还原回默认蓝。
+  // 历史调用不带 run 字段，天然是完成态。
+  d.className = t.run ? "tool-row running" : "tool-row";
   d.innerHTML = '<span class="tn"></span> <span class="ta"></span> <span class="tr"></span>';
   d.querySelector(".tn").textContent = t.name;
   d.querySelector(".ta").textContent = t.args ? "(" + t.args + ")" : "";
@@ -1026,7 +1426,10 @@ function paintHistoryInto(tab) {
       // 超了就清空重铺一次（第二次一定干净）。
       // 计数要排除 `.ask-hist`（renderMessages 补画的选择题折叠记录）：那不是消息行，
       // 算进去会让这个"多了一份"的判断在正常历史下也成立，白重铺一遍。
-      if (tab.box && tab.box.querySelectorAll(".row:not(.ask-hist)").length > hist.length + 1) {
+      // 不再留 "+1" 的余量：这个检查点在 paintLoadMore 之前，面板里此时只有历史行
+      // 和 ask-hist，「加载更早」那一行还没建；`.lazy-hint` 占位不是 .row，也不计入。
+      // 多出任何一条就是多了一份，重铺一次（renderMessages 会先清空，第二次一定干净）。
+      if (tab.box && tab.box.querySelectorAll(".row:not(.ask-hist)").length > hist.length) {
         renderMessages(hist, tab);
       }
       // 顶部「加载更早」：还有更旧的才出现
@@ -1131,67 +1534,8 @@ async function loadOlder(tab) {
 }
 
 // ---------------------------------------------------------------------------
-// 工具调用 / 统计
+// 工具参数 / 结果的显示口径（压缩成一行、悬停看全文）
 // ---------------------------------------------------------------------------
-const toolNodes = {};   // 本轮内 id -> 行元素
-
-function addToolCall(h, id, name) {
-  const d = document.createElement("div");
-  d.className = "tool-row";
-  d.innerHTML = '<span class="tn"></span> <span class="ta"></span> <span class="tr"></span>';
-  d.querySelector(".tn").textContent = name;
-  // 默认一行显示、超出省略。点行切换展开，悬停看 title 里的全文。
-  d.addEventListener("click", () => {
-    d.classList.toggle("expanded");
-    d.title = d.classList.contains("expanded") ? "点击收起" : (d._tip || "");
-  });
-  d.title = "";
-  d._name = name;        // 参数压缩靠它：tool_args 事件只带 id，不带工具名
-  botTools(h).appendChild(d);
-  toolNodes[id] = d;
-  toolTick(d);           // 起秒表：长任务至少让用户看出「还在动」
-  scrollToBottom();
-}
-
-// 工具行秒表。
-//
-// 后端只在「调用前」发 tool、在「返回后」发 tool_result（web_agent.py 的
-// _flow_events 一带），中间执行期间 SSE 一条事件都没有。于是 search_text
-// 在一个四万文件的树里跑二十秒，界面上和一个真卡死的工具**完全不可区分** ——
-// 用户报的「这个命令好像卡死了」就是这么来的（实测同参数秒级返回，工具本身没问题）。
-//
-// 纯本地计时：不发请求、不改后端、不碰任何接口。节点可能被重铺整个拔掉
-// （切会话 / dtPaintChat 清空容器），所以每跳自己查一次 isConnected 就停表，
-// 不指望调用方记得清。
-function toolTick(d) {
-  const start = Date.now();
-  d._startTs = start;
-  const el = d.querySelector(".tr");
-  if (!el) return;
-  el.textContent = "运行中…";     // 先给个字，别让用户等一秒空窗
-  d._timer = setInterval(() => {
-    if (!d.isConnected) { clearInterval(d._timer); d._timer = 0; return; }
-    el.textContent = "运行中 " + Math.round((Date.now() - start) / 1000) + "s";
-  }, 1000);
-}
-
-// 更新悬停提示：把工具名/参数/结果拼成一段完整文本
-function refreshToolTip(d) {
-  if (!d) return;
-  const parts = [];
-  const tn = d.querySelector(".tn"), ta = d.querySelector(".ta"), tr = d.querySelector(".tr");
-  if (tn && tn.textContent) parts.push(tn.textContent);
-  // 正文里 .ta 是**压过**的短串，悬停要看全文 —— _argsFull 存的才是原始 JSON。
-  // 没有 _argsFull（历史消息重铺等老路径）就退回已渲染的那段。
-  const af = (d._argsFull !== undefined) ? d._argsFull : ((ta && ta.textContent) || "");
-  const raw = (af.charAt(0) === "(" && af.charAt(af.length - 1) === ")")
-    ? af.slice(1, -1) : af;
-  if (raw) parts.push("(" + raw + ")");
-  if (tr && tr.textContent) parts.push(tr.textContent);
-  d._tip = parts.join("\n");
-  if (!d.classList.contains("expanded")) d.title = d._tip;
-  return parts;
-}
 
 // 取末段文件名：远程路径动辄 `ssh://user@host:9400/data/dev/bsp/my_project/...`
 // 几十个字符，铺在参数位上看不出是哪个文件。
@@ -1212,7 +1556,6 @@ function toolCut(s, n) {
 // 一次调用就铺满两行多，把同一行右边的「→ 命中 N 处」「→ 读取第 N 行起 M 行」
 // 整个挤到看不见（截图实证）。参数本身对用户没信息量，有用的是「查了什么、
 // 读了哪个文件的哪一段」，所以按工具名各给一种紧凑写法。
-// 全文不丢：挂进 _argsFull，悬停（refreshToolTip）时照原样显示。
 function toolArgsBrief(name, args) {
   if (!args || typeof args !== "object") return "";
   const g = (k) => (args[k] == null ? "" : String(args[k]));
@@ -1246,32 +1589,6 @@ function toolArgsBrief(name, args) {
   }
 }
 
-function setToolArgs(id, args) {
-  const d = toolNodes[id];
-  if (!d) return;
-  const full = typeof args === "string" ? args : JSON.stringify(args || {});
-  const name = d._name || (d.querySelector(".tn") || {}).textContent || "";
-  const brief = (typeof args === "string") ? args : toolArgsBrief(name, args);
-  d._argsFull = full || "";        // 悬停看全文用
-  d.querySelector(".ta").textContent = brief ? "(" + brief + ")" : "";
-  refreshToolTip(d);
-  scrollToBottom();
-}
-
-function setToolResult(id, ok, summary) {
-  const d = toolNodes[id];
-  if (!d) return;
-  if (d._timer) { clearInterval(d._timer); d._timer = 0; }   // 停表
-  if (!ok) d.classList.add("failed");
-  const el = d.querySelector(".tr");
-  // 超过 1 秒才带耗时：几十毫秒的工具每行都挂个「12ms」纯是噪声。
-  // _startTs 缺失（历史重铺的节点没走 addToolCall）就当 0，不显示。
-  const used = d._startTs ? (Date.now() - d._startTs) : 0;
-  el.textContent = "→ " + (summary || "") + (used >= 1000 ? " · " + fmtMs(used) : "");
-  el.classList.toggle("bad", !ok);
-  refreshToolTip(d);
-  scrollToBottom();
-}
 
 // ---------------------------------------------------------------------------
 // 选择题（ask_user）：模型把选项推过来，用户点一下，答案经 /api/ask/answer 送回
@@ -1676,6 +1993,83 @@ function handoffTime(ts) {
     + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
+/**
+ * 「✎ 自定义…」输入框：把原有选项整排藏掉，换成一个输入框 + 发送 / 取消。
+ *
+ * ask 卡和 handoff 卡共用这一份。两处各抄一遍必然走偏（一处补了 Enter 提交、
+ * 另一处忘了），而它们的差别只有「提交之后干什么」，那件事交给 onCommit。
+ *
+ * opts：`.ask-opts` 容器（`.ask-opts.custom` 的隐藏规则见 style.css）。
+ *   o.multi          多选：按钮写「加入」而不是「发送」
+ *   o.placeholder    输入框占位文案
+ *   o.onCommit(text) 提交。返回 false = 内容不合法，输入框留着让人改；
+ *                    其它返回值都当成功，输入框自动收起。
+ *   o.onEmpty()      写了空白就按发送时说什么（不给就什么都不说）
+ *   o.disabled()     这一问 / 这张卡已经收尾，不再接受提交
+ */
+function openCustomBox(opts, o) {
+  o = o || {};
+  // 已经开着就不再叠一层（连点两下的场景）
+  if (!opts || opts.querySelector(".ask-custom")) return false;
+  // 原有按钮整排先藏起来 —— **不删节点**：取消时要原样回来，多选已勾的
+  // 状态也还在里面
+  opts.classList.add("custom");
+
+  const wrap = document.createElement("div");
+  wrap.className = "ask-custom";
+
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.className = "ask-custom-in";
+  inp.placeholder = o.placeholder || (o.multi ? "写一项加进去" : "写答案，回车发送");
+  // 后端 `_norm_item` 就把备注截到 400 字，输入框先按同口径拦一下：
+  // 否则人写了 600 字，提交后进模型的只剩前 400 字，且没有任何提示。
+  inp.maxLength = 400;
+
+  const go = document.createElement("button");
+  go.type = "button";
+  go.className = "ask-opt ask-custom-go";
+  go.textContent = o.multi ? "加入" : "发送";
+
+  const no = document.createElement("button");
+  no.type = "button";
+  no.className = "ask-opt ask-custom-no";
+  no.textContent = "取消";
+
+  const close = () => {
+    wrap.remove();
+    opts.classList.remove("custom");
+  };
+
+  const commit = () => {
+    if (o.disabled && o.disabled()) return;
+    const text = String(inp.value || "").trim();
+    if (!text) {
+      // 没有 hint 行可写的卡片（handoff）就改占位文案顶一句，不新增长高
+      if (o.onEmpty) o.onEmpty();
+      else inp.placeholder = "请先写点内容再发送";
+      inp.focus();
+      return;
+    }
+    if (o.onCommit && o.onCommit(text) === false) { inp.focus(); return; }
+    close();
+  };
+
+  go.addEventListener("click", commit);
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commit(); }
+    else if (e.key === "Escape") { e.preventDefault(); close(); }
+  });
+  no.addEventListener("click", close);
+
+  wrap.appendChild(inp);
+  wrap.appendChild(go);
+  wrap.appendChild(no);
+  opts.appendChild(wrap);
+  inp.focus();
+  return true;
+}
+
 function collapseHandoff(card, text, bad) {
   if (!card) return;
   if (card._tik) { clearInterval(card._tik); card._tik = null; }
@@ -1688,20 +2082,31 @@ function collapseHandoff(card, text, bad) {
   card.appendChild(line);
 }
 
-async function handoffAnswer(card, it, status) {
+/**
+ * 交回执。`note` 是用户自己写的那一句（「✎ 自定义…」进来的），不写就是空串。
+ *
+ * 后端 `_handle_handoff_done` 一直在读 `body["note"]`，存进 result 之后由
+ * `_handoff_resume_text` 拼成「用户备注：xxx」进续跑那一轮的 user 消息 ——
+ * 以前前端把 note 写死成空串，这条路等于断在最后一步，卡片上只剩「我完成了」
+ * 和「取消」两个按钮，人想说「做完了，但异常和预期不一样」只能等 AI 自己问。
+ */
+async function handoffAnswer(card, it, status, note) {
   if (!card || card._done) return;
   card._done = true;
   const h = card._h || null;
   const tab = (h && h.tab) || {};
   const title = it.title || "";
-  const okText = status === "done" ? "✓ 已完成：" + title : "✗ 已取消：" + title;
+  const noteText = String(note || "").trim();
+  // 折叠后是一行小字，备注截 60 字防撑爆；完整内容已经在 note 里送走了
+  const okText = (status === "done" ? "✓ 已完成：" + title : "✗ 已取消：" + title)
+    + (noteText ? "（备注：" + noteText.slice(0, 60) + "）" : "");
   collapseHandoff(card, okText + "（提交中…）");
   handoffDone[it.id] = true;
   try {
     const r = await api("/api/handoff/done", {
       ws: it.ws || tab.ws || "",
       sid: it.sid || tab.sid || "",
-      id: it.id, status: status, note: "",
+      id: it.id, status: status, note: noteText,
     });
     if (!r || !r.ok) { collapseHandoff(card, okText + "（没生效）", true); return; }
     // resumed=true 表示后端已经替你起了一轮续跑（那一轮早就结束了的情况）
@@ -1760,8 +2165,25 @@ function renderHandoff(h, it) {
   const b2 = document.createElement("button");
   b2.type = "button"; b2.className = "ask-opt"; b2.textContent = "✗ 取消这件事";
   b2.addEventListener("click", () => handoffAnswer(card, it, "cancelled"));
+  // 第三个出口：活做了，但结果不止「完成 / 没完成」两个字。
+  // 没有它的时候只能点「我完成了」交一张空回执，AI 下一轮得再问一遍「结果怎么样」，
+  // 等于把一次人工作业拆成两轮。自定义文本按「已完成 + 备注」提交，语义和
+  // `_handoff_resume_text` 的「用户备注」对齐；「取消」不给备注入口 —— 取消了
+  // 这件事本身就没有结果可报，最多补一句理由，那属于另发一条消息。
+  const b3 = document.createElement("button");
+  b3.type = "button"; b3.className = "ask-opt ask-custom-btn"; b3.textContent = "✎ 自定义…";
+  b3.title = "我完成了，但结果不止一句话，自己写";
+  b3.addEventListener("click", () => {
+    if (card._done) return;
+    openCustomBox(opts, {
+      placeholder: "写结果 / 备注，回车提交（算作已完成）",
+      disabled: () => !!card._done,
+      onCommit: (text) => { handoffAnswer(card, it, "done", text); },
+    });
+  });
   opts.appendChild(b1);
   opts.appendChild(b2);
+  opts.appendChild(b3);
   card.appendChild(opts);
 
   // 和 ask 卡一样夹在两段之间：卡片之前的正文留在旧气泡，点完后续写另起一段
@@ -1945,66 +2367,29 @@ function renderAsk(h, ask) {
   }
 
   function openCustom() {
-    // 已经开着就不再叠一层（连点两下的场景）
-    if (card._done || opts.querySelector(".ask-custom")) return;
-    // 原有按钮整排先藏起来 —— **不删节点**：取消时要原样回来，多选已勾的
-    // 状态也还在里面（`.ask-opts.custom` 的隐藏规则见 style.css）
-    opts.classList.add("custom");
-
-    const wrap = document.createElement("div");
-    wrap.className = "ask-custom";
-
-    const inp = document.createElement("input");
-    inp.type = "text";
-    inp.className = "ask-custom-in";
-    inp.placeholder = card._multi ? "写一项加进去，再点「确定」" : "写答案，回车发送";
-
-    const go = document.createElement("button");
-    go.type = "button";
-    go.className = "ask-opt ask-custom-go";
-    go.textContent = card._multi ? "加入" : "发送";
-
-    const no = document.createElement("button");
-    no.type = "button";
-    no.className = "ask-opt ask-custom-no";
-    no.textContent = "取消";
-
-    const close = () => {
-      wrap.remove();
-      opts.classList.remove("custom");
-    };
-
-    const commit = () => {
-      if (card._done) return;
-      const text = String(inp.value || "").trim();
-      if (!text) { hintMain.textContent = "请先写点内容再发"; inp.focus(); return; }
-      if (!card._multi) { submit(text); return; }   // 单选：自定义文本就是答案
-      // 多选：当成一个额外**已勾上**的选项加进选项区，用户还能继续勾别的再点确定。
-      // 这样走的是既有的「确定 → querySelectorAll(".ask-opt.on")」那条路，
-      // 提交格式和普通多选完全一样，后端不需要为自定义单开一条分支。
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "ask-opt on";
-      b.textContent = text;
-      b.title = text;
-      b._val = text;
-      b.addEventListener("click", () => { if (!card._done) b.classList.toggle("on"); });
-      opts.insertBefore(b, okBtn || null);
-      close();
-    };
-
-    go.addEventListener("click", commit);
-    inp.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { e.preventDefault(); commit(); }
-      else if (e.key === "Escape") { e.preventDefault(); close(); }
+    if (card._done) return;
+    // 输入框本体在 openCustomBox 里（handoff 卡共用同一份），这里只交代
+    // 「提交之后干什么」：单选就是答案，多选把文本加成一项已勾选项。
+    openCustomBox(opts, {
+      multi: card._multi,
+      placeholder: card._multi ? "写一项加进去，再点「确定」" : "写答案，回车发送",
+      disabled: () => !!card._done,
+      onEmpty: () => { hintMain.textContent = "请先写点内容再发"; },
+      onCommit: (text) => {
+        if (!card._multi) { submit(text); return; }   // 单选：自定义文本就是答案
+        // 多选：当成一个额外**已勾上**的选项加进选项区，用户还能继续勾别的再点确定。
+        // 这样走的是既有的「确定 → querySelectorAll(".ask-opt.on")」那条路，
+        // 提交格式和普通多选完全一样，后端不需要为自定义单开一条分支。
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ask-opt on";
+        b.textContent = text;
+        b.title = text;
+        b._val = text;
+        b.addEventListener("click", () => { if (!card._done) b.classList.toggle("on"); });
+        opts.insertBefore(b, okBtn || null);
+      },
     });
-    no.addEventListener("click", close);
-
-    wrap.appendChild(inp);
-    wrap.appendChild(go);
-    wrap.appendChild(no);
-    opts.appendChild(wrap);
-    inp.focus();
   }
 
   // 贴不贴底要在 append **之前**取：先 append 已经把这个容器的 scrollHeight 撑大，
@@ -2258,20 +2643,6 @@ function clearBusyHint(h) {
   if (h) h.busyEl = null;
 }
 
-/**
- * 多步流程：某一步开始了。
- *
- * 主界面不画进度条（那是任务台的活），但**必须**有个分隔 —— 否则三步的正文
- * 连着往下写，用户只会觉得模型一次说了两千字，看不出这是"第 2 步换了个人做"。
- */
-function addStageBar(h, st) {
-  const d = document.createElement("div");
-  d.className = "stage-bar";
-  d.textContent = st.label || "新的一步";
-  (h ? h.inner : msgBox).appendChild(d);
-  scrollToBottom();
-}
-
 // ---------------------------------------------------------------------------
 // 阶段结论的展开态：跨重绘记住
 // ---------------------------------------------------------------------------
@@ -2334,34 +2705,48 @@ function stageOpenSet(data, open) {
  *
  * 「用户点开/关掉之后」要一直保持：重铺不该把人的选择抹掉，见上面那本账。
  */
-function addStageDone(h, data) {
+/**
+ * 只造节点、不挂载：补画那条路（segs 引擎）要把它当一段塞进自己的序列里。
+ *
+ * 抽出来是为了「同一块结论只有一份构造代码」—— 以前主界面这块和任务台的
+ * dtStageLine 各写一份，折叠规则（最后一步默认铺开 / 自动摘录要标出来）
+ * 两边先后踩过同一个坑。
+ */
+function buildStageDone(data) {
   const d = document.createElement("details");
   d.className = "stage-done";
+  d._stageData = data;
   const s = document.createElement("summary");
   // 「自动摘录」= 模型没调 finish_stage，后端按默认顺序推进、拿正文尾部当结论。
   // 必须标出来：否则用户以为这段结论是模型正经写的，其实是兜底截的。
   const body = data.conclusion || "";
   // auto 必须排除：自动摘录就是正文尾部，展开等于把正文原样再贴一遍。
   const isFinal = !data.auto && !!data.final && String(data.flow || "") === "chat";
-  s.textContent = (data.auto ? "本步结论（自动摘录）" : "本步结论")
+  // kind=stage 是「这一步开始了」：只有一行标题、没有结论体。措辞和任务台的
+  // dtStageLabel 逐字一致 —— 两边各写一套的结果就是同一件事两种说法。
+  const done = String(data.kind || "stage_done") !== "stage";
+  s.textContent = (done ? (data.auto ? "本步结论（自动摘录）" : "本步结论") : "本步开始")
     + (data.name ? " · " + data.name : "")
-    + (body ? "（" + fmtNum(body.length) + (isFinal ? " 字）" : " 字，点开看）") : "");
-  const p = document.createElement("div");
-  p.className = "stage-done-body";
-  // 结论是模型写的 Markdown（标题 / 列表 / 表格 / 代码块都有）：以前走 textContent
-  // 全靠 white-space:pre-wrap 撑排版，** 和 # 这些标记原样露在页面上。
-  // 空结论保持原样，别渲染出一个空的 md 容器（那会多出一份外边距）。
-  if (body) p.innerHTML = mdToHtml(sanitizeText(body));
-  else p.textContent = "（这一步没写结论）";
+    + (done && body ? "（" + fmtNum(body.length) + (isFinal ? " 字）" : " 字，点开看）") : "");
   d.appendChild(s);
-  d.appendChild(p);
+  // 「这一步开始了」只有标题、没有体：给它硬塞一句「（这一步没写结论）」是错的
+  // ——那一步还没跑完。任务台的 dtStageLine 同样只在有文本时才建这一块。
+  if (body || done) {
+    const p = document.createElement("div");
+    p.className = "stage-done-body";
+    // 结论是模型写的 Markdown（标题 / 列表 / 表格 / 代码块都有）：以前走 textContent
+    // 全靠 white-space:pre-wrap 撑排版，** 和 # 这些标记原样露在页面上。
+    // 空结论保持原样，别渲染出一个空的 md 容器（那会多出一份外边距）。
+    if (body) p.innerHTML = mdToHtml(sanitizeText(body));
+    else p.textContent = "（这一步没写结论）";
+    d.appendChild(p);
+  }
   // 先恢复（重铺后仍是用户上次的样子），再绑事件写回。
   // 只读不写是不行的：用户点了要记下来，否则下一次重铺又收起。
   // 用户点过就以他的选择为准；没点过才用默认（最后一步展开）。
   d.open = stageOpenSeen(data) ? stageOpenGet(data) : isFinal;
   d.addEventListener("toggle", () => stageOpenSet(data, d.open));
-  (h ? h.inner : msgBox).appendChild(d);
-  scrollToBottom();
+  return d;
 }
 
 function addError(text) {
@@ -2418,7 +2803,7 @@ input.addEventListener("keydown", (e) => {
 
 sendBtn.addEventListener("click", () => {
   const t = curTab();
-  if (t && t.running) stop();  // 生成中 → 停止
+  if (t && t.running) stop("btn");  // 生成中 → 停止
   else send();                 // 空闲   → 发送
 });
 
@@ -2555,6 +2940,9 @@ async function syncActiveSessions() {
       t.lazy = true;                     // 后台标签：切过去时自动铺
     }
   }
+  // 这一轮是「刷新 / 断流后由后端跑完」的：前端没有任何 finally 会走到，
+  // 队列如果只在 finally 里出队，这条路上的排队消息永远不发。泵是那条路唯一的出口。
+  if (typeof queueKick === "function") queueKick();
 
   // 刷新页面 / 换窗口之后，正在等用户点的那张选择题会**消失**：卡片是走发起
   // 请求那条 SSE 推过来的，刷新就把连接断了，可后端 `_ask_wait` 还在那头阻塞
@@ -2672,7 +3060,54 @@ function liveMirrorOpen(t) {
   h.inner.appendChild(tip);
   const body = document.createElement("div");
   h.inner.appendChild(body);
-  m = { h, body, seq: -1, sig: "", painted: false };
+  m = { h, body, seq: -1, sig: "", painted: false, d: null,
+        bar: null, barLabel: "", busyEl: null };
+  // 段账本挂在这条临时气泡上：引擎靠它做前缀增量，气泡撤掉时整份一起丢
+  //（见 liveMirrorClose）。字段名和任务台的 DT.chat 一致 —— 那是引擎的约定。
+  m.st = {
+    history: [], histKeys: [], histEls: [], histSid: "", histMore: null,
+    live: "", segs: [], trace: "", busy: "", running: true,
+    liveEl: body, segKeys: [], segEls: [], segMoreEl: null,
+    toolRows: [], toolCap: 0, traceSig: "", anchorH: 0,
+    paintedSid: "", forceBottom: false,
+  };
+  m.painter = segsPainter({
+    st: m.st,
+    // 只画「实时那一条」，历史归 paintHistoryInto 管：引擎的 reset 分支永远
+    // 不会被走到（这里只调 paint(false)），所以 makeRow / makeMore 用不上。
+    getLog: () => t.box,
+    curKey: () => k,
+    makeRow: () => document.createElement("div"),
+    makeMore: () => null,
+    makeLiveRow: () => body,          // liveEl 已预置，引擎不会自己建
+    makeTraceRow: (tr) => makeTraceRow({
+      name: tr.name || "", args: tr.args || "", result: tr.result || "",
+      run: tr.run,
+    }),
+    makeStageLine: (s) => buildStageDone({
+      kind: s.kind || "stage_done", name: s.name || "", conclusion: s.text || "",
+      auto: !!s.auto, final: !!s.final, flow: s.flow || "",
+    }),
+    parseTrace: (s) => parseTrace(s),
+    mdInto: (node, raw) => chatMdInto(node, raw),
+    nearBottom: () => nearBottom(t),
+    pinHook: () => {},
+    pinBottom: () => scrollToBottomTo(t),
+    restoreView: (log, snap) => restoreViewport(snap),
+    // 主界面的工具行从来不折（历史里也是全列出来）：这里跟着它，别让同一个
+    // 界面出现两种折叠规矩。上限给到永远不会触发的量级。
+    maxTools: 1000000,
+    bodyClass: "bubble",
+    bodySel: ".bubble",
+    liveClass: "live",
+    stageLabel: (s) => {
+      const txt = String(s.text || "");
+      return (s.kind === "stage_done" ? "本步结论" : "本步开始")
+        + (s.name ? " · " + s.name : "")
+        + (txt ? "（" + fmtNum(txt.length) + " 字）" : "");
+    },
+    afterLive: () => liveMirrorTail(m, t),
+  });
   LIVE_MIRROR.set(k, m);
   return m;
 }
@@ -2718,54 +3153,68 @@ function liveMirrorPaint(t, d) {
   m.sig = sig;
   m.seq = Number(d.seq) || 0;
 
-  m.body.textContent = "";
-  // 当前阶段：主界面本来只在 SSE 的 stage 事件上画一条分隔（addStageBar），
-  // 这里没有那条流，只能按 live 里的 stage 画。
-  if (label) {
-    const bar = document.createElement("div");
-    bar.className = "stage-bar";
-    bar.textContent = label;
-    m.body.appendChild(bar);
+  m.d = d;
+  const st = m.st;
+  st.segs = segs;
+  st.live = String(d.text || "");
+  st.busy = String(d.busy || "");
+  st.running = true;                 // 这条临时气泡只在「后端还在跑」时存在
+  // 兜底节点（后端还没攒出 segs 时画的那一整段正文，见 liveMirrorTail）不能
+  // 留到段分支：留着的话同一段话会以「一段一个气泡 + 整段一个气泡」出现两遍。
+  if (segs.length && m.fbEl) {
+    if (m.fbEl.parentNode) m.fbEl.remove();
+    m.fbEl = null;
   }
-  let tools = null;
-  for (const s of segs) {
-    if (!s) continue;
-    if (s.kind === "tool") {
-      if (!tools) {
-        tools = document.createElement("div");
-        tools.className = "tools";
-        m.body.appendChild(tools);
-      }
-      tools.appendChild(makeTraceRow({ name: s.name || "",
-                                       args: s.args || "",
-                                       result: s.result || "" }));
-      continue;
-    }
-    const text = String(s.text || "");
-    if (!text.trim()) continue;
-    tools = null;                       // 正文把工具组夹开，恢复"工具→正文→工具"的穿插
-    const b = document.createElement("div");
-    b.className = "bubble";
-    b.innerHTML = mdToHtml(sanitizeText(text));
-    m.body.appendChild(b);
-  }
-  // 后端还没攒出 segs（刚开始这一轮 / 老服务端）：退回整段 text。
-  // 不这么兜，前一两秒会是一条空气泡，看起来像没接到。
-  if (!m.body.childNodes.length && d.text) {
-    const b = document.createElement("div");
-    b.className = "bubble";
-    b.innerHTML = mdToHtml(sanitizeText(String(d.text)));
-    m.body.appendChild(b);
-  }
-  // 「校验中…」这类临时状态：交付前的同步核对发不出真事件，只有 live 里有
-  if (d.busy) {
-    const n = document.createElement("div");
-    n.className = "notice busy-hint";
-    n.textContent = String(d.busy);
-    m.body.appendChild(n);
-  }
+  // 交给共用的段引擎（02-segs-paint.js）：前缀没变就只追加 / 只改文字，
+  // 「工具→正文→工具」的穿插、_mdSrc 缓存、阶段行、工具行就地更新全在里面 ——
+  // 和任务台同一套规则。以前这里是每拍 `body.textContent=""` 整块重建，
+  // 每段都重跑一次 mdToHtml。
+  m.painter.paint(false);
   m.painted = true;
-  scrollToBottomTo(t);
+}
+
+/**
+ * 引擎不管的两样东西（它们不属于 segs）：当前阶段那条分隔、以及「校验中…」。
+ *
+ * 挂法必须幂等 —— 引擎每拍都会调一次；把节点挪到开头是**因为**阶段条永远
+ * 在最上面，而引擎每拍往后追加段，插一次就够。
+ */
+function liveMirrorTail(m, t) {
+  const d = m.d || {};
+  const body = m.body;
+  if (!body) return;
+  const label = String((d.stage && d.stage.label) || "");
+  if (label) {
+    if (!m.bar) {
+      m.bar = document.createElement("div");
+      m.bar.className = "stage-bar";
+      m.barLabel = "";
+    }
+    if (m.barLabel !== label) {
+      m.bar.textContent = label;
+      m.barLabel = label;
+    }
+    if (body.firstChild !== m.bar) body.insertBefore(m.bar, body.firstChild);
+  } else if (m.bar && m.bar.parentNode) {
+    m.bar.remove();
+    m.barLabel = "";
+  }
+  // 「校验中…」：交付前的同步核对一个事件都发不出来，只有 live 里有
+  const busy = String(d.busy || "");
+  if (busy) {
+    if (!m.busyEl || m.busyEl.parentNode !== body) {
+      m.busyEl = document.createElement("div");
+      m.busyEl.className = "notice busy-hint";
+      body.appendChild(m.busyEl);
+    }
+    if (m.busyEl.textContent !== busy) m.busyEl.textContent = busy;
+  } else if (m.busyEl && m.busyEl.parentNode) {
+    m.busyEl.remove();
+    m.busyEl = null;
+  }
+  // segs 还空着时引擎兜底画的那一整段正文记一笔：等 segs 一来就得摘掉
+  //（见 liveMirrorPaint），否则同一段话会同时以「整段」和「分段」出现两遍
+  m.fbEl = (m.st.segs && m.st.segs.length) ? null : body.querySelector(".bubble");
 }
 
 /** 这一轮结束了（或在别处被接手了）：撤气泡、按历史重铺。 */
@@ -2842,7 +3291,7 @@ function liveMirrorSchedule() {
   }, gap);
 }
 
-function stop() {
+function stop(src) {
   const t = curTab();
   if (!t) return;
   // 先给后端一个**明确的**停止信号，再断开连接。
@@ -2851,10 +3300,32 @@ function stop() {
   // 数据还在发送队列里），后端的 select+MSG_PEEK 就探不到 EOF，于是它
   // 继续跑、会话占用不释放 —— 界面表现就是「点了停止，再发消息说过上
   // 一条还在进行」。带上 sid/ws 让它认得出是哪个会话。
+  // 第二次点停止（6 秒内没退干净又点了一次，或轮询把按钮标回「停止」后
+  // 再点）带 force：后端直接把在途占用摘掉，立刻能发下一条，不再干等。
+  const force = !!(t.lastStopAt && Date.now() - t.lastStopAt > 6000);
+  t.lastStopAt = Date.now();
+  // 记下这次停止是哪个入口发起的：后端 chat.stop 日志只记了「收到了请求」，
+  // 查不出是谁发的。本机反复出现「我没点停止却显示已停止」，靠这条对时间线。
+  //   btn   = 底部按钮（生成中它会被改成「停止」）
+  //   queue = 队列「立即发送」（会先停掉正在跑的那一轮）
+  if (typeof rtLog === "function") {
+    rtLog("chat.stop.ask", "", {
+      sid: t.sid, ws: t.ws || S.workspace || "",
+      src: src || "?", force: force,
+    });
+  }
   let sp = null;
   try {
-    sp = api("/api/chat/stop", { sid: t.sid, ws: t.ws || S.workspace || "" })
-      .catch(() => { /* 停止请求失败也不影响下面 abort */ });
+    sp = api("/api/chat/stop",
+      { sid: t.sid, ws: t.ws || S.workspace || "", force: force })
+      .catch((e) => {
+        // 以前这里 .catch(()=>{}) 把失败吞了：停止请求 401/404 时界面照样
+        // 提示「已停止」，用户看到的却是那一轮还在跑。留一条客户端日志。
+        if (typeof rtLog === "function") {
+          rtLog("chat.stop.fail", String((e && e.message) || e),
+            { sid: t.sid, force: force });
+        }
+      });
   } catch (e) { /* 忽略 */ }
   // 记下这次请求：用户往往点完停止立刻重发，如果新消息先到后端，
   // 停止标记还没立起来，新消息就会被判成「上一条还在跑」—— 正是截图里那句。
@@ -2872,8 +3343,10 @@ function stop() {
   const mk = activeKeyOf(t);
   ACTIVE_MIRROR.delete(mk);
   ACTIVE_SUPPRESS.add(mk);
-  setTimeout(() => ACTIVE_SUPPRESS.delete(mk), 12000);
-  toast("已停止");
+  // force 时后端已经把在途占用摘掉了，但旧那一轮还在收尾，/api/chat/active
+  // 这一拍照样会报它在跑 —— 压 60 秒，别再让按钮闪回「停止」。
+  setTimeout(() => ACTIVE_SUPPRESS.delete(mk), force ? 60000 : 12000);
+  toast(force ? "已强制解锁，可以发下一条了" : "已停止");
 }
 
 
@@ -2910,9 +3383,10 @@ document.addEventListener("visibilitychange", () => {
   if (hiddenAborted) {
     hiddenAborted = false;
     setBtnRunning(false);
-    const b = botBubble(S.lastBot);
-    if (S.lastBot && b && !b.textContent) {
-      b.innerHTML = mdToHtml("（熄屏导致连接中断，后端仍在继续处理；刷新页面可查看完整结果）");
+    // 只在界面上还什么都没画时才补这句：已经画出内容时，正文比提示有用
+    const lb = S.lastBot;
+    if (lb && !(lb.st && lb.st.segs.length)) {
+      chatNote(lb, "（熄屏导致连接中断，后端仍在继续处理；刷新页面可查看完整结果）");
     }
     toast("熄屏中断了连接，刷新可看完整结果");
   }
@@ -2949,8 +3423,13 @@ async function tryInject(tab, text, ws) {
       { sid: tab.sid, ws: ws || tab.ws || "", message: text },
       { timeout: 8000 });
     if (!r || !r.ok || !r.running) return false;
-    // 界面上得留痕：这条是「插进去的」，不是又开了一轮
-    addUserTo(tab, text);
+    // 界面上得留痕：这条是「插进去的」，不是又开了一轮。
+    // 打 .inject 记号：它此刻还没进历史（后端下一步才吸收），重铺历史时先摘掉
+    // 再按历史重画，否则同一句话会和重画出来的那条并排显示两遍
+    // （任务台侧同一套做法见 37-detached.js 的 .dt-inject）。
+    const b = addUserTo(tab, text);
+    const row = (b && b.closest) ? b.closest(".row") : null;
+    if (row) row.classList.add("inject");
     toast("已插入当前轮，AI 下一步就能看到");
     return true;
   } catch (e) {
@@ -2962,6 +3441,16 @@ function queuePush(tab, text, files) {
   if (!tab) return;
   if (!tab.queue) tab.queue = [];
   tab.queue.push({ id: "q" + (++SQ_SEQ), text: text || "", files: files || [] });
+}
+
+/** 放回队首（进不去的那条不能凭空消失）。 */
+function queueUnshift(tab, item) {
+  if (!tab) return;
+  if (!tab.queue) tab.queue = [];
+  const it = { id: item.id || ("q" + (++SQ_SEQ)),
+               text: item.text || "", files: (item.files || []).slice() };
+  tab.queue.unshift(it);
+  if (tab === curTab()) renderQueue(tab);
 }
 
 /** 队列条：只画当前标签的队列。 */
@@ -3069,7 +3558,7 @@ async function queueSendNow(id) {
   const item = tab.queue.splice(i, 1)[0];
   renderQueue(tab);
   if (tab.running || tab.sending) {
-    try { stop(); } catch (e) { /* 停不下来也照发，send 会等 stopPromise */ }
+    try { stop("queue"); } catch (e) { /* 停不下来也照发，send 会等 stopPromise */ }
     // running 由 stop() 同步清掉，sending 要等 fetch 收尾（finally）。
     // 最多等 2 秒，还不行就把这条放回队首，别让它凭空消失。
     for (let n = 0; n < 40 && tab.sending; n++) {
@@ -3091,31 +3580,74 @@ async function queueSendNow(id) {
 }
 
 /**
- * 一轮结束：队列里还有就把下一条摆进输入框接着发。
+ * 一轮结束：队列里还有就把下一条发出去。
  *
- * 只处理**当前标签**：后台会话结束不该抢用户眼前的输入框。
- * 输入框里已经有草稿时也不动 —— 用户正在打字，别把人写的字冲掉。
+ * 为什么出队要带 tab，而且不看输入框：出队的语义是「上一轮说完了，接着发下一条」，
+ * 跟此刻用户眼睛落在哪个标签、手在打什么字**无关**。以前只处理当前标签、还要求
+ * 输入框是空的，于是切走一下、或者顺手打了几个字，队列就卡死在原地没人管 ——
+ * 用户看到的正是「排队了，但上一轮结束没有自动发」。
+ *
+ * 也不碰输入框：出队走 send({dequeue}) 自带 text/files，草稿原地保留。
  */
 function drainQueue(tab) {
   tab = tab || curTab();
   if (!tab || !tab.queue || !tab.queue.length) return;
-  // 这一轮还没结束就别动：send() 会把消息又排回队列（等于偷偷挪到队尾）
+  // 这一轮还没结束、或者上一拍的请求还在路上，就别动
   if (tab.running || tab.sending) return;
-  if (tab !== curTab()) return;
-  const ip = $("input");
-  if (ip && ip.value.trim()) return;
   const item = tab.queue.shift();
-  if (ip) ip.value = item.text || "";
-  if ((item.files || []).length) {
-    S.attachments = item.files.slice();
-    renderAttachments();
-  }
-  renderQueue(tab);
+  if (tab === curTab()) renderQueue(tab);
   toast("已发送排队的消息" + (tab.queue.length ? "（还剩 " + tab.queue.length + " 条）" : ""));
-  send();
+  // send 是同步执行到第一个 await 的，里面立刻会把 tab.sending 立起来，
+  // 所以下一拍泵不会再对同一个标签出队，这里不用额外占位。
+  send({ tab: tab, text: item.text, files: item.files, item: item, dequeue: true });
 }
 
-async function send() {
+// ---------------------------------------------------------------------------
+// 队列泵
+// ---------------------------------------------------------------------------
+// 光靠 send() 的 finally 一处出队不够，这些路一条都不经过它：
+//   · 刷新 / 断流后后端把这一轮跑完（前端只在 syncActiveSessions 里收到状态）；
+//   · 队列是在别的标签上攒的，而当前标签刚好在跑；
+//   · 上面 drainQueue 那几条「进不去就放回队首」的重试。
+// 泵只做一件事：每隔一会儿看一遍还有没有「闲着的标签 + 非空队列」，有就发。
+let Q_PUMP_TIMER = 0;
+let Q_PUMP_BUSY = false;
+
+function pumpQueues() {
+  if (Q_PUMP_BUSY) return;
+  Q_PUMP_BUSY = true;
+  try {
+    for (const key of Object.keys(S.tabs || {})) {
+      const t = S.tabs[key];
+      if (!t || !t.queue || !t.queue.length) continue;
+      if (t.running || t.sending) continue;
+      drainQueue(t);
+    }
+  } catch (e) { /* 泵不能把界面搞崩 */ }
+  Q_PUMP_BUSY = false;
+}
+
+/** 立刻跑一次泵（不用等下一拍）。 */
+function queueKick() {
+  setTimeout(pumpQueues, 0);
+}
+
+function startQueuePump() {
+  if (Q_PUMP_TIMER) return;
+  Q_PUMP_TIMER = setInterval(pumpQueues, 1200);
+}
+
+startQueuePump();
+
+/**
+ * 发一条消息。
+ *
+ * `opts`（可选）只有队列出队会传：{ tab, text, files, dequeue }。带了它就
+ * 不再读、也不再清空输入框 —— 用户可能正在打别的话，草稿不能被冲掉。
+ */
+async function send(opts) {
+  const o = opts || {};
+  const fromQueue = !!o.dequeue;
   // 没有活动工作区就不能发：会话、记忆、.ai 都挂在某个工作区下面，
   // 没选工作区时后端会退回默认目录，聊出来的东西不知道落到哪儿，
   // 下次切工作区还会"凭空消失"。直接拦住比事后解释省事。
@@ -3126,10 +3658,12 @@ async function send() {
   // 输入区是全局共用的（底部一套），切标签时内容不跟着走 —— 这是有意的：
   // 输入到一半切去别的会话看一眼再回来，草稿还在。
   const ip = $("input");
-  const text = (ip ? ip.value : "").trim();
+  const text = (fromQueue ? String(o.text || "") : (ip ? ip.value : "")).trim();
+  const queuedFiles = fromQueue ? (o.files || []).slice() : null;
+  const hasFiles = queuedFiles ? queuedFiles.length > 0 : S.attachments.length > 0;
   // 空内容当误触直接返回。**必须放在建会话之前**，否则点一下空的发送
   // 就会白建一个空会话。
-  if (!text && !S.attachments.length) {
+  if (!text && !hasFiles) {
     toast("输入框是空的（或者附件没带上）", true);
     if (ip) ip.focus();
     return;
@@ -3143,8 +3677,10 @@ async function send() {
 
   // 绑定「发起时」的标签页：发送途中用户切到别的标签，回调里的 S 已经指向
   // 新标签了，继续用全局状态会把 A 的回复写进 B —— 所以全程用 tab 局部变量。
-  let tab = curTab();
-  if (wantNew || !tab) {
+  // 出队时用队列条目记下的那个标签：后台会话的队列在它自己标签上，
+  // 不能因为用户此刻在看别的会话就把消息发错地方。
+  let tab = fromQueue ? (o.tab || null) : curTab();
+  if (!fromQueue && (wantNew || !tab)) {
     // 没勾「新会话」但当前工作区一个标签都没有（刚切过来 / 全关光了）→
     // 现建一个再发。以前这里直接 return，表现就是"打了字、点发送，什么都没发生"。
     // 新建要请求后端，这中间再按一次回车会重入 send()：用一个只在建会话阶段
@@ -3163,7 +3699,7 @@ async function send() {
       }
     }
     // 建失败已经 toast 过；建到了别的工作区（期间用户切走了）也不该偷偷发出去
-    if (!tab || tab.hidden) return;
+    if (!tab || (tab.hidden && !fromQueue)) return;
   }
   const box = tab.box;
   // 标签必须**自带**工作区。以前这里用 `tab.ws || S.workspace` 兜底，一旦某个
@@ -3172,13 +3708,19 @@ async function send() {
   // "p60 的对话串到 jv 里"。宁可拦住让人刷新，也不要往错的地方写。
   const ws = tab.ws || "";
   if (!ws) {
-    toast("这个标签没有绑定工作区，刷新页面后重新打开它再发", true);
+    // 出队的条目放回队首：留着等这个标签修好，总比静默丢掉强
+    if (fromQueue) {
+      tab.sending = false;
+      queueUnshift(tab, o.item || { text: text, files: queuedFiles || [] });
+    } else {
+      toast("这个标签没有绑定工作区，刷新页面后重新打开它再发", true);
+    }
     return;
   }
-  if (tab.running || tab.sending) {
-    // 正在生成：先试「中途插话」—— 不打断，把话挂到它的下一步之前
-    // （已经跑过的工具白不白跑，就看你用这个还是点停止重来）。
-    // 塞不进去（后端说没在跑，比如刚好收尾）才退回排队，消息不会丢。
+  // 正在生成时把这句话「插」进当前轮（中途补充），插不进去就退回排队。
+  // 出队（dequeue）跳过这一段：那一下后端可能还报 running（刚收尾），
+  // 走插入必失败、走排队会把它重新塞回队尾 —— 队列原地打转永远发不出去。
+  if (!fromQueue && (tab.running || tab.sending)) {
     if (await tryInject(tab, text, ws)) {
       S.attachments = [];
       renderAttachments();
@@ -3194,6 +3736,23 @@ async function send() {
     toast("已排队 " + tab.queue.length + " 条，这轮结束后自动发送");
     return;
   }
+  // 出队：先把锁立起来。send 在下面还有 await（建会话 / 等 stopPromise），
+  // 泵这一拍要是插进来，同一个标签会连出两条、并发撞后端 busy。
+  // 后面每一条提前返回的分支都得把它放下，否则这个标签再也发不出东西。
+  if (fromQueue && !tab) {
+    toast("这条排队的消息找不到它所属的会话了，已取消", true);
+    return;
+  }
+  if (fromQueue) tab.sending = true;
+  // 同一轮可能已经跑着（比如后台标签刚被镜像成 running）：再发只会撞后端
+  // 的 busy，还把这条消息的正文丢进空气里。放回队首，等这一轮收尾。
+  // 别的 workspace 的隐藏标签也不发：那个工作区此刻不在页面上，发了它的
+  // 工具调用会落到用户看不见的地方。
+  if (fromQueue && (tab.running || tab.hidden)) {
+    tab.sending = false;
+    queueUnshift(tab, o.item || { text: text, files: queuedFiles || [] });
+    return;
+  }
   // 下面有一个 await，这期间再按一次回车会重入 send()（输入框还没清空，
   // 文字一样，于是同一条消息被发两次）。用一个只管重入的标记挡住。
   tab.sending = true;
@@ -3205,10 +3764,14 @@ async function send() {
     tab.stopPromise = null;
   }
 
-  const files = S.attachments.slice();
-  S.attachments = [];
-  renderAttachments();
-  if (ip) { ip.value = ""; ip.style.height = "auto"; }
+  // 出队：用条目自带的附件。**不动输入框和共享附件区** —— 那时用户可能正在
+  // 为别的会话打草稿，清掉就是把人的字吃了。
+  const files = fromQueue ? (queuedFiles || []) : S.attachments.slice();
+  if (!fromQueue) {
+    S.attachments = [];
+    renderAttachments();
+    if (ip) { ip.value = ""; ip.style.height = "auto"; }
+  }
 
   const paths = files.filter((f) => f.kind === "file").map((f) => f.path);
   const dirs = files.filter((f) => f.kind === "dir").map((f) => f.path);
@@ -3216,7 +3779,9 @@ async function send() {
     path: f.path, start_line: f.startLine, end_line: f.endLine, text: f.text,
   }));
   const images = files.filter((f) => f.kind === "image").map((f) => f.dataUrl);
-  addUserTo(tab, text, files.map(attachLabel));
+  // 存住这条气泡：后端回 busy 时它并**没有**进会话，收尾要把它摘掉
+  // （见 finally 里的 h.busyError 分支），否则界面上凭空多一条用户消息。
+  const userBubble = addUserTo(tab, text, files.map(attachLabel));
   const h = addBotTo(tab);
 
   const controller = new AbortController();
@@ -3262,20 +3827,23 @@ async function send() {
     // 这时回复只有半截，界面上却看不出任何异常，用户只会觉得「说到一半没了」。
     // 服务端正常收尾一定发 data: [DONE]，没等到就明确标一下。
     if (!h.finished && !h.error) {
-      const b = botBubble(h);
-      b.innerHTML = mdToHtml((h.text ? h.text + "\n\n" : "") +
-        "（连接提前断开，上面的内容可能不完整；刷新页面可查看完整结果）");
+      chatNote(h, "（连接提前断开，上面的内容可能不完整；刷新页面可查看完整结果）");
     }
   } catch (err) {
     if (err.name === "AbortError") {
       // 熄屏中断和用户点「停止」都会走到这里，但含义完全不同：
       // 前者后端还在跑，只是我们收不到事件了，别写成「已停止」误导人。
-      const b = botBubble(h);
       if (hiddenAborted) {
-        b.innerHTML = mdToHtml((h.text ? h.text + "\n\n" : "") +
-          "（熄屏导致连接中断，后端仍在继续处理；刷新页面可查看完整结果）");
-      } else if (!h.text) b.innerHTML = mdToHtml("(已停止)");
-      else b.innerHTML = mdToHtml(h.text + "\n\n（已停止）");
+        chatNote(h, "（熄屏导致连接中断，后端仍在继续处理；刷新页面可查看完整结果）");
+      } else {
+        // 用户点停止：并进末尾那段正文（没有正文才另起一段）
+        const st = chatSt(h);
+        const tail = segTailText(st);
+        if (tail) tail.text = (tail.text ? tail.text + "\n\n" : "") + "（已停止）";
+        else st.segs.push({ kind: "text", text: "(已停止)" });
+        h.segOpen = true;
+        chatPaint(h);
+      }
     } else {
       addErrorTo(tab, "请求失败：" + (err.message || err));
     }
@@ -3292,22 +3860,34 @@ async function send() {
 
     // 后端回 busy = 这条消息根本没进会话（没 append 进历史），文字别跟着丢。
     // 输入框已经被清空过，所以只在「用户没打新内容」时还原，避免覆盖。
+    // 出队的条目放回队首：那一下后端还报 running（刚好收尾），下一拍泵会重试。
     if (h.busyError) {
-      if (ip && !ip.value.trim()) {
-        ip.value = text;
-        ip.style.height = "auto";
-        ip.style.height = Math.min(ip.scrollHeight, 190) + "px";
+      // 这条消息根本没进会话：把刚画的那条用户气泡摘掉，只留「文字回输入框」
+      // 和上面那行错误。留着它就是一条历史里不存在的幽灵用户行 —— 用户看着
+      // 输入框里还有字再按一次（那次会作为插话进历史），界面上就是上下两条
+      // 一模一样的气泡，而历史里只有一条。
+      // `_reused` 是相邻重复守卫复用了一条已有行，那条不能摘。
+      if (userBubble && !userBubble._reused) {
+        const ur = userBubble.closest ? userBubble.closest(".row") : null;
+        if (ur) ur.remove();
       }
-      if (files.length && !S.attachments.length) {
-        S.attachments = files;
-        renderAttachments();
+      if (fromQueue) {
+        queueUnshift(tab, o.item || { text: text, files: files });
+      } else {
+        if (ip && !ip.value.trim()) {
+          ip.value = text;
+          ip.style.height = "auto";
+          ip.style.height = Math.min(ip.scrollHeight, 190) + "px";
+        }
+        if (files.length && !S.attachments.length) {
+          S.attachments = files;
+          renderAttachments();
+        }
       }
     }
 
     // 收尾时把还在防抖里的那次重绘立刻定稿，别让用户盯着半张表格
-    const bf = botBubble(h);
-    if (bf && bf._mdTimer) { clearTimeout(bf._mdTimer); bf._mdTimer = 0; }
-    if (h.text) renderBubble(bf, h.text, true);
+    chatFlush(h);
     // 收尾必须显式带上 tab：发送途中用户可能切到了别的标签，
     // 不带 tab 的话 setBtnRunning 会去改「当前」那个标签 ——
     // 把别人正在跑的「停止」按钮刷成「发送」，而发起者自己的
@@ -3343,13 +3923,16 @@ async function send() {
     } catch (e) { /* 记历史失败不影响会话本身 */ }
 
     scrollToBottom();
-    // 这一轮完了：队列里还有就接着发下一条（见「发送排队」）
-    drainQueue(tab);
+    // 这一轮完了：队列里还有就接着发下一条（见「发送排队」）。
+    // 交给常驻泵而不是就地 drain：这次收尾可能正是「后台会话」的一轮，
+    // 就地 drain 会把消息硬塞进此刻共享的输入框里。
+    queueKick();
   }
 
   if (!gotAny) {
-    const b = botBubble(h);
-    if (!b.textContent) b.textContent = "(没有返回内容)";
+    const st = h.st;
+    const painted = st && st.segs.some((s) => s.kind === "text" && String(s.text || "").trim());
+    if (!painted) chatNote(h, "(没有返回内容)");
   }
 }
 
@@ -3385,59 +3968,61 @@ async function readSSE(body, onEvent, onDone) {
   }
 }
 
-// 正文净化：把不该出现在气泡里的东西剥掉。
-//
-// 为什么必须有这一层：模型在某些情况下不走原生 tool_calls，而是把调用
-// 写成正文里的 XML/DSML 标记。后端有兜底解析，但解析会晚一步（要等这一轮
-// 流完），流式期间这些标记已经一路 delta 显示在用户眼前了 —— 用户看到的就是
-// 一大段 <|DSML|invoke ...>。
-//
-// 另外后端收尾时会把工具轨迹拼成 <trace>...</trace> 塞进 final 文本，
-// 那是给「刷新后还原工具行」用的（见 parseTrace），不该当正文显示。
-function sanitizeText(text) {
-  let s = String(text || "");
-  // 1) 整块 <trace>...</trace>（连同内容一起）—— 历史还原靠 parseTrace，不靠正文
-  s = s.replace(/<trace>[\s\S]*?<\/trace>/gi, "");
-  // 2) 落单的 <trace> / </trace>（流式途中断在半截时会出现）
-  s = s.replace(/<\/?trace>/gi, "");
-  // 2.5) 模型自创的旁白标签 <fw>…</fw>（"为什么这么多 fw"就是它）。
-  //      只剥壳、保留里面的字 —— 那些短句是有意义的过程说明，去掉标签读着正常。
-  //      后端进历史时也剥（agent_llm._ASIDE_TAG_RE），否则模型会照着历史一直写。
-  s = s.replace(/<\/?fw\s*>/gi, "");
-  // 3) 裸露的工具调用标记：DSML 形态（含全角竖线）、<invoke>、<tool_xxx> 块
-  s = s.replace(/<\|+[\s\S]{0,20}?DSML[\s\S]*?<\/\|+[\s\S]{0,20}?invoke\s*>/gi, "");
-  s = s.replace(/<invokes?[\s\S]*?<\/invokes?>/gi, "");
-  s = s.replace(/<(?:tool[_-]?\w+|\w+?_tools?)\b[\s\S]*?<\/\1\s*>/gi, "");
-  // 4) 开标签没闭合（模型输出到一半被截断）。只在这一种形态才砍尾巴：
-  //    标记出现后，剩下的内容几乎全是标签/参数，或者标记就在末尾。
-  //    不能无条件砍 —— 正文里正常解释「模型会写 <invoke name="x"> 这种格式」
-  //    会被误伤成半句话。
-  const tailPat = /<\|*\s*DSML[\s\S]*$|<invokes?\s+name=[^>]*>[\s\S]*$|<tool[_-]?\w+[^>]*>\s*$/i;
-  const m2 = tailPat.exec(s);
-  if (m2) {
-    const after = m2[0];
-    // 只有「标签之后没有实质正文」才砍：去掉所有标签后剩下的可读字符很少
-    const readable = after.replace(/<[^>]*>/g, "").replace(/\s+/g, "");
-    if (readable.length <= 8) s = s.slice(0, m2.index);
-  }
-  return s;
+
+/**
+ * 把一段正文按 Markdown 写进节点（缓存账本 + worker 渲染）。
+ *
+ * 和任务台的 `dtMdInto` 同一套口径：`_mdSrc` 挡住「这段文字没变」，
+ * `_mdHtml` 挡住「算出来跟现在挂着的一样」。主界面以前只有逐字流那一条路
+ * （`renderBubble` 带 90ms 防抖），补画 / 重铺走的是每次 `mdToHtml` 全量重算 ——
+ * 1.5 秒一拍，一段三万字的正文就是每拍一次整篇正则。
+ */
+function chatMdInto(node, raw) {
+  if (!node) return;
+  const src = String(raw || "");
+  if (node._mdSrc === src) return;
+  node._mdSrc = src;
+  const mySeq = node._mdSeq = (node._mdSeq || 0) + 1;
+  mdAsync(node, src, (html, clean) => {
+    if (!node.isConnected) return;       // 节点被重铺换掉了
+    if (node._mdSeq !== mySeq) return;   // 期间又画过更新的版本
+    const text = String(clean == null ? src : clean);
+    const out = text ? (html || "…") : "";
+    if (node._mdHtml === out) return;
+    node._mdHtml = out;
+    node.innerHTML = out;
+    // 生成途中也能点路径：不用等这一轮结束、重铺历史之后才行
+    if (text && typeof linkify === "function") linkify(node);
+  });
 }
 
 // 聊天气泡支持 Markdown（标题/列表/表格/代码块/加粗…）。
 // 流式时每来一个 delta 就整体重解析一次 Markdown 太浪费，而且会看到
 // 半截的表格语法跳来跳去，所以流式期间做 90ms 防抖，收尾时立即定稿。
+//
+// 解析本身（sanitizeText + mdToHtml，纯正则）交给 worker，主线程只做最后那次
+// innerHTML —— 见 01-md-core.js 的 mdAsync。以前这两步都在主线程：回答到一万
+// 字时每秒几十个 delta 就是几 MB 的正则扫描，表现是"一边生成一边滚，卡得划
+// 不动"。防抖仍要有，它挡的是另一件事：半截的表格语法跳来跳去。
 function renderBubble(b, text, final) {
+  // 源没变就别再排一次渲染：引擎每拍会对每一段都调一次 mdInto，
+  // 缓存全靠这一条兜住（不然同一个界面每拍把每段 markdown 重跑一遍）。
+  if (b._mdSrc === text && !b._mdTimer) return;
   clearTimeout(b._mdTimer);
-  // sanitizeText 必须留在 paint 里，**不能**提到外面。
-  // 它在每个 delta 上跑一遍全文（7 条正则，好几条是 [\s\S]*? 惰性匹配）：
-  // 回答到一万字时，一秒钟几十个 delta 就是每秒几 MB 的正则扫描，
-  // 主线程被占满 —— 表现就是"一边生成一边滚，卡得划不动"。
-  // 放进防抖里，90ms 才跑一次，输出速度不变、开销降到 1/10。
   const paint = () => {
-    const src = sanitizeText(text);
-    // mdToHtml 内部已做 HTML 转义，不会引入注入
-    b.innerHTML = mdToHtml(src);
-    b._mdSrc = src;
+    // 版本号：worker 的结果是异步回来的，晚到的那份不能盖掉后画的版本
+    //（reset_text / 收尾会同步写一次，见 chatResetText 与 chatFlush）
+    const mySeq = b._mdSeq = (b._mdSeq || 0) + 1;
+    mdAsync(b, text, (html) => {
+      if (!b.isConnected) return;        // 气泡已被重铺换掉
+      if (b._mdSeq !== mySeq) return;    // 期间又画过更新的版本
+      // mdToHtml 内部已做 HTML 转义，不会引入注入
+      b.innerHTML = html || "";
+      // 缓存键记**原文**：sanitizeText 是确定的，原文一样结果就一样；
+      // `_mdHtml` 一起记，chatMdInto 那条路才不会以为「没画过」再画一遍
+      b._mdSrc = text;
+      b._mdHtml = html || "";
+    });
   };
   if (final) { paint(); return; }
   b._mdTimer = setTimeout(paint, 90);
@@ -3458,14 +4043,17 @@ function handleEvent(h, obj) {
     && obj.reset_text === undefined && !obj.ask && !obj.error;
   if (!pureThink) finishThinking(h);
   if (obj.delta !== undefined) {
-    h.text += obj.delta;
-    renderBubble(botBubble(h), h.text, false);
-    scrollToBottom();
+    // 只往段模型里追加，怎么铺交给引擎（末尾那段走 90ms 防抖，见 chatSegMd）
+    chatDelta(h, obj.delta);
   }
   // 模型的思考增量：单独一块，永远在气泡最上面
   if (obj.reasoning) {
     appendThinking(h, obj.reasoning);
-    scrollToBottom();
+    // 这里**不滚**。思考期间这块被 thinkDockApply 搬到 #thinkDock（钉在输入框
+    // 上方），消息区的内容高度根本不增长 —— 滚一脚没有任何理由，唯一效果是把
+    // 用户的视口拽回底部。以前每来一包 reasoning 就 scrollToBottom() 一次，
+    // 配合 setBoxTop 不停续期的 400ms 程序时间窗，用户的滚动被反复抹掉，
+    // 观感就是"思考中很难往上滚"。
   }
   // 交付前的同步核对：后端在进核对之前发一条 busy，真事件一到就撤
   // （见 setBusyHint）。撤的点选 reset_text / stats / error 这几个"这一轮有
@@ -3477,151 +4065,21 @@ function handleEvent(h, obj) {
   if (obj.stage && obj.stage.back) {
     addNotice(h, "交付核对没过，打回重跑（第 " + obj.stage.back + " 次）");
   }
-  // 配置了 stages 的智能体：每步开始画一条分隔（带"第 2/3 步 · 定方案"），
-  // 每步结束画一块结论。内核阶段（评审/执行）后端在流程模式下已经滤掉了。
-  if (obj.stage && obj.stage.total) {
-    addStageBar(h, obj.stage);
-  }
-  if (obj.stage_done) {
-    addStageDone(h, obj.stage_done);
-  }
+  // 配置了 stages 的智能体：每步开始 / 每步结论各成一段（和任务台走同一条
+  // 渲染路径）。内核阶段（评审/执行）后端在流程模式下已经滤掉了。
+  if (obj.stage && obj.stage.total) chatStage(h, obj.stage);
+  if (obj.stage_done) chatStageDone(h, obj.stage_done);
 
-  // 后端的工具轨迹事件：还原成工具行，不要当正文
-  if (obj.trace) {
-    // 后台标签的轨迹也要写进**它自己**的容器：addToolCall 用的是 msgBox 这个
-    // Proxy（指向当前活动标签），这里要单独指定 h.tab，否则切走了就写错地方。
-    const traceTab = (h && h.tab) || curTab();
-    for (const t of parseTrace(obj.trace)) {
-      if (!h.traceRows) h.traceRows = new Set();
-      const key = t.name + "|" + t.args;
-      if (h.traceRows.has(key)) continue;
-      h.traceRows.add(key);
-      // 直接复用历史渲染那套节点构造，和刷新后还原的样式/交互完全一致
-      botTools(h).appendChild(makeTraceRow(t));
-      scrollToBottomTo(traceTab);
-    }
-  }
-  if (obj.reset_text !== undefined) {
-    // reset_text 有两种用途，必须分开处理：
-    //   ① **交卷**（文本是框架拼好的卡片，以 `**工具调用**` / `**已停止**` 开头）；
-    //   ② **抹掉正文里手写的调用标记**（文本是清理后的正文，或者空串）。
-    // 交卷时**过程要留着**：刚才流出来的那段正文就是模型这一轮说的话（也就是卡片
-    // 的「总结」），以前这里直接 remove，看起来就是"结果把思考过程盖掉"。
-    // 现在正文原样留着，卡片另起一块，去掉重复的「总结」段。
-    const next = obj.reset_text || "";
-    // 贴底判断必须在动 DOM **之前**取：下面会封段、删/建气泡、把统计行挪到末尾，
-    // 高度一变再判就永远算「没贴底」——正往上翻历史的用户会被一把拽到底。
-    // 判据用标签级的跟随状态 `autoScroll`，**不用** nearBottom 的瞬时几何：
-    // stats（`addStatRow`）和 trace 工具行（`handleEvent` 的 trace 分支）都在本事件
-    // 之前就把 content 抬高了，而它们的滚动统统排在 rAF 里（`scrollBoxToEnd` 的
-    // `_toEndQueued` 合并）—— 这批事件处理完时 rAF 一次都还没跑，nearBottom 读到的
-    // 是「已经离底」，于是判成「用户上翻了」→ 不滚 → 视口停在卡片之前。
-    // autoScroll 只由 25-tabs.js 的 scroll 监听在**用户真滚动**时改写，
-    // appendChild 不改 scrollTop，所以它不会被本轮自己的 DOM 插入污染。
-    const stickBottom = !h.tab || h.tab.autoScroll !== false;
-    // 视口快照要在动 DOM **之前**取（见 snapViewport 的注释）：
-    // 下面这一支会 remove 气泡 / sealSegment 清正文 / 把统计行挪到末尾，
-    // 内容一矮浏览器就把 scrollTop 钳小，而那次钳位没有任何人能"握手"。
-    const vsnap = snapViewport(h.tab);
-    const isCard = /^\s*\*\*(工具调用|已停止|已中断)\*\*/.test(next);
-    // 只有**带总结的交付卡片**才需要留过程：已停止 / 已中断的卡片末尾那段
-    // 「停止前」本来就是那句过程，再留一份就成了两遍；清理型的 reset 更要把
-    // 旧气泡整个丢掉（里面可能正是一大段 XML 标记）。
-    //
-    // 【打回】例外：agent_llm 打回那一支发的是 `reset_text: ""`（纯清屏），
-    // 以前跟着「清理型」一起走 remove()，结果上一轮的正文当场消失 ——
-    // 用户看到的就是"打回一下，思考过程凭空没了、界面跳变"。
-    // 那一段是**真实说过的内容**（也正是被驳回的原因所在），必须封段保留，
-    // 后面的重跑另起新气泡。判据只认"清屏 + 本轮已有正文"，
-    // 不笼统放开空串：正文里残留 XML 标记那种清理也走空串，仍按原逻辑丢弃。
-    const isBack = !next && !!(h.text || "").trim()
-      && /打回|驳回/.test(h.inner ? h.inner.textContent : "");
-    const keepProc = (isCard && cardHasSummary(next)
-      && !!String(h.text || "").trim()) || isBack;
-    const prevText = keepProc ? (h.text || "") : "";
-    // 清理前的正文：用来判「这次 reset 到底改了没有」。清理型 reset 发来的常常
-    // 就是同一段正文 —— XML 标记本来就没落进 DOM，sanitize 前后一模一样。
-    const oldText = h.text || "";
-    h.text = next;
-    // 【「交付时全量刷新」的真凶就在下面这几行】交付是「收卷重放」：
-    // `_delivery_events`（agent_llm.py:2591）把这一轮的正文原样再发一次 reset_text，
-    // 前端却当成「要换掉的内容」——先 remove 气泡再重建、或 innerHTML 重画一遍。
-    // 可屏幕上此刻画的**正是同一段文本**，于是整段过程闪一下、重排、滚动跳一下。
-    // 判据：内容没变 + 不是交卷（交卷要封段、卡片另起）→ DOM 一个字都不动。
-    const sameOnly = !keepProc && !!next && next === oldText;
-    if (!sameOnly && h.bubble && h.bubble.parentNode && !keepProc) {
-      h.bubble.remove();
-      h.bubble = null;
-      h.tools = null;
-    }
-    if (!sameOnly && keepProc && h.bubble) {
-      // 有过程：就地封段，卡片另起一个气泡。
-      //
-      // 不无条件重画：先把还没落地的防抖定稿，再跟「上次真正画进 DOM 的源」比
-      // （`renderBubble` 每次都记 `b._mdSrc`，见 :3262）。一样就一个字都不动 ——
-      // 交付卡片这一支是最常走的路，重画一遍就是用户看到的「整段过程闪一下」。
-      // 仍会重画的情况真实存在：历史重铺 / 别处动过 DOM，`_mdSrc` 对不上。
-      const b = h.bubble;
-      if (b._mdTimer) { clearTimeout(b._mdTimer); b._mdTimer = 0; }
-      const src = sanitizeText(prevText);
-      if (b._mdSrc !== src) {
-        b.innerHTML = mdToHtml(src);
-        b._mdSrc = src;
-      }
-      sealSegment(h);
-    }
-    if (sameOnly && h.bubble && h.bubble._mdTimer) {
-      // 内容没变，但还有一次防抖没落地：就地定稿，别留它 90ms 后自己再画一遍。
-      clearTimeout(h.bubble._mdTimer);
-      h.bubble._mdTimer = 0;
-      renderBubble(h.bubble, next, true);
-    }
-    const shown = keepProc ? stripCardSummary(next) : next;
-    // 第三参 true = 立即 paint，**不走 90ms 防抖**。
-    // 交付卡片是一次性到齐的（不是流式 delta），防抖在这里只会让气泡先空着 90ms；
-    // 而下面那次滚动走双 rAF（两帧内就跑完），那时气泡还是空的、
-    // scrollHeight 还是旧值 —— 滚到的是「卡片之前」。90ms 后内容长出来又没人补滚，
-    // 用户看到的就是「交付时跳到前面」。
-    // 卡片节点留着给下面的滚动用：交付要滚到「卡片顶边」而不是内容最底，
-    // 见 scrollCardIntoView 的注释。
-    let cardEl = null;
-    if (!sameOnly && shown.trim()) {
-      cardEl = botBubble(h);
-      renderBubble(cardEl, shown, true);
-    }
-    // sealSegment 把 h.text 清掉了，这里补回：任务历史（.ai/tasks/history.json）
-    // 记的"最后一句"读的就是它，清了就只剩「（没有返回内容）」。
-    h.text = next;
-    // 统计行（stats 事件比 reset_text 先到）挪到最后，别夹在正文和卡片中间
-    if (h.stat && h.inner && h.stat.parentNode === h.inner) h.inner.appendChild(h.stat);
-    // 交卷是明确的状态切换，要让用户看到卡片 —— 但**只在原本就贴底时**。
-    // 用户正往上翻历史不该被拽下去（取舍同 collapseAsk 的 `stick`，:1364）。
-    //
-    // 【交付卡片不滚到底】卡片是追加在正文下方的新气泡，appendChild 本身不改
-    // scrollTop，正文原本一动不动；真正让它移动的就是这里的滚动 —— 滚多少，
-    // 正文就被顶出屏幕上沿多少。交付卡片的「总结」段正是上面那段正文的复述，
-    // 正文才是用户在读的内容，没理由把他送去卡片底部重读一遍。所以改滚到
-    // 「卡片顶边刚露出视口下沿」：贴底时只移动 CARD_PEEK 像素，正文几乎不动。
-    // 已停止 / 已中断（无「总结」段）与打回是状态切换，用户要的就是看结果，仍滚到底。
-    if (stickBottom) {
-      const isDelivery = isCard && cardHasSummary(next);
-      if (isDelivery && cardEl) scrollCardIntoView(h.tab, cardEl);
-      else scrollToBottom(true);
-    } else if (vsnap) {
-      // 不跟随（用户正在往上翻旧内容）：上面 remove 气泡 / 清正文 / 挪统计行
-      // 让内容矮了一截，浏览器会把 scrollTop 钳小 —— 没有任何人赋值，
-      // 值握手和输入源两条判据都看不见它，表现就是「交付一跳，跳到很老的
-      // 地方」。这里下一帧量一次，掉了一屏以上就还原回原来的位置。
-      // 双 rAF 和 scrollBoxToEnd 对齐：第一帧等重排，第二帧等表格/图片定高。
-      const raf = typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame : (f) => setTimeout(f, 16);
-      raf(() => raf(() => restoreViewport(vsnap)));
-    }
-  }
-  if (obj.tool) { sealSegment(h); addToolCall(h, obj.tool.id, obj.tool.name); }
-  if (obj.tool_args) setToolArgs(obj.tool_args.id, obj.tool_args.args);
+  // 后端的工具轨迹事件：还原成工具行，不要当正文。
+  // 段挂在 h 上（每个标签各一份），所以后台标签的轨迹也写进它自己的容器，
+  // 不再像以前那样要显式指定 h.tab 绕开 msgBox 这个"当前标签"代理。
+  if (obj.trace) chatTrace(h, obj.trace);
+  if (obj.reset_text !== undefined) chatResetText(h, obj.reset_text);
+  // 工具行也走段模型：call 建一段，args / result 回填到同一个 id 那一段
+  if (obj.tool) chatTool(h, obj.tool.id, obj.tool.name);
+  if (obj.tool_args) chatToolArgs(h, obj.tool_args.id, obj.tool_args.args);
   if (obj.tool_result) {
-    setToolResult(obj.tool_result.id, obj.tool_result.ok, obj.tool_result.summary);
+    chatToolResult(h, obj.tool_result.id, obj.tool_result.ok, obj.tool_result.summary);
     // AI 刚写完文件：立刻问一次磁盘，别等 2 秒的轮询。写文件不走编辑器保存，
     // 这是编辑器能拿到的最及时的"该刷新了"的信号（按 mtime 判，没变就不动）。
     if (typeof editorWatchTick === "function") editorWatchTick();
@@ -3682,14 +4140,10 @@ function handleEvent(h, obj) {
     // busy：后端压根没接收这条消息（没进会话），send() 收尾时要把文字还给输入框，
     // 否则用户得重新打一遍 —— 截图里那次就是这样丢的。
     if (obj.busy) h.busyError = true;
-    // 错误文案必须并进 h.text：收尾的 finally 会用 h.text 重绘一次，
-    // 只写 innerHTML 的话，那句「错误：…」会在重绘时被抹掉（以前就丢了，
-    // 用户只看到半截正文，以为是自己看错）。现在上游中断会先出一张
-    // 「已中断」卡片、再报错，这条更不能再丢。
-    h.text = (h.text ? h.text + "\n\n" : "") + "（错误：" + obj.error + "）";
-    const b = botBubble(h);
-    b.classList.add("error");
-    renderBubble(b, h.text, true);
+    // 错误文案并进末尾那段正文：只改 DOM 不行 —— 收尾的 chatFlush 会按段模型
+    // 再定稿一次，把那句「错误：…」抹掉（以前就丢过，用户只看到半截正文，
+    // 以为是自己看错）。现在上游中断会先出一张「已中断」卡片、再报错，更不能丢。
+    chatError(h, obj.error);
   }
 }
 
@@ -3797,6 +4251,16 @@ function currentAgent() {
 function renderModeBar() {
   const bar = $("modeBar");
   if (!bar) return;
+  // 清单没变就只同步高亮，不重建 DOM。
+  // 切回窗口时后台会补拉一次清单（见 loadAgents 下面那段），每次都重建会让
+  // 按钮闪一下、还会打断正悬停 / 刚聚焦的那个按钮 —— 而绝大多数补拉的结果
+  // 跟原来一模一样，重建纯属白干。
+  const ids = (S.agents || []).map((m) => m.id).join(",");
+  if (bar.dataset.ids === ids && bar.children.length) {
+    syncModeBar();
+    return;
+  }
+  bar.dataset.ids = ids;
   bar.innerHTML = "";
   for (const m of S.agents || []) {
     const b = document.createElement("button");
@@ -3841,18 +4305,52 @@ function setAgent(id) {
   // 切一下模式就写盘的话，多标签并行时容易和别人的保存互相覆盖。
 }
 
-async function loadAgents() {
+async function loadAgents(soft) {
   try {
     const r = await api("/api/modes");
     S.agents = (r && r.modes) || [];
     S.agentDefault = (r && r.default) || "";
   } catch (e) {
     // 拿不到就当没有模式：发送时不带 agent，后端用会话里存的 / 默认模式。
+    //
+    // soft=true 是后台补拉（切回窗口时触发）。这条路上**不能清空**：已经有了
+    // 的按钮会被抹成空栏，用户看到的是"模式全没了"，比不更新更坏；网络抖一下、
+    // token 过期一次都会走到这里。保留旧清单，等下次焦点变化再试。
+    if (soft) return;
     S.agents = [];
     S.agentDefault = "";
   }
   renderModeBar();
 }
+
+// 往 src/modes/ 加一个 json 后，为什么按钮不出现、非得 F5：
+// 后端是好的（agent_modes._reload_if_changed 每次请求都按目录指纹重扫，
+// 改完连重启都不用），缺的只是**前端只在 enterApp 里拉一次**（10-login.js:155）。
+// 页面生命周期里没有任何重拉时机，所以已开着的页面永远看不见新按钮。
+//
+// 这里补一个轻量补拉：切回窗口 / 标签页时再来一次。代价是一次几 KB 的
+// GET /api/modes，且只在"可见 + 去抖到期"时才发。
+(() => {
+  if (typeof loadAgents !== "function") return;
+  const MIN_GAP = 15000;   // 两次补拉的最小间隔
+  let lastAt = 0;
+  let pend = 0;
+  const pull = () => {
+    // 未登录 / 页面在后台时不打：那时 /api/modes 会 401 或者拉了也用不上。
+    if (document.hidden || !S.token) return;
+    const now = Date.now();
+    if (now - lastAt < MIN_GAP) return;
+    lastAt = now;
+    loadAgents(true);
+  };
+  // 切标签页回来时 focus 和 visibilitychange 会一起到，合并成一次。
+  const later = () => {
+    if (pend) return;
+    pend = setTimeout(() => { pend = 0; pull(); }, 300);
+  };
+  window.addEventListener("focus", later);
+  document.addEventListener("visibilitychange", later);
+})();
 
 // 「新会话」勾选框：勾上后点发送 = 先建会话再发（发完自动取消）。
 // 视觉状态和 checked 必须同步 —— 浏览器刷新后可能恢复勾选（bfcache /

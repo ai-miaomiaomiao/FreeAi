@@ -93,7 +93,8 @@ class Probe:
     def __init__(self, adb: str, serial: str, out_dir: str,
                  interval: float = DEFAULT_INTERVAL,
                  max_seconds: int = DEFAULT_SECONDS,
-                 extra_cmd: str = "", sources: str = "adb,win") -> None:
+                 extra_cmd: str = "", sources: str = "adb,win",
+                 owner: dict = None) -> None:
         self.adb = adb
         self.serial = serial or ""
         self.out_dir = out_dir
@@ -126,6 +127,14 @@ class Probe:
         self.sources = {x.strip().lower()
                         for x in str(sources or "adb").split(",") if x.strip()}
         self._last_win = ""
+
+        #: 这次采集是谁起的：`{"sid", "ws", "title", "kind"}`（kind: tool / handoff）。
+        #:
+        #: 采集器是**进程级单例**，同一时刻只有一台在采。可用户开着好几个会话，
+        #: 在 B 的输入框上方冒出一条「采集中」，他根本不知道是哪个会话起的、
+        #: 操作完该切回哪里点「结束采集」。归属只有发起方知道，所以由调用方
+        #: 在 start 时带进来，status 原样回给界面（见 probe.js）。
+        self.owner = dict(owner or {})
 
     # ---- 生命周期 ----
 
@@ -278,7 +287,7 @@ class Probe:
             "interval": self.interval, "max_seconds": self.max_seconds,
             "elapsed": self.elapsed(), "count": self.count,
             "serial": self.serial, "error": self.last_error,
-            "offset_ms": self.offset_ms,
+            "offset_ms": self.offset_ms, "owner": self.owner or {},
             "started_ms": int(self.started * 1000) + self.offset_ms,
         }
 
@@ -406,12 +415,14 @@ def current():
 
 
 def start(adb: str, serial: str, out_dir: str, interval: float,
-          max_seconds: int, extra_cmd: str = "", sources: str = "adb,win") -> Probe:
+          max_seconds: int, extra_cmd: str = "", sources: str = "adb,win",
+          owner: dict = None) -> Probe:
     with _STATE["lock"]:
         old = _STATE["obj"]
         if old is not None and old.running():
             old.stop()
-        p = Probe(adb, serial, out_dir, interval, max_seconds, extra_cmd, sources)
+        p = Probe(adb, serial, out_dir, interval, max_seconds, extra_cmd, sources,
+                  owner)
         p.start()
         _STATE["obj"] = p
         return p

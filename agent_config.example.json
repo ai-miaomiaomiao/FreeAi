@@ -39,5 +39,21 @@
   "image_max_chars": 4000000,
   "search_api_key": "",
   "search_api_base": "https://api.deepseek.com",
-  "remote_rg": ""
+  "fetch_profiles": {
+    "example_intra": {
+      "login_url": "http://intranet.example.com/login",
+      "username": "your-account",
+      "password": "your-password",
+      "user_field": "username",
+      "pass_field": "password"
+    }
+  },
+  "remote_rg": "",
+  "adb_auto_root": false,
+  "adb_scrcpy_inject": true,
+  "scrcpy_dir": "",
+  "scrcpy_path": "",
+  "scrcpy_server": "",
+  "ffmpeg_dir": "",
+  "ffmpeg_path": ""
 }

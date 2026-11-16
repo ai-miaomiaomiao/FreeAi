@@ -26,20 +26,29 @@ DESCRIPTION = "Gradle 任务：发现工程、列出全部任务、执行任务"
 
 # 活动栏入口（见 adb_tools 里同类声明的说明）。
 #
-# `detect`：只有当前工作区里找得到 Gradle 标记文件，这个图标才显示 ——
-# 打开一个纯 Python 项目时没必要挂着一个 🐘。判据由 agent_viewgate 执行：
-# 根目录 + 一级子目录（depth:2）里有没有这几个名字。
-# 为什么是这几个：`gradlew` 是 wrapper（工程根才会放），`settings.gradle*`
-# 和 `build.gradle*` 覆盖"只拷贝了源码、没有 wrapper"的工程。
-# 只看一层是因为 Android 工作区常常选在仓库更上层（`bsp/` 下面一排子工程）。
+# `detect`：只有当前工作区里找得到 Gradle 标记，这个图标才显示 ——
+# 打开一个纯 Python 项目时没必要挂着一个 🐘。判据由 agent_viewgate 执行。
+#
+# 两类标记**深度不同**，这是踩过坑之后的划分（见 md/插件图标按工作区类型显示.md）：
+#   · `files`（gradlew / gradlew.bat）= wrapper。它只会出现在**工程根**上，
+#     所以允许往下找一层子目录（depth:2）—— Android 工作区常常选在仓库更上层
+#     （`bsp/` 下面一排子工程），wrapper 在下一级是很正常的情况。找到 wrapper
+#     就等于那一级确实是个工程根。
+#   · `root_files`（settings.gradle* / build.gradle*）= 普通构建脚本。
+#     只认**工作区根**和 `up` 的祖先。为什么不能跟 wrapper 一样往下找一层：
+#     AOSP 这种树的一级子目录里到处都有 build.gradle（实测 my_project /
+#     my_project / gp221 三棵树，命中的**全是** level 2 的 build.gradle，
+#     工作区根上一个都没有），于是三棵根本没有 Gradle 工程的树都被判成
+#     "有 Gradle"，🐘 一直挂着。这条判据是这套机制最容易误判的地方。
 VIEWS = [
     {"view": "gradle", "icon": "🐘", "title": "Gradle 任务", "after": "log",
      "detect": {
-         "files": ["gradlew", "gradlew.bat", "settings.gradle",
-                   "settings.gradle.kts", "build.gradle", "build.gradle.kts"],
+         "files": ["gradlew", "gradlew.bat"],
+         "root_files": ["settings.gradle", "settings.gradle.kts",
+                        "build.gradle", "build.gradle.kts"],
          "depth": 2,
          # `up`：也往上看几层祖先。工作区常常选在工程里的某个子目录
-         # （`app/`、`app/src/`），wrapper 在工程根上，只看下面会漏。
+         # （`app/`、`app/src/`），wrapper 与构建脚本都在工程根上，只看下面会漏。
          # 不用给太大 —— Gradle 工程不会埋得很深，4 层够到仓库根。
          "up": 4}},
 ]

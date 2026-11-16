@@ -311,6 +311,72 @@ const PLUGIN_DISABLED = new Set();
 // 所以这里只藏按钮，视图仍然注册 —— 从 ⚙ 菜单还能进去（见 99-boot.js）。
 const VIEW_GATE = new Set();
 
+// 「按需显示」的视图（后端 VIEWS 里声明 `ondemand: True` 的那些）。
+//
+// 这是第三个独立维度，和上面两个都不重叠：
+//   · PLUGIN_DISABLED —— 插件被禁用，按钮连建都不建（其实是建了也永远 hidden）；
+//   · VIEW_GATE       —— 工作区不是那种工程，图标常藏；
+//   · VIEW_ONDEMAND   —— 图标**先藏起来**，等用户真的要用那一刻才露出来
+//                        （右键「与他人比较」），面板上还能再手动收起。
+//
+// 内容只来自后端声明（applyPluginViews 里重建），前端不写死 —— 否则插件
+// 关掉 ondemand 之后那个视图会一直藏着，谁都找不到原因。
+const VIEW_ONDEMAND = new Set();
+
+// 本次会话里「用户已经让哪些按需视图露出来过」。
+//
+// 为什么不复用 VIEW_ONDEMAND 一个集合：那个回答的是"这个视图是不是按需型"
+// （后端说了算），这个回答的是"现在它露出来没有"（用户说了算）。合成一个
+// 集合的话，重拉插件清单（切工作区、启停插件都会）会把用户的显示状态冲掉。
+// 不做跨会话持久化：刷新页面 / 重启服务回到默认隐藏，正是"默认不显示"。
+const VIEW_SHOWN = new Set();
+
+/** 这个活动栏按钮**应该**是隐藏的吗（三个维度合在一处判断）。
+ *
+ *  以前这段判断在 ensurePluginAct 和 setViewGate 里各抄了一份，加第三个
+ *  维度时必然会漏一处 —— 漏的那处表现是「设了门控之后 ⇄ 又冒出来了」。 */
+function viewBtnHidden(b) {
+  const view = String(b.dataset.view || "");
+  if (PLUGIN_DISABLED.has(String(b.dataset.plugin || ""))) return true;
+  if (VIEW_GATE.has(view)) return true;
+  if (VIEW_ONDEMAND.has(view) && !VIEW_SHOWN.has(view)) return true;
+  return false;
+}
+
+/** 让一个按需视图的图标露出来（已经在显示就什么也不做）。
+ *
+ *  只动 class、**不重建 DOM** —— 按钮是按 `after` 拉链排好位的，重建会打断
+ *  `.on` 高亮和键盘焦点（和 setViewGate 同一个理由）。
+ *  对非按需视图是空操作：常驻视图不需要"显示"这一步。 */
+function viewReveal(name) {
+  const v = String(name || "");
+  if (!v || !VIEW_ONDEMAND.has(v)) return;
+  VIEW_SHOWN.add(v);
+  const nav = $("activity");
+  if (!nav) return;
+  const b = nav.querySelector('.act[data-view="' + v + '"]');
+  if (b) b.classList.toggle("hidden", viewBtnHidden(b));
+}
+
+/** 收起一个按需视图的图标（并退回文件树）。
+ *
+ *  退视图是必须的：图标藏了、面板还停在 ⇄ 上，用户既看不出自己在哪个视图，
+ *  也没有入口回去。留一份数据不清 —— 再比一次时 dsLoadList 会重拉。 */
+function viewConceal(name) {
+  const v = String(name || "");
+  if (!v || !VIEW_ONDEMAND.has(v)) return;
+  VIEW_SHOWN.delete(v);
+  const nav = $("activity");
+  if (nav) {
+    const b = nav.querySelector('.act[data-view="' + v + '"]');
+    if (b) b.classList.toggle("hidden", viewBtnHidden(b));
+  }
+  if (typeof curView !== "undefined" && curView === v
+    && typeof switchView === "function") {
+    switchView("files");
+  }
+}
+
 /** 单独更新「按工作区类型隐藏」的那批视图，不必重拉 /api/plugins。
  *
  *  切工作区时 /api/workspace 会带回 views_hidden（见 agent_viewgate），
@@ -330,8 +396,7 @@ function setViewGate(list) {
   const nav = $("activity");
   if (!nav) return;
   for (const b of nav.querySelectorAll(".act[data-plugin]")) {
-    b.classList.toggle("hidden",
-      PLUGIN_DISABLED.has(b.dataset.plugin) || VIEW_GATE.has(b.dataset.view));
+    b.classList.toggle("hidden", viewBtnHidden(b));
   }
   // 正停在一个刚被藏起来的视图上：退回文件树。不切的话图标没了、面板还在，
   // 用户会以为点错了；而 applyPluginViews 那条路只在重拉插件时才走，切工作区
@@ -400,11 +465,12 @@ function ensurePluginAct(v) {
   b.dataset.plugin = v.plugin || "";
   b.textContent = v.icon || "▪";
   b.title = v.title || v.view;
-  // 两种隐藏原因都要看：插件被禁用 / 这个工作区不是那种工程（VIEW_GATE）。
+  // 三种隐藏原因统一在 viewBtnHidden 里判断：插件被禁用 / 这个工作区不是那种
+  // 工程（VIEW_GATE）/ 按需视图还没被显出来过（VIEW_ONDEMAND）。
   // 用 hidden class 而不是 remove：DOM 顺序要保住，`after` 拉链算法
-  // （applyPluginViews ②'）靠现有 DOM 位置排位。
-  b.classList.toggle("hidden",
-    PLUGIN_DISABLED.has(b.dataset.plugin) || VIEW_GATE.has(v.view));
+  // （applyPluginViews ②'）靠现有 DOM 位置排位；按需视图之后要靠去掉
+  // class 让它"冒出来"，remove 掉就再也找不回来了。
+  b.classList.toggle("hidden", viewBtnHidden(b));
   return b;
 }
 
@@ -419,6 +485,21 @@ function applyPluginViews(views, disabled) {
     for (const v of views) {
       if (v && v.view) PLUGIN_VIEWS.push(v);
     }
+  }
+
+  // ⓪ 「哪些视图按需显示」只认后端声明 —— 插件删了、或把 ondemand 关掉，
+  //    集合必须跟着变空，否则那个视图会永远藏着（按钮 DOM 还在，就是 hidden），
+  //    用户只能在 ⚙ 菜单里进，还找不到原因。
+  //    VIEW_SHOWN **不清**：重拉清单（切工作区、启停插件）不该把用户已经
+  //    显出来的图标又收回去；只把"不再按需"的那些条目摘掉。
+  const ondemand = new Set();
+  for (const v of PLUGIN_VIEWS) {
+    if (v && v.ondemand) ondemand.add(String(v.view || ""));
+  }
+  VIEW_ONDEMAND.clear();
+  for (const n of ondemand) VIEW_ONDEMAND.add(n);
+  for (const n of Array.from(VIEW_SHOWN)) {
+    if (!VIEW_ONDEMAND.has(n)) VIEW_SHOWN.delete(n);
   }
 
   // ① 后端声明的：建出来（或更新图标/标题/显隐）
@@ -1030,6 +1111,10 @@ function applyWantedView() {
   // 面板却自己切过去，看着像"跑错地方了"。从 ⚙ 菜单点进来不受这条限制
   // （那条路走 switchView，不经过这里）。
   if (VIEW_GATE.has(name)) return;
+  // 按需视图同理：这次会话里还没被显出来过，就别自己切过去（图标都不在）。
+  // 注意这里**不能**顺手 viewReveal —— 恢复视图不该让图标凭空冒出来，
+  // 那等于把"默认不显示"绕过去了。
+  if (VIEW_ONDEMAND.has(name) && !VIEW_SHOWN.has(name)) return;
   switchView(name);
 }
 
@@ -1082,6 +1167,11 @@ function switchView(name) {
     VIEW_INIT[name] = true;
     VIEW_SETTERS[name]();
   }
+
+  // 切工作区时记下的「这个视图要换成新工作区的数据」，到这一刻才真的跑。
+  // 必须在 onshow 之前：handler 先丢掉上一个工作区的状态（折叠记忆、勾选、
+  // 旧树缓存里都是上一个工作区的绝对路径），onshow 再按新工作区重拉。
+  if (typeof wsTakePending === "function") wsTakePending(name);
 
   // 「每次显示都要跑一下」的钩子。
   // VIEW_INIT 只管绑事件（一辈子一次），但有些视图切回来时内容已经旧了 ——
