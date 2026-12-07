@@ -863,7 +863,7 @@ def _is_local_abs(path, ctx=None) -> bool:
        不存在时仍按远程处理（改动前的默认行为）。
 
     以前只认第 1 条，于是 jv（Windows 远端）会话里读本机
-    `/Users/user/…/Untitled.ats` 被送进 SFTP，服务器按 `\\Users\\…` 找不到，
+    `/Users/dev/…/Untitled.ats` 被送进 SFTP，服务器按 `\\Users\\…` 找不到，
     回一句「远程读取失败（…）：[Errno 2] No such file」—— 用户看到的却是
     "远程连不上 / 路径不存在"，而文件明明在本机躺着。
     """
@@ -1281,23 +1281,49 @@ def _rmt_edit(args, ctx) -> dict:
     except Exception as e:            # noqa: BLE001
         raise agent_tools.ToolError(f"远程读取失败（{path}）：{e}" + _RMT_FAIL_TAIL)
     text, enc = _rmt_decode_enc(raw)
-    found = text.count(old)
+    # 行尾：`_rmt_decode_enc` 只解码、不归一（归一在 read_file 里做），这里拿到
+    # 的是原文。Windows 远端文件基本是 CRLF，而 _rmt_read 回灌给模型时按
+    # `splitlines()` 拼行、`\r` 被吃掉 —— 模型手上那版一定是 \n 连接的多行文本。
+    # 直接拿原文匹配就必然 0 命中，报「没找到要替换的内容」，可模型看的就是这份
+    # 文件、以为 old_str 一字不差。所以匹配和替换统一在 \n 归一的文本上做，
+    # 写回前再按原文件的行尾还原（纯 LF 远端归一前后一模一样，行为不变）。
+    eol = "crlf" if "\r\n" in text else ("cr" if "\r" in text else "lf")
+    work = text.replace("\r\n", "\n").replace("\r", "\n")
+    old_m = old.replace("\r\n", "\n").replace("\r", "\n")
+    new_m = new.replace("\r\n", "\n").replace("\r", "\n")
+    found = work.count(old_m)
     if found == 0:
         return {"ok": False, "summary": "没找到要替换的内容",
-                "content": f"{path} 里找不到 old_str 那段（远程）。"
-                           "多半是缩进或上下文不一致，先 read_file 看一眼。"}
+                "content": f"{path} 里找不到 old_str 那段（远程，行尾 CRLF / LF "
+                           "都试过了）。多半是缩进或上下文不一致，"
+                           "先 read_file 看一眼。"}
     if found > 1 and not args.get("replace_all"):
         # 本地 edit_file 在匹配多处时是**失败**的（要求 old_str 带够上下文保证
         # 唯一）。远程以前只替换第一处，模型以为改对了、其实动的是另一段 ——
-        # 在 AOSP 里同一种写法出现几十次时最容易踩。这里对齐本地行为。
+        # 在 AOSP 里同一种写法出现几十次时最容易踩。这里对齐本地行为，连行号
+        # 一起给（只说"匹配到 N 处"模型还得自己数）。
+        rows = []
+        start = 0
+        while len(rows) < 8:
+            idx = work.find(old_m, start)
+            if idx < 0:
+                break
+            rows.append(_line_at(work, idx))
+            start = idx + len(old_m)
         return {"ok": False, "summary": f"匹配到 {found} 处",
-                "content": f"{path} 里有 {found} 处匹配 old_str（远程）。"
+                "content": f"{path} 里有 {found} 处匹配 old_str（远程，第 "
+                           f"{', '.join(map(str, rows))} 行）。"
                            "请把 old_str 带到足够上下文保证唯一；"
                            "确实要全改就传 replace_all=true。"}
     count = found if args.get("replace_all") else 1
-    text = text.replace(old, new, -1 if args.get("replace_all") else 1)
+    work = work.replace(old_m, new_m, -1 if args.get("replace_all") else 1)
+    # 还原行尾：CRLF 文件整篇回 \r\n，否则 svn 里整个文件都会显示成改动。
+    if eol == "crlf":
+        work = work.replace("\n", "\r\n")
+    elif eol == "cr":
+        work = work.replace("\n", "\r")
     try:
-        _ssh_ws.write_bytes(cfg, path, _enc_bytes(text, enc))
+        _ssh_ws.write_bytes(cfg, path, _enc_bytes(work, enc))
     except Exception as e:            # noqa: BLE001
         raise agent_tools.ToolError(f"远程写入失败（{path}）：{e}" + _RMT_FAIL_TAIL)
     _read_seg_forget(ctx, path)
@@ -2455,7 +2481,7 @@ def _t_run_command(args: dict, ctx: dict) -> dict:
     #
     # 必须排在下面那个远程分支**之前**：远程会话里 cwd 带 ssh:// 时先走
     # `_rmt_path` 会把它当相对路径拼到 root 下（实测拼出
-    # `/D:/workspace/jv/ssh://user@192.0.2.80:22/D:`）。
+    # `/D:/workspace/jv/ssh://user@192.0.2.20:22/D:`）。
     rctx, rpath = _ssh_path_ctx(args.get("cwd"), ctx)
     if rctx:
         return _rmt_run(dict(args, cwd=rpath), rctx)

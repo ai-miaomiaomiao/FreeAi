@@ -27,7 +27,8 @@ TOOL_CAPS = {
 }
 
 DESCRIPTION = ("adb：按 pattern 搜日志（logcat_search，参数同 search_text）、先起流再复现（logcat_start）；"
-               "其余 adb 子命令用 args 原样透传。看界面 / 点按 / 截屏用 device 工具。")
+               "其余 adb 子命令用 args 原样透传（args 可与 action 同时给，两条串行跑）。"
+               "看界面 / 点按 / 截屏用 device 工具。")
 
 # ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
 # SCHEMA = {
@@ -213,7 +214,11 @@ SCHEMA = {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "The adb command, passed through verbatim, one token per element, "
-                                   "e.g. [\"devices\",\"-l\"], [\"shell\",\"getprop\",\"ro.product.model\"].",
+                                   "e.g. [\"devices\",\"-l\"], [\"shell\",\"getprop\",\"ro.product.model\"]. "
+                                   "**May be given together with action**: both run in sequence — "
+                                   "with logcat_start right after the stream starts (its output lands in "
+                                   "the stream), with logcat_search first so the search covers its effect. "
+                                   "Never put `logcat` in args; use action instead.",
                 },
                 "serial": {
                     "type": "string",
@@ -437,8 +442,80 @@ def _recent_log(extra: dict, n: int = 200):
     return "\n".join(tail), "📄 %s（%s）\n" % (path, where)
 
 
+def _tokens(args: dict) -> list:
+    """取出 args 里的命令 token：数组直接用，字符串按空白切，其余当没给。"""
+    tokens = args.get("args")
+    if isinstance(tokens, str):
+        tokens = tokens.split()
+    if not isinstance(tokens, list):
+        return []
+    return [str(t) for t in tokens if str(t).strip()]
+
+
+def _logcat_gate(tokens: list, extra: dict):
+    """模型自己拼 adb logcat 时拦住，返回拒绝文案；不拦返回 None。"""
+    sub = _logcat_sub(tokens)
+    if not (sub == "logcat" or (sub in ("shell", "exec-out") and _mentions_logcat(tokens))):
+        return None
+    tail, head = _recent_log(extra)
+    return _err(
+        "别自己拼 adb logcat，用 action=logcat_start / logcat_search",
+        "这两条已经把「落盘、时间窗、界面操作时间线」都处理好了：\n"
+        "· 直接搜设备缓冲里已经有的日志：action=logcat_search "
+        "pattern=\"NullPointer\"（参数同 search_text；不给 path 就把 "
+        "main/system/crash 全量 dump 成一份新文件再搜，秒回，不用等）\n"
+        "· 要人手动复现：先 action=logcat_start 起流，点完再 "
+        "action=logcat_search（不给 path 就搜这条流；流在跑时不会再等）\n"
+        "· 看历史崩溃缓冲 / 归档日志：action=logcat_search pattern=\"…\" "
+        "path=\".ai/temp/logcat/logcat-<时间>.log\"（只读，不动正在跑的流）\n"
+        "★ 别用 logcat -c 清缓冲 —— 现象多是在复现之后才来看，清空即销毁现场。\n"
+        + head + (tail + "\n" if tail else ""))
+
+
+#: 合并返回时给两块内容编号 —— 编号就是执行顺序。
+_MARKS = ("①", "②")
+
+
+def _run_both(action: str, payload: dict, tokens: list, ctx: dict) -> dict:
+    """action 和 args 一起跑：串行两条，结果合并成一份返回。
+
+    顺序按采集口径定，不按参数书写顺序：
+      · logcat_start —— 先起流再跑 args：命令自己的动静（am start、崩溃栈）
+        才会落进这条流里，随后一次 logcat_search 就能搜到；
+      · logcat_search —— 先跑 args 再搜：args 造成的现象要算进本次搜索；
+        而且 search 不给 path 时会停流归档，是收口动作，必须最后跑。
+    """
+    arg_payload = dict(payload)
+    arg_payload.pop("action", None)          # 没有 action 才落到 do_adb_args
+    arg_payload["args"] = tokens
+    runs = [("action", payload), ("args", arg_payload)]
+    if action == "logcat_search":
+        runs.reverse()
+    got = [(tag, _adb()._run(p, ctx)) for tag, p in runs]
+
+    blocks, done, bad = [], [], []
+    for mark, (tag, res) in zip(_MARKS, got):
+        head = ("%s action=%s" % (mark, action) if tag == "action"
+                else "%s args：adb %s" % (mark, " ".join(tokens)[:60]))
+        body = str(res.get("content") or "").strip() or "（没有输出）"
+        blocks.append("%s —— %s\n%s" % (head, res.get("summary") or "", body))
+        if res.get("ok"):
+            done.append("%s %s" % (mark, res.get("summary") or "完成"))
+        else:
+            bad.append("%s 失败：%s" % (mark, res.get("summary") or "见正文"))
+    return {"ok": all(bool(r.get("ok")) for _t, r in got),
+            "summary": "；".join(done + bad),
+            "content": "\n\n".join(blocks),
+            "data": {tag: res.get("data") for tag, res in got}}
+
+
 def run(args: dict, ctx: dict) -> dict:
-    """分发一次调用：具名 action 走日志，否则整条命令透传。"""
+    """分发一次调用：具名 action 走日志，否则整条命令透传。
+
+    action 与 args 同时给时两条都跑（串行，见 `_run_both`）：
+    `action=logcat_start` + `args=["shell","am","start",…]` 一次调用就完成
+    「起流 + 触发复现」，不用再来回两轮。
+    """
     args = args or {}
     ctx = ctx or {}
     action = str(args.get("action") or "").strip().lower()
@@ -451,6 +528,14 @@ def run(args: dict, ctx: dict) -> dict:
     if action in _ACTIONS or action in _INTERNAL:
         payload = _extra(args)
         payload["action"] = action
+        tokens = _tokens(args) if action in _ACTIONS else []
+        if tokens:
+            # args 那条照样过闸门：否则 action=logcat_search + args=["logcat","-c"]
+            # 就绕过了「别清缓冲」。命中时连 action 也不跑 —— 跑了会白停一条流。
+            blocked = _logcat_gate(tokens, payload)
+            if blocked:
+                return blocked
+            return _run_both(action, payload, tokens, ctx)
         return _adb()._run(payload, ctx)
 
     if action in _GONE:
@@ -471,34 +556,19 @@ def run(args: dict, ctx: dict) -> dict:
             "其余 adb 子命令用 args 原样透传，例如 [\"devices\",\"-l\"]、"
             "[\"shell\",\"pm\",\"list\",\"packages\"]。")
 
-    tokens = args.get("args")
-    if isinstance(tokens, str):
-        tokens = tokens.split()
-    if not isinstance(tokens, list) or not [t for t in tokens if str(t).strip()]:
+    tokens = _tokens(args)
+    if not tokens:
         return _err(
             "要么给 action，要么给 args",
             "例：action=logcat_search pattern=\"NullPointer\" 搜日志；"
             "args=[\"devices\",\"-l\"] 列设备；"
             "args=[\"shell\",\"pm\",\"list\",\"packages\"] 列包名。")
-    tokens = [str(t) for t in tokens]
     # 拼 adb logcat 是这台工具上最容易做错的一件事：`logcat -d` 抓的是「此刻」
     # 而不是「复现的那段时间」，`logcat -c` 直接销毁现场，自己存文件还会漏掉
     # 界面操作时间线。这些在 logcat_start / logcat_search 里都已经处理好。
-    sub = _logcat_sub(tokens)
-    if sub == "logcat" or (sub in ("shell", "exec-out") and _mentions_logcat(tokens)):
-        tail, head = _recent_log(_extra(args))
-        return _err(
-            "别自己拼 adb logcat，用 action=logcat_start / logcat_search",
-            "这两条已经把「落盘、时间窗、界面操作时间线」都处理好了：\n"
-            "· 直接搜设备缓冲里已经有的日志：action=logcat_search "
-            "pattern=\"NullPointer\"（参数同 search_text；不给 path 就把 "
-            "main/system/crash 全量 dump 成一份新文件再搜，秒回，不用等）\n"
-            "· 要人手动复现：先 action=logcat_start 起流，点完再 "
-            "action=logcat_search（不给 path 就搜这条流；流在跑时不会再等）\n"
-            "· 看历史崩溃缓冲 / 归档日志：action=logcat_search pattern=\"…\" "
-            "path=\".ai/temp/logcat/logcat-<时间>.log\"（只读，不动正在跑的流）\n"
-            "★ 别用 logcat -c 清缓冲 —— 现象多是在复现之后才来看，清空即销毁现场。\n"
-            + head + (tail + "\n" if tail else ""))
+    blocked = _logcat_gate(tokens, _extra(args))
+    if blocked:
+        return blocked
     payload = _extra(args)
     payload["args"] = tokens
     return _adb()._run(payload, ctx)

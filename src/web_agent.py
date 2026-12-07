@@ -929,7 +929,7 @@ def _shell_pump_pty(job_id, master, pid) -> None:
     照原样交给前端，判哨兵 / 判空只用去掉 `\\r` 的副本 `probe`**。
 
     复位仍然靠哨兵，不照抄远程那条「认提示符」：本机 zsh 的 PS1 是
-    `user@MacBook web %`（只有目录名、结尾 `%`），`_shell_track_cwd`
+    `dev@localhost web %`（只有目录名、结尾 `%`），`_shell_track_cwd`
     认不出来，照抄的结果是 busy 恒为 True、界面上永远「运行中」。
     """
     # buffering=0：readline 照样可用，但不攒第二层缓冲 —— PTY 的输出是

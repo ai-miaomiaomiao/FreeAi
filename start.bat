@@ -140,6 +140,72 @@ exit /b 1
 del "%TEMP%\_webai_compile.txt" >nul 2>&1
 
 rem ---------------------------------------------------------------------------
+rem 2.6 Third-party packages.
+rem
+rem :pick_py only proves "runs and is 3.10+" -- it knows nothing about site
+rem packages. A missing "requests" therefore used to surface as a raw traceback
+rem from src\agent_llm.py line 25, after "启动服务..." was already printed, and
+rem reads like a code bug. It bit a second machine exactly that way.
+rem Probe the same modules here and print the pip line instead.
+rem
+rem requests is imported at module scope by agent_llm / agent_web / agent_wechat
+rem / ilink_bot, so the service cannot start without it: hard stop with an
+rem actionable command.
+rem psutil (agent_watch.py RSS report) and Pillow (plugins\win_tools\_winshot.py
+rem screen capture) are imported lazily, inside a try block / a function body:
+rem their absence only degrades one feature, so warn and keep starting.
+rem
+rem The probe goes through a temp file for the same reason as the version probe
+rem in :try_py -- "for /f ... in ('"...")'" strips the quotes around an
+rem interpreter path that contains spaces.
+rem ---------------------------------------------------------------------------
+echo       依赖检查...
+set "DTMP=%TEMP%\_webai_deps.txt"
+del "%DTMP%" >nul 2>&1
+"%PY%" -c "import importlib.util as u; print(' '.join(m for m in ('requests','psutil','PIL') if u.find_spec(m) is None) or 'OK')" > "%DTMP%" 2>&1
+set "DEPS="
+if exist "%DTMP%" for /f "usebackq delims=" %%i in ("%DTMP%") do set "DEPS=%%i"
+del "%DTMP%" >nul 2>&1
+if not defined DEPS goto deps_skip
+if /i "%DEPS%"=="OK" goto deps_ok
+rem A traceback here means the probe itself failed (not "packages missing"):
+rem reporting that as a package list would send the reader to the wrong fix.
+echo %DEPS%| findstr /i /c:"Error" >nul
+if not errorlevel 1 goto deps_skip
+
+echo.
+echo [warn] 解释器缺这几个包: %DEPS%
+echo.
+echo %DEPS%| findstr /i /c:"requests" >nul
+if errorlevel 1 goto deps_soft
+echo [error] requests 缺失，服务起不来。
+echo         agent_llm.py / agent_web.py / agent_wechat.py / ilink_bot.py
+echo         在导入阶段就 import requests，缺它必然崩在第一屏。
+echo.
+echo         装它：    "%PY%" -m pip install requests
+echo         一次装全： "%PY%" -m pip install requests psutil Pillow
+echo.
+pause
+exit /b 1
+
+:deps_soft
+echo       这几个只影响个别功能，服务照常启动：
+echo         psutil -^> 内存占用报告（agent_watch.py）
+echo         Pillow -^> 截图（plugins\win_tools\_winshot.py）
+echo       想补装： "%PY%" -m pip install %DEPS%
+echo.
+goto deps_ok
+
+:deps_skip
+echo       [warn] 依赖探测没跑起来，跳过检查（继续启动）
+goto deps_end
+
+:deps_ok
+echo       依赖齐全
+
+:deps_end
+
+rem ---------------------------------------------------------------------------
 rem 3. Start in the foreground: logs stay in this window, Ctrl+C stops it.
 rem ---------------------------------------------------------------------------
 echo [2/3] 启动服务... 端口 %AGENT_PORT%

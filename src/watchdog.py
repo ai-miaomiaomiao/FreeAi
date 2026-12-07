@@ -303,6 +303,22 @@ def _resolve_python() -> str:
     return "python"
 
 
+def _has_module(py: str, name: str) -> bool:
+    """这个解释器里有没有某个包。
+
+    探不动（起不来 / 超时）按"有"处理：宁可让服务自己去报错，也不要因为看门狗
+    探测失败就拒绝启动。
+    """
+    try:
+        r = subprocess.run([py, "-c", "import " + name],
+                           capture_output=True, timeout=20,
+                           creationflags=getattr(subprocess,
+                                                 "CREATE_NO_WINDOW", 0))
+        return r.returncode == 0
+    except Exception:
+        return True
+
+
 def _launch() -> subprocess.Popen | None:
     """拉起服务。返回子进程对象，失败返回 None。
 
@@ -316,6 +332,15 @@ def _launch() -> subprocess.Popen | None:
     script = os.path.join(SRC_DIR, "web_agent.py")
     if not os.path.exists(script):
         _log("找不到 %s，放弃启动" % script)
+        return None
+
+    # 缺 requests 时 Popen 照样成功，子进程在 import 阶段就死了，看门狗这边只
+    # 看到"没起来"，真正的 ModuleNotFoundError 埋在 CHILD_LOG 里。先用**将要
+    # 拉起子进程的那个解释器**探一次 —— 不能拿 sys.executable 探，_resolve_python()
+    # 返回的可能不是同一个（比如指定了别的 python.exe）。
+    if not _has_module(py, "requests"):
+        _log("⚠ %s 缺 requests，服务起不来；装它：\"%s\" -m pip install requests"
+             % (py, py))
         return None
 
     out_path = CHILD_LOG

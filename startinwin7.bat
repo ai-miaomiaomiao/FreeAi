@@ -197,6 +197,31 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+
+rem Third-party packages. requests is imported at module scope by agent_llm /
+rem agent_web / agent_wechat / ilink_bot, so the service cannot start without
+rem it: the child dies with a ModuleNotFoundError traceback on the first screen
+rem and that reads like a broken source file, not a missing wheel.
+rem psutil / Pillow are only imported lazily (memory report, screenshots), so a
+rem missing one is a warning -- blocking the start over it would be wrong.
+"%PY%" -c "import requests" >nul 2>&1
+if errorlevel 1 (
+  echo.
+  echo [error] The "requests" module is missing for this interpreter:
+  echo           %PY%
+  echo         The service cannot start without it.
+  echo.
+  echo         Install it:        "%PY%" -m pip install requests
+  echo         Or all at once:    "%PY%" -m pip install requests psutil Pillow
+  echo         installtowin7.bat installs these for you as well.
+  echo.
+  pause
+  exit /b 1
+)
+"%PY%" -c "import psutil" >nul 2>&1
+if errorlevel 1 echo        [warn] psutil missing: memory report disabled.
+"%PY%" -c "import PIL" >nul 2>&1
+if errorlevel 1 echo        [warn] Pillow missing: screenshots disabled.
 echo        Source OK.
 
 rem ---------------------------------------------------------------------------

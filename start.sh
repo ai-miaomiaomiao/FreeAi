@@ -129,6 +129,26 @@ if ! command -v "$PY" >/dev/null 2>&1; then
     exit 1
 fi
 
+# 依赖。requests 是硬依赖：agent_llm / agent_web / agent_wechat / ilink_bot
+# 在模块顶层就 import 它，缺了子进程直接 ModuleNotFoundError，看起来像代码坏了。
+# psutil / Pillow 只在个别功能里懒加载，缺了提示一句就行，不拦启动。
+echo "[deps] 检查依赖..."
+if ! "$PY" -c "import requests" >/dev/null 2>&1; then
+    echo "[error] 缺少 Python 依赖：requests（服务起不来）"
+    echo "        安装（三选一）："
+    echo "          $PY -m pip install requests"
+    echo "          $PY -m pip install --break-system-packages requests   # Debian/Ubuntu 的系统 Python 是外部管理环境，必须加这个"
+    echo "          $PY -m venv .venv && . .venv/bin/activate && pip install requests   # 推荐：不动系统环境"
+    echo "        装完再跑本脚本；用虚拟环境时先 activate，或 PYTHON=\$PWD/.venv/bin/python ./start.sh"
+    exit 1
+fi
+if ! "$PY" -c "import psutil" >/dev/null 2>&1; then
+    echo "      [warn] 没有 psutil：内存占用报告不可用（装：$PY -m pip install psutil）"
+fi
+if ! "$PY" -c "import PIL" >/dev/null 2>&1; then
+    echo "      [warn] 没有 Pillow：截图不可用（装：$PY -m pip install Pillow）"
+fi
+
 # 2) 停掉旧实例（单实例锁：不先停的话新进程会直接退出，看起来像"启动失败"）
 echo "[1/3] 停止旧实例..."
 stop_all

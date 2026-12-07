@@ -34,7 +34,7 @@ NOTE_REL = ("free", "ai_memory", "经验候选.md")
 #: 宿主目录的覆盖变量（测试用；正常走 DEFAULT_NOTE_HOME）
 NOTE_HOME_ENV = "WEB_AI_MEMORY_HOME"
 #: `free/` 的宿主：跨工作区共用一份，所以固定在 web_runtime 下
-DEFAULT_NOTE_HOME = r"C:\web_ai"
+DEFAULT_NOTE_HOME = r"%USERPROFILE%\web_runtime"
 
 #: miss 占比高于这个值就上报
 CACHE_MISS_RATIO = 0.15
