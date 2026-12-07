@@ -247,11 +247,21 @@ async function loadCurrentSession() {
     // 正在生成的会话不要重铺：renderMessages 会先 clearMessages()，
     // 把在写的气泡节点全删掉 —— 流事件之后还往那些节点里 append，等于
     // 切一次工作区就把正在跑的回复弄断（按钮状态也跟着复位成「发送」）。
-    if (t && t.running) {
+    //
+    // 但「running 标记」不等于「本页面真有一条流」：running 是界面状态，
+    // 刷新 / 切工作区之后它可能还带着上一轮的 true，而 controller（本地那条
+    // fetch）是 null —— 这个标签根本没人接。此时再跳过重铺，就是永久空白 +
+    // 按钮一直停在「停止」：syncActiveSessions 只管 !running 的标签，
+    // liveMirrorTick 又要有托管才转，两头都不管它（见 md/会话状态机.md）。
+    if (t && t.running && !t.controller) {
+      if (typeof setBtnRunning === "function") setBtnRunning(false, t);
+      else t.running = false;
+    }
+    if (t && t.running && t.controller) {
       refreshUsage(r.usage);
       return;
     }
-    // 当前会话：铺**最后两条**就够（后端 tail=2），更早的点顶部「加载更早」。
+    // 当前会话：铺最后 UI_TAIL_MESSAGES 条就够，更早的点顶部「加载更早」。
     // 别的标签仍然不自动拉 —— 几十个会话各拉一页，开机就得卡住。
     // 这里先只置状态，真正铺 DOM 放到 switchTab 之后（见下）：renderMessages
     // 清的是"当前活动"容器，先铺会清到别的面板上。

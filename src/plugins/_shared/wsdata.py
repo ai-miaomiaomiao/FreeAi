@@ -3,7 +3,7 @@
 以前每个插件各写各的，同一个工作区里散着三处：
 
     gradle_tools  →  <工作区>/vscode/.gradle_task/
-    adb_tools     →  <工作区>/.logcat/
+    adb_tools     →  <工作区>/.ai/temp/logcat/
     launcher      →  <工作区>/.ai/scripts.json
 
 后果是：想清缓存得记三个位置；`.gitignore` 也得一处一处补；漏一个就把十几 MB
@@ -27,6 +27,11 @@
 import os
 import shutil
 
+try:                                  # 与 wspath 一样兜一下：单独跑脚本时可能不在 sys.path
+    import ssh_workspace as _ssh
+except Exception:                     # noqa: BLE001
+    _ssh = None
+
 #: 所有插件数据目录的根（相对工作区）
 TEMP_DIR = os.path.join(".ai", "temp")
 
@@ -35,12 +40,29 @@ TEMP_DIR = os.path.join(".ai", "temp")
 _DONE = set()
 
 
+def local_base(workspace) -> str:
+    """工作区里本地可写数据的根：远程 → `<应用根>/remote/<名>`，本地 → 原样。
+
+    远程标识 `ssh://u@h/D:/workspace/jv` 拿去 os.path.join 会在本机造出
+    `<应用根>/ssh:/user@host:22/D:/workspace/jv/.ai/…` 的残骸目录
+    （macOS 上 `ssh://` 与 `ssh:/` 是同一棵树）。判定在
+    `ssh_workspace.local_base`，这里只做「拿不到就按原样」的兜底。
+    """
+    ws = str(workspace or "").strip()
+    if not ws or _ssh is None:
+        return ws
+    try:
+        return _ssh.local_base(ws)
+    except Exception:                 # noqa: BLE001  判不出来就按原样拼，别让取路径失败
+        return ws
+
+
 def data_dir(workspace, plugin) -> str:
     """`<工作区>/.ai/temp/<插件名>/`。工作区为空 → 空串（调用方自己决定怎么办）。
 
     只算路径，**不建目录**：读的时候路径不存在是正常情况（那就是"还没有数据"）。
     """
-    ws = str(workspace or "").strip()
+    ws = local_base(workspace)
     if not ws:
         return ""
     return os.path.join(ws, TEMP_DIR, str(plugin))

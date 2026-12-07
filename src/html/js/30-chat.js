@@ -37,7 +37,30 @@ const msgBox = new Proxy({}, {
 
 function clearMessages(tab) {
   const b = tab ? tab.box : curBox();
-  if (b) b.innerHTML = "";
+  // 整块换 DOM 是「卡片自己消失」的第一嫌疑人：未折叠的人工作业卡、（更糟的是）
+  // 正开着还没敲完的自定义输入框都会跟着没。切会话 / 重铺都会走到这里，
+  // 所以留一条人数 + 草稿长度，事后能跟用户说的时间点对上。
+  // 作业卡现在挂在 box 末尾（见 renderHandoff），不再被段重排摘掉；但**这一条**
+  // 仍然会把它清掉：切会话、刷新后重铺都走这里，清完不会自己回来（主窗口没有
+  // 像 ask 那样的补画兜底）。区别是现在至少留下 handoff.cut，能对上是哪一次。
+  if (b) {
+    let n = 0;
+    let draft = 0;
+    for (const id in handoffNodes) {
+      const c = handoffNodes[id];
+      if (!c || !c.isConnected || c._done || !b.contains(c)) continue;
+      n++;
+      const inp = c.querySelector(".ask-custom-in");
+      if (inp) draft = String(inp.value || "").length;
+    }
+    if (n) {
+      rtLog("handoff.cut", "清消息区", {
+        n: n, draft: draft,
+        tabWs: (tab && tab.ws) || "", tabSid: (tab && tab.sid) || "",
+      });
+    }
+    b.innerHTML = "";
+  }
   // 停靠位里的块不在 b 里面（它们在 #thinkDock），清消息区清不到它们。
   // 不在这里一起清掉的话，切会话后那块「思考中…」会永远钉在输入框上方：
   // 它原来那一行已经没了，永远收不到「思考结束」事件，标题就一直是思考中。
@@ -53,7 +76,7 @@ function clearMessages(tab) {
  * 无限堆节点：聊上几百轮之后，光 markdown 渲染出来的节点就够让滚动和重绘变卡
  * （本次"用久了界面卡死"的内存大头之一）。
  *
- * 注意它管的是**当前铺了多少**：首屏只有 2 条（见 UI_TAIL_MESSAGES），往回翻
+ * 注意它管的是**当前铺了多少**：首屏只铺 UI_TAIL_MESSAGES 条，往回翻
  * 是用户主动点的（loadOlder），所以正常会话根本碰不到这个上限。
  */
 const MSG_MAX_ROWS = 200;
@@ -62,10 +85,10 @@ const MSG_MAX_ROWS = 200;
  * 打开会话时先铺几条。
  *
  * 后端现在把「界面历史」单独落盘（`.ai/sessions/ui/<sid>.json`），一次给多少
- * 由这个数字决定：只给最后两条 —— 用户打开会话通常是"接着上一句说"，不是
- * 从头复习。更早的点顶部「加载更早」往回翻，见 loadOlder。
+ * 由这个数字决定：给最后 20 条，一屏多一点 —— 打开会话先看最近的上下文，
+ * 不是从头复习。更早的点顶部「加载更早」往回翻，见 loadOlder。
  */
-const UI_TAIL_MESSAGES = 2;
+const UI_TAIL_MESSAGES = 20;
 
 /** 点一次「加载更早」往回多要几条（一屏量级；和 UI_PAGE_MESSAGES 对应）。 */
 const UI_PAGE_MESSAGES = 20;
@@ -146,6 +169,90 @@ function setBoxTop(b, want, tag) {
 }
 
 /**
+ * 把任意滚动容器钉到底部（主界面消息区与任务台日志区共用这一份）。
+ *
+ * 为什么要有公共实现：任务台的 `dtPinBottom` 早把「帧合并 + 世代抢占 + 每帧校正
+ * 直到 scrollHeight 连续两帧不变 + 完整档临时关掉屏外行的跳过渲染」做全了，而
+ * 主界面的 `scrollBoxToEnd` 只有双 rAF —— 收尾重铺（段引擎摘掉 live 类、工具轮次
+ * 折叠）那一瞬行高会整块回填，两帧之后没人再看一眼，屏内就留出
+ * 「记住高度 - 实际内容」的空白（`.sess-panel > .row` 的 contain-intrinsic-size）。
+ *
+ * 两档：
+ *   · light=true（流式每个 delta）：只补两帧就收，不动 cv-hold。每帧都让屏外行
+ *     参与布局等于把所有行拖回来重排，滚动反而发涩。
+ *   · light=false（收尾重铺 / 切会话 / 首次打开 / 加载更早）：临时给容器加 cv-hold
+ *     拿真实高度，每帧校正直到高度稳定，最长 300ms，结束时摘掉。
+ *
+ * hooks（主界面用它保留既有约束，任务台不传就取默认）：
+ *   setTop(v)  写 scrollTop 的唯一入口。主界面必须是 setBoxTop：clientHeight 为 0
+ *              （面板没显示 / 还没重排）时不写，落点夹到 [0, scrollHeight - clientHeight]。
+ *   canPin()   现在还能不能贴。主界面是 `tab.autoScroll !== false` —— 人手一上翻
+ *              就 false，这时还贴底等于把人拽回来。每帧重新问一次：排帧时人和
+ *              内容都可能已经动过了。
+ *   onHold(on) 加 / 摘 cv-hold 时的附带动作（任务台顺手挂「用户一动就停手」监听）。
+ */
+const PIN_WINDOW_MS = 300;
+
+function pinBoxBottom(box, light, hooks) {
+  if (!box) return;
+  const hk = hooks || {};
+  const setTop = hk.setTop || ((v) => { box.scrollTop = v; });
+  const canPin = hk.canPin || (() => true);
+  const onHold = hk.onHold || null;
+  const useHold = !light && box.classList;
+  const hold = (on) => {
+    if (useHold) {
+      if (on) box.classList.add("cv-hold");
+      else box.classList.remove("cv-hold");
+    }
+    if (onHold) onHold(on);
+  };
+  if (box._pinQueued) {
+    // 同一帧只排一次 —— 轻量档之间本来就是重复调用，合并掉即可。
+    if (light) return;
+    // 完整档（换会话 / 首次打开 / 收尾重铺）抢占：世代号一推，旧循环下一帧自己退出。
+    // 旧循环被世代挡住时**不会**清 _pinQueued（它只在正常收尾时清），这里必须自己清，
+    // 否则后面再也排不进来。
+    box._pinGen = (box._pinGen || 0) + 1;
+    box._pinQueued = false;
+  }
+  box._pinQueued = true;
+  const gen = (box._pinGen = (box._pinGen || 0) + 1);
+  const now = () => (typeof performance === "object" && performance.now
+    ? performance.now() : Date.now());
+  const until = now() + PIN_WINDOW_MS;
+  const finish = () => {
+    box._pinQueued = false;
+    hold(false);
+  };
+  if (typeof requestAnimationFrame !== "function") {
+    finish();
+    setTimeout(() => { if (canPin()) setTop(box.scrollHeight); }, 0);
+    return;
+  }
+  if (!light) hold(true);
+  let last = -1, steady = 0, frames = 0;
+  const step = () => {
+    // 世代变了 = 被用户打断，或者又开了一轮钉底（它自己会接着贴），这里就别再动
+    if (box._pinGen !== gen) return;
+    if (!canPin()) { finish(); return; }
+    setTop(box.scrollHeight);
+    frames++;
+    if (light) {
+      if (frames >= 2) { finish(); return; }
+      requestAnimationFrame(step);
+      return;
+    }
+    const h = box.scrollHeight;
+    if (h === last) steady++; else { steady = 0; last = h; }
+    // 高度连续两帧不变 = 屏外行都渲染完了，不用再排帧
+    if (steady >= 2 || now() >= until) { finish(); return; }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+/**
  * 视口快照 + 事后还原。
  *
  * 为什么需要它：`scrollTop` 只认「值握手」和「真实输入」两种解释，而有一类
@@ -183,33 +290,18 @@ function restoreViewport(snap) {
 // 切标签那一刻面板刚从 display:none 变 flex，浏览器还没重排，
 // 此时 scrollHeight 是 0/旧值 —— 直接赋值等于「停在第一行」。
 // 双 rAF：第一帧等重排完成，第二帧等图片/表格把高度撑开。
-function scrollBoxToEnd(b) {
+function scrollBoxToEnd(b, full) {
   if (!b) return;
-  // 同一帧只排一次。流式输出时每个 delta 都会走到这里，不合并的话一帧能排
-  // 十几个 rAF，每个都要读 scrollHeight —— 强制同步布局，和用户正在做的滚动
-  // 抢主线程，手感就是"划一下顿一下"。
-  if (b._toEndQueued) return;
-  b._toEndQueued = true;
-  // 两帧都走 setBoxTop：第二帧才是图片/表格撑高之后的那一脚，
-  // 落点必须和第一帧一样夹在合法范围内（裸写 `scrollHeight` 会被浏览器夹掉）。
-  //
-  // 执行前再确认一次开关：这两帧可能是**人手滚动之前**就排好的，等它们跑起来
-  // 用户已经把视口翻上去了（`autoScroll` 被置 false），这时还贴底就是把他
-  // 一把拽回来 —— 观感「滚一下被弹下来」，思考中尤其明显。
-  const go = () => {
-    const tb = b._tab;
-    if (tb && tb.autoScroll === false) return;
-    setBoxTop(b, b.scrollHeight, "toEnd");
-  };
-  if (typeof requestAnimationFrame !== "function") {
-    b._toEndQueued = false;
-    setTimeout(go, 0);
-    return;
-  }
-  requestAnimationFrame(() => {
-    b._toEndQueued = false;
-    go();
-    requestAnimationFrame(go);   // 第二帧：图片/表格把高度撑开后再补一次
+  // 收口到 pinBoxBottom（见上面那段注释）：流式每 delta 走轻量档，收尾重铺 /
+  // 切会话 / 首次打开走完整档 —— 那些时候屏外行还没记住真实高度，两帧撑不住
+  // 估高回填，落点会停在离底部一截的地方。
+  pinBoxBottom(b, full !== true, {
+    // 两条硬约束（clientHeight 为 0 不写、落点夹到合法上限）都留在 setBoxTop 里，
+    // 别在这儿另写一份。
+    setTop: (v) => setBoxTop(b, v, "toEnd"),
+    // 开关只认标签上的 autoScroll：人手一上翻它就 false（25-tabs.js 的 scroll
+    // 监听），这时还贴底就是把他一把拽回来 —— 观感「滚一下被弹下来」。
+    canPin: () => { const tb = b._tab; return !(tb && tb.autoScroll === false); },
   });
 }
 
@@ -289,7 +381,9 @@ function forceScrollToBottom(tab, keepScroll) {
   if (!t || !t.box) return;
   if (keepScroll) return;          // 调用方明确要求保持当前位置
   t.autoScroll = true;             // 切过去视为「跟随最新」，用户再手动上翻才会关掉
-  scrollBoxToEnd(t.box);
+  // 完整档：切过来时整屏行都是刚铺上的新节点，还没被记住高度，按
+  // contain-intrinsic-size 估出来的 scrollHeight 偏小，两帧贴不到真底部。
+  scrollBoxToEnd(t.box, true);
 
   // 内容高度变化就补滚。只在「仍处于跟随状态」时补 —— 用户一旦手动上翻，
   // 75 行的 scroll 监听会把 autoScroll 置 false，这里就自动不生效了。
@@ -372,7 +466,10 @@ function addRow(cls, tab, prepend) {
     setTimeout(() => row.classList.remove("cv-hold"), 300);
     return inner;
   }
-  box.appendChild(row);
+  // 作业卡钉在消息区末尾（见 renderHandoff 的挂载注释）：新行要插到它**前面**，
+  // 否则下一段正文会把卡挤到上面去，看着就跟卡没了差不多。
+  const stick = lastHandoffCard(box);
+  if (stick) box.insertBefore(row, stick); else box.appendChild(row);
   trimMessages(box);      // 超出上限就砍最旧的几行（历史仍在会话文件里）
   scrollToBottomTo(tab);
   return inner;
@@ -519,6 +616,32 @@ function addBotTo(tab, prepend) {
   // 往回加载历史时更不能抢：那不是"正在生成的那一条"。
   if (!prepend && (!tab || (curTab() && curTab() === tab))) S.lastBot = holders;
   return holders;
+}
+
+/**
+ * 收回「先建了行、里面什么都没画」的空壳。
+ *
+ * 只给「建行 → 交给某个 render 函数 → 它说没画」这种路径用（主界面补画选择题
+ * 就是这种）：那个 render 的早退分支不报错、也不抛异常，只是什么都不挂。
+ *
+ * 为什么不看 offsetHeight / 文本：空行的 margin 由 CSS 给，节点在文档里就有高度，
+ * 判"有没有子节点"是唯一确定的事实；也不看 host 之外的东西，免得把上一段
+ * 正在写的正文行当成空壳收走（那种行的 inner 里有 think / 工具行）。
+ *
+ * @param {Object|Element} h addBotTo 的 holders，或直接一个 inner 元素
+ * @returns {boolean} 真收掉了一行
+ */
+function dropEmptyRow(h) {
+  const inner = (h && h.inner) ? h.inner : h;
+  if (!inner || !inner.firstChild) return false;
+  const row = (typeof inner.closest === "function") ? inner.closest(".row") : null;
+  if (!row) return false;
+  row.remove();
+  // addBotTo 顺手把 S.lastBot 指到了这个空壳上（见 addBotTo 末尾）。行删了不撤指针，
+  // 熄屏中断那条提示会写进一个已经离开文档的节点 —— 用户什么都看不到。
+  // 同类写法见 liveMirror 撤临时气泡那里。
+  if (S.lastBot === h) S.lastBot = null;
+  return true;
 }
 
 /**
@@ -680,6 +803,12 @@ function thinkDockApply(h, d, live) {
   const inDock = d.parentNode === dock;
   let moved = false;
   if (live && !inDock) {
+    // 只有当前会话的块能占这个停靠位。别的标签的流不会因为切走而停，后台再来一包
+    // reasoning 就走到这里 —— 无条件 append 会让几条「思考中…」在同一个 #thinkDock
+    // 里并排堆着，界面上就是"串"了。留在自己那一行里照样能刷标题（它那一行已经
+    // 滚出视口，看不见，但状态是对的），只是不钉在输入框上方。
+    // h.tab 缺失时不拦：那是历史回放 / 还没绑标签的块，没有归属可比。
+    if (h.tab && h.tab !== curTab()) return false;
     d._thinkH = h;
     dock.appendChild(d);
     moved = true;
@@ -834,7 +963,8 @@ function chatSt(h) {
     // 实时行就是 .inner 本身（不套中间层）；引擎认得这种注入，不会 appendChild 自环。
     makeLiveRow: () => h.inner,
     makeTraceRow: (t) => makeTraceRow({ name: t.name || "", args: t.args || "",
-                                       result: t.result || "", run: t.run }),
+                                       result: t.result || "", run: t.run,
+                                       dur: t.dur }),
     makeStageLine: (s) => buildStageDone({
       kind: s.kind || "stage_done", name: s.name || "",
       conclusion: s.text || "", auto: !!s.auto, final: !!s.final, flow: s.flow || "",
@@ -844,7 +974,14 @@ function chatSt(h) {
     // 往回铺历史（prepend）时不许把视口拽到底：那是用户正在翻的地方
     nearBottom: () => !h.noScroll && nearBottom(h.tab),
     pinHook: () => {},
-    pinBottom: () => { if (!h.noScroll) scrollToBottomTo(h.tab); },
+    // 引擎的第二参 light：true = 同一会话内的重铺（两帧够了），false = 切会话 /
+    // 首次打开 / 这一轮收尾（屏外行还没记住高度，必须完整档）。
+    // 以前这里把它丢掉、一律走 scrollToBottomTo 的轻量档，于是「收尾摘掉 live 类
+    // 之后那次行高回填」没人补滚，屏内就留一片空白。
+    pinBottom: (log, light) => {
+      if (h.noScroll || !h.tab || !h.tab.box) return;
+      scrollBoxToEnd(h.tab.box, light === false);
+    },
     // restoreViewport 要 {box, top, at, tab} 才认（少一个就静默 return）。
     // 引擎给的快照里 box 已经有了：补上 tab，_userScrollAt 那段"用户自己动过就不抢"才生效。
     restoreView: (log, snap) => restoreViewport({
@@ -854,8 +991,11 @@ function chatSt(h) {
     maxTools: 1000000,
     bodyClass: "bubble",
     bodySel: ".bubble",
-    // 空串 = 不加类名（段直接铺在 .inner 里，没有"实时行"这个节点可标）
-    liveClass: "",
+    // 实时这行的**外层 .row** 要标 live：style.css 的 `.sess-panel > .row.live`
+    // 拿它把 content-visibility 关掉。段本身铺在 .inner 里、没有"实时行"这个新
+    // 节点，但 02-segs-paint.js 会往上 closest(".sess-panel > .row") 找到外层行 ——
+    // 传空串会把那条路整条挡掉，CSS 规则永远不会命中。
+    liveClass: "live",
   });
   return h.st;
 }
@@ -945,17 +1085,24 @@ function chatTool(h, id, name) {
   // 秒表：后端执行期间一条事件都不发，没有这一行「跑 20 秒的搜索」和「卡死」
   // 在界面上完全一样（用户报的就是这个）。直接改节点而不走段模型：它每秒一跳，
   // 走模型等于每秒重铺一次；而这段时间本来就没有事件，引擎不会来抢这一行。
+  // 写的是 .tt 而不是 .tr：结果列会被每帧的重铺按 s.result 重置。
   const t0 = Date.now();
-  seg._tick = setInterval(() => {
-    const i = h.st ? h.st.segs.indexOf(seg) : -1;
-    const n = i >= 0 ? h.st.segEls[i] : null;
-    const tr = n && n.el ? n.el.querySelector(".tr") : null;
-    if (!tr) { clearInterval(seg._tick); seg._tick = 0; return; }
-    tr.textContent = "运行中 " + Math.round((Date.now() - t0) / 1000) + "s";
+  seg._t0 = t0;
+  // run_script 的进度（每 2 秒问一次「最后一行输出是什么」、写进结果列）在
+  // 02-segs-paint.js 的 segsProbeRunLine 里：任务台那条渲染路径也要用，只留一份。
+  const tick = () => {
+    const el = chatToolNode(h, seg);
+    const tt = el ? el.querySelector(".tt") : null;
+    // 没节点只是这一刻没铺上（被折 / 正在重铺），下一跳再来，别把表停了
+    if (!tt) return;
+    tt.textContent = fmtToolDur(Date.now() - t0);
     // 兜底补色：凡是有秒表的行就一定在跑，不管段模型是从哪条路径铺出来的
     // （任务台的快照、主界面的 SSE 都在这条链上），一秒内必定绿。
-    n.el.classList.toggle("running", !!seg.run);
-  }, 1000);
+    el.classList.toggle("running", !!seg.run);
+    segsProbeRunLine(el, seg);
+  };
+  tick();
+  seg._tick = setInterval(tick, 1000);
 }
 
 function chatToolFind(h, id) {
@@ -977,28 +1124,54 @@ function chatToolArgs(h, id, args) {
   chatPaint(h);
 }
 
-function chatToolResult(h, id, ok, summary) {
+function chatToolResult(h, id, ok, summary, detail) {
   const seg = chatToolFind(h, id);
   if (!seg) return;
   if (seg._tick) { clearInterval(seg._tick); seg._tick = 0; }
-  seg.result = String(summary || "");
+  // 定格总耗时：留在段上，重铺（换标签 / 展开触发重建）时 makeTraceRow 还能
+  // 带上它 —— 用户要的就是事后也能看出这条工具花了多久。
+  if (seg._t0) seg.dur = Date.now() - seg._t0;
+  // 失败时后端多给一段 detail（真正的报错原文，见 agent_llm.py 的 _result_detail）：
+  // 以前只存 summary，卡片上就只剩「退出码 1（远程 …）」这种一句话，看不出为什么。
+  // 换行由 CSS 放开（style.css 的 .tool-row.failed 是 pre-wrap）。
+  const det = String(detail || "").trim();
+  seg.result = det ? (String(summary || "") + "\n" + det) : String(summary || "");
   seg.ok = ok !== false;
   seg.run = false;
   chatPaint(h);
+  // 当场把「运行中」的读数换成定格值：重铺走的是增量更新，不碰 .tt
+  const el = chatToolNode(h, seg);
+  const tt = (el && seg.dur) ? el.querySelector(".tt") : null;
+  if (tt) tt.textContent = fmtToolDur(seg.dur);
+  // 运行期间写进结果列的那行进度也得在这里换掉：增量重铺同样不碰 .tr，
+  // 不清就会一直挂着「… tick 3（0.1s 前）」，跟真结果混在一起。
+  const tr = el ? el.querySelector(".tr") : null;
+  if (tr) tr.textContent = seg.result;
 }
 
 /** 把这一轮挂着的秒表全停掉（chatFlush 调用），顺手摘掉还亮着的运行态。 */
 function chatTicksStop(st) {
   const segs = st && st.segs;
   if (!segs) return;
-  for (const s of segs) if (s && s._tick) { clearInterval(s._tick); s._tick = 0; }
+  for (const s of segs) if (s && s._tick) {
+    clearInterval(s._tick);
+    s._tick = 0;
+    if (s._t0) s.dur = Date.now() - s._t0;   // 结果丢了也要留下「跑了多久」
+  }
   // 结果事件丢了（断流 / id 对不上）的工具段收不到 chatToolResult，run 会一直挂着。
   // 这里一并置回完成态，节点同改 —— 不指望后面还有一次重绘来纠正。
   segs.forEach((s, i) => {
     if (!s || !s.run) return;
     s.run = false;
     const n = st.segEls && st.segEls[i];
-    if (n && n.el) n.el.classList.remove("running");
+    if (!n || !n.el) return;
+    n.el.classList.remove("running");
+    const tt = s.dur ? n.el.querySelector(".tt") : null;
+    if (tt) tt.textContent = fmtToolDur(s.dur);
+    // 进度那一行也要撤掉：run 已经置回完成态，还挂着「… tick 3（0.1s 前）」
+    // 会让人以为它还在跑。
+    const tr = n.el.querySelector(".tr");
+    if (tr && !s.result) tr.textContent = "";
   });
 }
 
@@ -1365,17 +1538,52 @@ function messageSegs(m) {
   return out;
 }
 
+/**
+ * 毫秒 → 一行短串：`8s` / `1m20s` / `1h05m`。
+ *
+ * 工具行是等宽窄行，耗时要能一眼扫到又别占地方，所以超过一分钟才进位。
+ * 不叫 fmtDur：35-task.js 已有一个同名函数（中文「12 秒」），同页面加载
+ * 会互相覆盖，谁在后谁生效。
+ */
+function fmtToolDur(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return sec + "s";
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
+  if (m < 60) return r ? m + "m" + (r < 10 ? "0" : "") + r + "s" : m + "m";
+  return Math.floor(m / 60) + "h" + (m % 60) + "m";
+}
+
+/** 工具段对应的行节点；还没铺上 / 被折叠掉时返回 null。 */
+function chatToolNode(h, seg) {
+  const i = h && h.st ? h.st.segs.indexOf(seg) : -1;
+  const n = i >= 0 ? h.st.segEls[i] : null;
+  return n && n.el ? n.el : null;
+}
+
 // 历史里的一条工具轨迹还原成工具行。抽出来是因为 renderMessages 和
 // handleEvent 的 trace 分支以前各写了一份一模一样的建节点代码。
 function makeTraceRow(t) {
   const d = document.createElement("div");
   // 工具名配色：运行中绿（.running），跑完 / 历史还原回默认蓝。
   // 历史调用不带 run 字段，天然是完成态。
-  d.className = t.run ? "tool-row running" : "tool-row";
-  d.innerHTML = '<span class="tn"></span> <span class="ta"></span> <span class="tr"></span>';
+  // 失败行（ok 明确为 false）加 .failed：名字和结果转红，并且放开单行裁剪 ——
+  // 不改的话行里只有「→ 失败」三个字，后面「plans 必须是数组」这种真正的原因
+  // 被省略号吃掉，用户只知道失败了不知道为什么。判定口径和段引擎
+  // （02-segs-paint.js:549）一致：历史里没有 ok 字段的一律按成功。
+  const bad = t.ok === false;
+  d.className = "tool-row" + (t.run ? " running" : "") + (bad ? " failed" : "");
+  // .tt 是耗时位，独立于 .tr：结果列每帧按 s.result 重铺，而运行期间
+  // s.result 一直是空的，秒表写进 .tr 会被下一帧抹掉。
+  d.innerHTML = '<span class="tn"></span> <span class="ta"></span>'
+    + ' <span class="tr"></span> <span class="tt"></span>';
   d.querySelector(".tn").textContent = t.name;
   d.querySelector(".ta").textContent = t.args ? "(" + t.args + ")" : "";
-  d.querySelector(".tr").textContent = t.result ? "\u2192 " + t.result : "";
+  const tr = d.querySelector(".tr");
+  tr.textContent = t.result ? "\u2192 " + t.result : "";
+  if (bad) tr.classList.add("bad");
+  // dur 只在段模型里定格过才有（运行中由 chatTool 直接写节点）
+  if (t.dur) d.querySelector(".tt").textContent = fmtToolDur(t.dur);
   d._tip = t.name + (t.args ? "(" + t.args + ")" : "")
            + (t.result ? " \u2192 " + t.result : "");
   d.title = d._tip;
@@ -1398,7 +1606,7 @@ function paintHistoryInto(tab) {
   const key = tab.key;
   // 带上这个标签自己的工作区：不同工作区里可能都有 s1 这种编号，
   // 不带 ws 读到的是活动根那份，历史就串了。
-  // 首屏只要最后两条（UI_TAIL_MESSAGES），更早的点「加载更早」再要（loadOlder）。
+  // 首屏只要最后 UI_TAIL_MESSAGES 条，更早的点「加载更早」再要（loadOlder）。
   // 已经往回翻过几页的标签要按"当前铺了多少条"要，否则重铺一次就又缩回两条。
   const span = Math.max(0, (tab.uiTotal || 0) - (tab.uiStart || 0));
   const want = Math.max(UI_TAIL_MESSAGES, span + 2);
@@ -1461,7 +1669,7 @@ function paintHistoryInto(tab) {
 }
 
 /**
- * 首屏只铺最后两条（`loadCurrentSession` 刷新后用）。
+ * 首屏只铺 UI_TAIL_MESSAGES 条（`loadCurrentSession` 刷新后用）。
  *
  * 为什么单独一个入口：那条路径已经拿到了 `r`（不能白请求两次），而且必须等
  * `switchTab` 之后 —— 面板显示状态要先就位。铺设本身显式指定 `tab`，
@@ -1744,11 +1952,16 @@ function askDoneList(ws, sid) {
 
 // 一次重铺最多补回多少条折叠记录。
 //
-// 账本上限是 200（ASK_DONE_MAX），全补进 DOM 有两个问题：① 200 条记录挤掉
-// MSG_MAX_ROWS 里的真实消息，用户往回翻只剩一堆"✓ 已选择"；② 每条都要建 DOM，
-// 重铺一次的成本翻几倍。30 条足够覆盖"刚才答过的那几问"，更早的记录在后端
+// 账本上限是 200（ASK_DONE_MAX），全补进 DOM 有两个问题：① 挤掉 MSG_MAX_ROWS
+// 里的真实消息，用户往回翻只剩一堆"✓ 已选择"；② 每条都要建 DOM，重铺成本翻几倍。
+// 这个数管的是"重铺后能看到几条已答记录"，不是账本容量。
+//
+// 取 3 而不是 30：补画的行是**追加到末尾**的（askReplayTab / askReplayBoard 都
+// appendChild 到 box/log 尾部），不按时间回原位。主界面还靠 trimMessages 裁行，
+// 不明显；任务台没有裁剪 —— 一轮里问过九次，重铺后就是九条"✓ 已选择"摞在
+// 「流程已完成」下面把正文顶出去。3 条够看出"刚才答过什么"，更早的记录在后端
 // 历史里仍在（那条 ask_user 轨迹行），不是丢数据。
-const ASK_REPLAY_MAX = 30;
+const ASK_REPLAY_MAX = 2;
 
 /**
  * 补画用：这个会话最近 `ASK_REPLAY_MAX` 条已收尾的选择题。
@@ -2097,11 +2310,22 @@ async function handoffAnswer(card, it, status, note) {
   const tab = (h && h.tab) || {};
   const title = it.title || "";
   const noteText = String(note || "").trim();
+  // 「还没来得及输入」的现场：人已经点开「✎ 自定义…」并在框里写了字，却没提交
+  // （点了别的按钮 / 卡被折叠 / 页面重铺）。这种字丢了以前一点痕迹都没有。
+  const pendingInp = (card && card.querySelector) ? card.querySelector(".ask-custom-in") : null;
+  const pendingTxt = pendingInp ? String(pendingInp.value || "").trim() : "";
+  if (pendingTxt && !noteText) {
+    rtLog("handoff.lost", "草稿未提交", {
+      id: String(it.id).slice(0, 6), len: pendingTxt.length, status: String(status || ""),
+    });
+  }
   // 折叠后是一行小字，备注截 60 字防撑爆；完整内容已经在 note 里送走了
   const okText = (status === "done" ? "✓ 已完成：" + title : "✗ 已取消：" + title)
     + (noteText ? "（备注：" + noteText.slice(0, 60) + "）" : "");
   collapseHandoff(card, okText + "（提交中…）");
   handoffDone[it.id] = true;
+  // 同一件活可能同时在两个窗口里各画着一张卡，这一张折了，那一张还不知道
+  broadcastHandoffDone(it.id, status, title);
   try {
     const r = await api("/api/handoff/done", {
       ws: it.ws || tab.ws || "",
@@ -2111,19 +2335,139 @@ async function handoffAnswer(card, it, status, note) {
     if (!r || !r.ok) { collapseHandoff(card, okText + "（没生效）", true); return; }
     // resumed=true 表示后端已经替你起了一轮续跑（那一轮早就结束了的情况）
     collapseHandoff(card, okText + (r.resumed ? "（AI 正在接着做…）" : ""));
+    // 那一轮跑在**后台线程**里，不走这条已经结束的请求，前端收不到任何事件。
+    // 光把卡片折成一行小字不够：登记给轮询，等后端放开就重铺历史把正文拉回来。
+    // 为什么不能只靠 ACTIVE_MIRROR，见 HANDOFF_WAIT 的注释。
+    if (r.resumed) {
+      const key = tab.key || activeKeyOf({
+        sid: it.sid || tab.sid || "", ws: it.ws || tab.ws || "",
+      });
+      if (key && S.tabs[key]) HANDOFF_WAIT.set(key, { t0: Date.now(), seen: false });
+      if (typeof syncActiveSessions === "function") syncActiveSessions();
+    }
   } catch (e) {
     collapseHandoff(card, okText + "（提交失败：" + ((e && e.message) || e) + "）", true);
   }
 }
 
+/**
+ * 把「某张人工作业卡已经收尾」这件事广播给同源的其他窗口。
+ *
+ * 为什么需要：主界面和任务台会各画一张同一 id 的卡，用户只在其中一处点了
+ * 「我完成了」，另一处的节点没有任何渠道得知 —— SSE 只推给发起那一轮，
+ * 而主界面不靠轮询画卡。结果就是点完了，另一个窗口那张框还挂在待办的样子。
+ *
+ * 载体用 localStorage 而不是 BroadcastChannel：storage 事件只在**其他**窗口
+ * 触发，正好省掉「同窗口要不要去重」这一层（本窗口那张已由 handoffAnswer
+ * 自己折叠过）；老 Edge 也认。
+ */
+function broadcastHandoffDone(id, status, title) {
+  if (!id) return;
+  try {
+    localStorage.setItem("handoff_done", JSON.stringify({
+      id: String(id), status: status, title: title || "", t: Date.now(),
+    }));
+  } catch (e) { /* 隐私模式 / 配额满：跨窗失效，本窗口照常 */ }
+}
+
+/** 按 id 找到已画出的卡片并折叠 —— 跨窗广播和轮询兜底共用这一个出口。 */
+function collapseHandoffById(id, status, title, src) {
+  const card = handoffNodes[id];
+  if (!card || !card.isConnected || card._done) return;
+  // 折叠会把整张卡（连同正开着的自定义输入框）换成一行小字 —— 人还没敲完就
+  // 没了的那句话，就是在这里丢的。记下草稿长度和触发来源（轮询 / 跨窗广播 /
+  // 重推事件），才能和「重铺清屏」区分开：两种表现一样，修法完全不同。
+  const inp = card.querySelector(".ask-custom-in");
+  rtLog("handoff.fold", "收起", {
+    id: String(id).slice(0, 6), status: String(status || ""), src: String(src || ""),
+    draft: inp ? String(inp.value || "").length : 0,
+  });
+  card._done = true;
+  handoffDone[id] = true;
+  const t = String(title || "");
+  collapseHandoff(card, (status === "cancelled" ? "✗ 已取消：" : "✓ 已完成：") + t);
+}
+
+window.addEventListener("storage", (e) => {
+  if (e.key !== "handoff_done" || !e.newValue) return;
+  try {
+    const d = JSON.parse(e.newValue);
+    collapseHandoffById(d.id, d.status, d.title, "storage");
+  } catch (err) { /* 坏数据忽略，不值得让整页报错 */ }
+});
+
+/** 消息区末尾那张还在待办的作业卡（末尾没有就返回 null）。 */
+function lastHandoffCard(box) {
+  if (!box) return null;
+  for (let n = box.lastElementChild; n; n = n.previousElementSibling) {
+    if (!n.dataset || !n.dataset.handoffId) continue;
+    return n._done ? null : n;
+  }
+  return null;
+}
+
+/** 把还在待办的作业卡挪回消息区末尾 —— 有别的内容加进 box 之后调一次。 */
+function handoffRestick(h) {
+  const box = (h && h.tab && h.tab.box) || null;
+  if (!box) return;
+  for (const id in handoffNodes) {
+    const c = handoffNodes[id];
+    if (!c || !c.isConnected || c._done || c.parentNode !== box) continue;
+    if (box.lastElementChild !== c) box.appendChild(c);
+  }
+}
+
 function renderHandoff(h, it) {
-  if (!h || !h.inner || !it || !it.id) return;
+  // 入口即留痕：这是「事件有没有送到主窗口」的唯一分界点。排查顺序是
+  // handoff.sse（到了）→ handoff.skip（被哪道判据挡的）→ handoff.cut / fold（画了又被谁撤的）。
+  if (!h || !h.inner || !it || !it.id) {
+    rtLog("handoff.skip", "no-host", {
+      noHost: !h, noInner: !(h && h.inner), noId: !(it && it.id),
+    });
+    return;
+  }
+  // 【AI改】人工作业统一搬到会话栏上方的固定待办带（#pendDock / #dtPendDock，
+  // 见 26-pending.js），不再往消息区插卡片。原因：插进 h.inner 的卡片只活在
+  // 「这一轮的 DOM」里 —— 换会话看不见、刷新后靠 live 补画（补画一失败就永远
+  // 不显示），任务台更是所有会话共用 dtLog 而互相串台。带子读 /api/pending
+  // 一份服务端快照，这里只负责催它立刻重画，别等那 2 秒的轮询。
+  if (typeof pdKick === "function") {
+    rtLog("handoff.band", "交给待办带", { id: String(it.id).slice(0, 6), status: it.status });
+    pdKick();
+    return;
+  }
   // 去重记录可能是上一份 DOM 的残留（重铺 / 切会话整块换过），节点不在文档里就当没画过
   const prev = handoffNodes[it.id];
   if (prev && !prev.isConnected) delete handoffNodes[it.id];
-  if (handoffNodes[it.id] || handoffDone[it.id]) return;
   const status = String(it.status || "pending");
-  if (status !== "pending") { handoffDone[it.id] = true; return; }
+  rtLog("handoff.sse", "收到", {
+    id: String(it.id).slice(0, 6),
+    ws: it.ws, sid: it.sid, status: status,
+    tabWs: (h.tab && h.tab.ws) || "", tabSid: (h.tab && h.tab.sid) || "",
+    dup: !!handoffNodes[it.id], connected: !!(prev && prev.isConnected),
+  });
+  // 节点已经在文档里：同一条被重推时不重画，但**状态变成收尾了就要折起来**。
+  // 以前这里无条件 return，于是别的窗口点了「完成」之后，这张卡就永远停在
+  // 待办的样子 —— 第二份事件带着 status=done 进来，却被那句 return 吃掉了。
+  if (handoffNodes[it.id]) {
+    if (status !== "pending") {
+      collapseHandoffById(it.id, status, it.title, "sse-status");
+    } else {
+      rtLog("handoff.skip", "dup-connected", { id: String(it.id).slice(0, 6) });
+    }
+    return;
+  }
+  if (handoffDone[it.id]) {
+    rtLog("handoff.skip", "done-flag", { id: String(it.id).slice(0, 6) });
+    return;
+  }
+  if (status !== "pending") {
+    handoffDone[it.id] = true;
+    rtLog("handoff.skip", "status-not-pending", {
+      id: String(it.id).slice(0, 6), status: status,
+    });
+    return;
+  }
 
   const card = document.createElement("div");
   card.className = "ask-card";
@@ -2186,29 +2530,57 @@ function renderHandoff(h, it) {
   opts.appendChild(b3);
   card.appendChild(opts);
 
-  // 和 ask 卡一样夹在两段之间：卡片之前的正文留在旧气泡，点完后续写另起一段
-  sealSegment(h);
-  h.inner.appendChild(card);
+  // 挂在**消息区末尾**（h.tab.box），不挂进 h.inner。
+  // h.inner 是段渲染引擎自己的容器（chatSt 里 getLog / liveEl / makeLiveRow 全指向它），
+  // 卡不是引擎建的节点，引擎重排那一段 DOM 时会把它一起摘掉 —— 而且不走
+  // clearMessages，连 handoff.cut 都留不下。日志里就只剩一条 handoff.sse，
+  // 没有 fold、没有 cut，界面表现是「卡弹了一下自己消失」，谁也说不清是谁撤的。
+  // 代价：卡固定在最后一条消息下方，不再夹在「卡前 / 卡后」两段正文中间。
+  // 任务台（37-detached 的 dtHandoffRow）传的 tab 只有 ws/sid 没有 box，
+  // 仍然退化到它自己那一行，行为和以前一致。
+  const home = (h.tab && h.tab.box) || null;
+  if (home) home.appendChild(card); else h.inner.appendChild(card);
   scrollToBottom();
 }
 
+/**
+ * 画一张选择题卡。
+ *
+ * 返回值是这个函数唯一的契约，调用方必须看：
+ *   true  = 卡片节点真的建出来了、挂在 h 上了；
+ *   false = 一个节点都没建（band 早退 / 参数不全 / 已折叠 / 没有选项）。
+ * 为什么非要区分：主界面补画是**先 addBotTo 建一行、再交给 renderAsk**（每 15 秒
+ * 一拍）。早退不给信号时那行空 .row.bot 没人回收，几百拍就是一片上千像素的留白，
+ * 还会先吃掉 trimMessages 的 MSG_MAX_ROWS 名额 —— 用户看到的就是「会话中间一大片空」。
+ */
 function renderAsk(h, ask) {
   // 去重记录可能是"上一份 DOM"的残留：消息区被清空 / 重铺之后卡片节点已经不在
   // 文档里，askNodes[id] 却还留着，只按 id 判等会让这张卡片永远画不回来。
   // 节点不在文档里就当没画过（主界面 clearMessages、任务台 dtPaintChat(true)
   // 都会整块换掉 DOM，两边都得能重画）。
+  // 【AI改】选择题也走固定待办带（#pendDock / #dtPendDock，见 26-pending.js）：
+  // 卡片不再往 tab.box 里插。以前的挂载点有个致命组合 —— 换会话那条 DOM 就没了，
+  // 刷新后只能等 live 补画，而模型那边照样阻塞着等满 600 秒（人根本不知道有题）。
+  // 带子读 /api/pending，这里只催它立刻重画一次。
+  if (typeof pdKick === "function") {
+    askSkip("band", ask, { id: String((ask && ask.id) || "").slice(0, 6) });
+    pdKick();
+    // 这里**没建任何节点**，必须如实回 false：调用方（补画路径）先建了行，
+    // 见不到信号就会把空行留在流里。
+    return false;
+  }
   const prev = (ask && ask.id) ? askNodes[ask.id] : null;
   if (prev && !prev.isConnected) delete askNodes[ask.id];
   // 三个早退分支都必须留痕：它们的效果一样（卡片不出现、后端照样等满
   // 600 秒），但病根完全不同 —— 不知道是哪一个就只能靠猜。
   if (!h || !ask || !ask.id || askNodes[ask.id]) {
     askSkip("early", ask, { noHost: !h, noId: !(ask && ask.id), dup: !!prev });
-    return;
+    return false;
   }
   // 已经收尾过（答过 / 失效）的那一问不再重画，理由见 askFoldedIn 的注释
-  if (askFoldedIn(h.inner, ask.id)) { askSkip("folded", ask); return; }
+  if (askFoldedIn(h.inner, ask.id)) { askSkip("folded", ask); return false; }
   const options = (ask.options || []).map((o) => String(o || "")).filter(Boolean);
-  if (!options.length) { askSkip("no-options", ask); return; }
+  if (!options.length) { askSkip("no-options", ask); return false; }
 
   const card = document.createElement("div");
   card.className = "ask-card";
@@ -2260,8 +2632,8 @@ function renderAsk(h, ask) {
   //
   // 以前这里只印一句静态的「（N 秒内有效）」，然后什么都不发生。后端 `_ask_wait`
   // 超时返回之后，卡片仍然原地挂着那三行 —— 界面上看就是"整页卡住了"，
-  // 用户只能点一下才发现「那一轮已结束，没有生效」。上一轮缺省超时从 120 秒
-  // 改成 600 秒之后，最坏情况是盯着一张不动的卡片等十分钟。
+  // 用户只能点一下才发现「那一轮已结束，没有生效」。缺省超时给到 2 小时之后，
+  // 最坏情况是盯着一张不动的卡片等两小时，所以这段倒计时更得留住。
   //
   // 起点用 ask.timeout：SSE 推过来的那份是**总时长**，`/api/chat/live` 的 asks
   // 给的是**剩余秒数**，两种都按"从现在起还有 N 秒"算 —— 差最多一两秒，够用，
@@ -2270,23 +2642,49 @@ function renderAsk(h, ask) {
   // 必须自检 isConnected：重铺 / 清空整块换掉 DOM 时卡片离开文档，定时器得自己停，
   // 否则每重铺一次就攒下一个 1 秒 ticker —— 那才是真的卡。
   const total = Math.max(0, Math.round(Number(ask.timeout) || 0));
+  // ask_user 现在给 2 小时，直接印「7200 秒」读不出量级，按时 / 分 / 秒分档。
+  const fmtLeft = (s) => {
+    s = Math.max(0, Math.ceil(s));
+    if (s >= 3600) {
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+      return h + " 小时" + (m ? " " + m + " 分" : "");
+    }
+    if (s >= 60) {
+      const m = Math.floor(s / 60), ss = s % 60;
+      return m + " 分" + (ss ? " " + ss + " 秒" : "");
+    }
+    return s + " 秒";
+  };
   if (total > 0) {
-    const deadline = Date.now() + total * 1000;
+    // 【AI改】deadline 必须能往后推：后端 `_ask_wait` 对 ask_user / todo 到期是
+    // **续期**接着等，不是收尾。这里照老样子到点折叠，等于把一张还在等人的卡
+    // 按死（折叠后按钮不可交互），用户回来只看到「已超时：这一轮已结束」。
+    // 危险命令确认卡相反：后端到期就按拒绝处理，所以它照旧折叠收尾。
+    let deadline = Date.now() + total * 1000;
+    let renewed = 0;
     const tick = () => {
       if (!card.isConnected || card._done) { clearInterval(card._tik); card._tik = null; return; }
       const left = Math.ceil((deadline - Date.now()) / 1000);
-      if (left > 0) { hintLeft.textContent = "（还剩 " + left + " 秒）"; return; }
+      if (left > 0) {
+        hintLeft.textContent = "（还剩 " + fmtLeft(left) + "）"
+          + (renewed ? " · 已续 " + renewed + " 轮" : "");
+        return;
+      }
+      if (ask.kind !== "confirm") {
+        deadline = Date.now() + total * 1000;
+        renewed += 1;
+        hintLeft.textContent = "（还剩 " + fmtLeft(total) + "）· 已续 " + renewed + " 轮";
+        return;
+      }
       clearInterval(card._tik);
       card._tik = null;
       // 收尾形态和答过 / 未作答那条路一致（折叠成一行 + bad 配色），
       // 让「已超时」在消息流里只是一条记录，不再把视野钉在底部。
       // 危险命令确认卡（kind=confirm）说成「没有生效」太含糊 —— 它超时的
       // 实际后果是**这条命令没执行**，那是用户最需要一眼看到的信息。
-      collapseAsk(card, (ask.kind === "confirm")
-        ? "⌛ 已超时：没有确认，这条命令不会执行"
-        : "⌛ 已超时：这一轮已结束，这个选择没有生效", true);
+      collapseAsk(card, "⌛ 已超时：没有确认，这条命令不会执行", true);
     };
-    hintLeft.textContent = "（还剩 " + total + " 秒）";
+    hintLeft.textContent = "（还剩 " + fmtLeft(total) + "）";
     card._tik = setInterval(tick, 1000);
   }
 
@@ -2297,6 +2695,9 @@ function renderAsk(h, ask) {
   const submit = async (value) => {
     if (card._done) return;
     card._done = true;
+    // 【AI改】诊断：旧卡片这条路还在被走吗。新版页面 renderAsk 见到 pdKick 就早退，
+    // 能走到这里说明有旧缓存页面在提交 —— 而这条 POST 不带 ws，事后分不出归属。
+    try { console.log("[ask.submit]", ask.id, new Error().stack); } catch (e) { }
     const chosen = Array.isArray(value) ? value : [value];
     const label = chosen.join("、");
     // 点完立刻折叠成一行。原来是把按钮标 .on + 改一行 hint：按钮组还在，卡片仍占
@@ -2405,6 +2806,7 @@ function renderAsk(h, ask) {
   const stick = !box || (box.scrollHeight - box.scrollTop - box.clientHeight < 80);
   h.inner.appendChild(card);
   if (stick && box) setBoxTop(box, box.scrollHeight, "ask");
+  return true;
 }
 
 // 这一轮结束（正常收尾 / 用户点停止 / 连接断开）：这一轮还没答的卡片置灰。
@@ -2865,12 +3267,78 @@ const ACTIVE_SUPPRESS = new Set();   // 刚点过停止的：短时间内别被�
 let ACTIVE_TIMER = 0;
 let ACTIVE_FAILS = 0;
 
+// 点完人工作业卡片之后的那一轮续跑：tabKey -> { t0, seen }。
+//
+// 为什么要单独登记：续跑是后端在**后台线程**里起的（`_start_handoff_resume`），
+// 回复只写进会话文件、不写任何 HTTP 响应，前端连 SSE 都没有。而下面
+// ACTIVE_MIRROR 那条收尾路要求**某一拍亲眼看到**它在跑（live 里有它）才收，
+// 续跑若在两拍之间（最长 15 秒）起落完，标记根本进不去 —— 界面就停在那行
+// 「（AI 正在接着做…）」小字上：用户点了完成、后端也确实跑了，正文永远不出现。
+// 所以点的那一刻先登记，之后不管看没看见它跑，只要 active 报它不在了，
+// 就主动重铺一次历史，把续跑那一轮的正文拉回来。
+const HANDOFF_WAIT = new Map();
+
+// 后端那一轮结束了：撤临时气泡、恢复按钮、把最终回复铺回来。
+// 两条路共用（本地断流后由后端跑完 / 点完人工作业后由后端续跑）。
+function settleMirrorTab(t) {
+  if (!t) return;
+  // 临时气泡先撤：下面重铺历史会整片换掉消息区，留着就成两份了
+  liveMirrorClose(t);
+  setBtnRunning(false, t);
+  t.rendered = false;                  // 允许重铺（流式期间这里没渲染过）
+  if (S.tabs[S.activeSid] === t && typeof paintHistoryInto === "function") {
+    paintHistoryInto(t);               // 当前标签：直接把结果铺出来
+  } else {
+    t.lazy = true;                     // 后台标签：切过去时自动铺
+  }
+}
+
 //: 路径归一化（后端给的是 normcase 的 Windows 路径，前端这边大小写/斜杠都可能不同）
 const activeNorm = (p) => String(p || "")
   .replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
 
 function activeKeyOf(t) {
   return tabKey(t.sid, t.ws || S.workspace || "");
+}
+
+// ask 卡靠 SSE 推过来，而 SSE 这条通道是「发出去就不管」的：_sse_send 往一条已经
+// 断掉、或已被 OS 缓冲吞掉的连接写**不会报错**，于是既没有 ask.gone 也没有重发，
+// 用户只能盯着「生成中」干等满后端那 600 秒。controller 非空只说明"这一轮还在本
+// 页面跑着"，不说明"事件真到了浏览器"——所以它不该成为跳过补画的理由，只该让补画
+// 先等一拍，把「SSE 正常」这条主流路让出来。
+const ASK_FALLBACK_MS = 20000;
+const ASK_FALLBACK_AT = new Map();   // 标签 key → 首次发现"在跑却无卡"的时刻
+
+// 本会话还有没有活着的 ask 卡。口径照抄 expireAsks 收尾段：.ask-card:not(.flat)
+// 加上 wk（= dtWsKey）/ sid 双过滤；人工作业卡没有 data-ask-id，天然不算。
+// 必须同源：两处判的不是同一批卡，就会出现"收尾把卡收了、这里还说有卡"（永不补画）
+// 或反过来（每拍都补一次），补画时机跟着一起跑偏。
+function askHasLiveCard(t) {
+  const box = (t && t.box) || null;
+  if (!box || typeof box.querySelectorAll !== "function") return false;
+  const wk = (typeof dtWsKey === "function")
+    ? dtWsKey
+    : (p) => String(p || "").replace(/[\\/]+/g, "\\").replace(/\\+$/, "").toLowerCase();
+  const tws = wk(t.ws || S.workspace || "");
+  const tsid = String(t.sid || "");
+  for (const card of box.querySelectorAll(".ask-card:not(.flat)[data-ask-id]")) {
+    const cws = wk((card.dataset || {}).askWs || "");
+    const csid = String((card.dataset || {}).askSid || "");
+    if (cws && tws && cws !== tws) continue;
+    if (csid && tsid && csid !== tsid) continue;
+    return true;
+  }
+  return false;
+}
+
+// 「在跑但一张卡都没有」持续够久才算兜底到期。有卡就清计时：SSE 到了就不该再补，
+// 否则每 3 / 15 秒白问一次 live。
+function askFallbackDue(t) {
+  const key = activeKeyOf(t);
+  if (askHasLiveCard(t)) { ASK_FALLBACK_AT.delete(key); return false; }
+  const t0 = ASK_FALLBACK_AT.get(key);
+  if (!t0) { ASK_FALLBACK_AT.set(key, Date.now()); return false; }
+  return Date.now() - t0 >= ASK_FALLBACK_MS;
 }
 
 async function syncActiveSessions() {
@@ -2911,10 +3379,15 @@ async function syncActiveSessions() {
     if (!t) continue;
     live.add(key);
     if (t.controller) continue;          // 本地有流，一切以本地为准
+    // 没有 controller = 本地没有那条流，**不管 running 是什么都要纳入托管**。
+    // 以前只在 !t.running 时才 add，于是「running 已被标成 true、controller 却是空」
+    // （刷新 / 切工作区之后留下来的）这种标签两头都没人管：不进 ACTIVE_MIRROR，
+    // 下面那圈收尾就轮不到它；liveMirrorTick 也要先有托管才会转。结果是后端
+    // 早跑完了，界面还永久空白 + 按钮停在「停止」（见 md/会话状态机.md）。
+    ACTIVE_MIRROR.add(key);
     if (!t.running) {
       t.runT0 = Number(it.startedAt) || Date.now();   // 用后端的开始时间，耗时才对
       setBtnRunning(true, t);            // 只是展示：controller 仍然是 null
-      ACTIVE_MIRROR.add(key);
       // 刷新 / 换窗口后重新接上：明确告诉用户任务没丢。后端那一轮还在跑
       // （断连不等于停止），只是这条流接不回去了。不说这句，界面只剩一个
       // 「停止」按钮，看着就像"刷新把任务弄没了"。
@@ -2928,17 +3401,24 @@ async function syncActiveSessions() {
   for (const key of Array.from(ACTIVE_MIRROR)) {
     if (live.has(key)) continue;
     ACTIVE_MIRROR.delete(key);
+    HANDOFF_WAIT.delete(key);            // 同一条收尾路，别让下面那圈再拉一遍
+    settleMirrorTab(S.tabs[key]);
+  }
+
+  // 点了「我完成了」之后的续跑：见 HANDOFF_WAIT 的注释
+  for (const [key, mark] of Array.from(HANDOFF_WAIT)) {
+    // 上面那圈刚收过同一个 key：快照里还留着，别重铺第二遍
+    if (!HANDOFF_WAIT.has(key)) continue;
     const t = S.tabs[key];
-    if (!t) continue;
-    // 临时气泡先撤：下面重铺历史会整片换掉消息区，留着就成两份了
-    liveMirrorClose(t);
-    setBtnRunning(false, t);
-    t.rendered = false;                  // 允许重铺（流式期间这里没渲染过）
-    if (S.tabs[S.activeSid] === t && typeof paintHistoryInto === "function") {
-      paintHistoryInto(t);               // 当前标签：直接把结果铺出来
-    } else {
-      t.lazy = true;                     // 后台标签：切过去时自动铺
-    }
+    // 标签没了、或本地自己起了一轮流（用户又发了话）：交给正常收尾
+    if (!t || t.controller) { HANDOFF_WAIT.delete(key); continue; }
+    if (live.has(key)) { mark.seen = true; continue; }   // 后端正在跑，等它结束
+    // 续跑线程要先把会话锁抢回来、再等第一包事件，这期间快照里还看不到它。
+    // 宽限期只用于这一小段：判早了就会 settleMirrorTab 重铺一份**还没有结果**
+    // 的历史，随后 HANDOFF_WAIT 被删，这一轮的正文再也不会自己出现。
+    if (!mark.seen && Date.now() - mark.t0 < 10000) continue;
+    HANDOFF_WAIT.delete(key);
+    settleMirrorTab(t);
   }
   // 这一轮是「刷新 / 断流后由后端跑完」的：前端没有任何 finally 会走到，
   // 队列如果只在 finally 里出队，这条路上的排队消息永远不发。泵是那条路唯一的出口。
@@ -2953,23 +3433,65 @@ async function syncActiveSessions() {
   // 「!」用，只带 ws/sid/question），重画卡片还要 id/options/multi —— 那些在
   // `/api/chat/live` 里有齐全的一份（和任务台补画走的是同一个接口）。
   const cur = S.tabs[S.activeSid];
-  // controller 非空 = 这一轮就在本页面跑着，卡片会由 SSE 直接推过来，不用补
-  if (cur && cur.sid && !cur.controller) {
+  // controller 非空 = 这一轮就在本页面跑着，正常情况下卡片由 SSE 直接推过来。
+  // 但"推过来"只是后端的视角（见 ASK_FALLBACK_MS 的注释），连接死了它也不知道，
+  // 所以 controller 非空时改成"先等一拍，仍没卡就补"，而不是直接不补。
+  if (cur && cur.sid) {
+    // controller 空 = 刷新 / 换窗口，本来就没有流，立刻补，不计时
+    if (!cur.controller) ASK_FALLBACK_AT.delete(activeKeyOf(cur));
     const askable = asks.some((q) => q && q.sid === cur.sid
       && activeNorm(q.ws) === activeNorm(cur.ws));
-    if (askable) {
+    // 后端已经不在等答了就把计时清掉：不然这一拍记下的 t0 会留到模型下一轮重新
+    // ask_user 时，让补画一上来就被判成"等够 20 秒"，抢在 SSE 前面画一张。
+    if (!askable) ASK_FALLBACK_AT.delete(activeKeyOf(cur));
+    // 有活卡就早退：resume（controller 为空）时上面那个 `||` 恒真，以前每 3 秒
+    // 白打一次 live、再写一条 got=1/painted=0 的 ask.paint。加一句"卡还在不在
+    // DOM 里"，在就什么都不用做（`askHasLiveCard` 的口径同 expireAsks）。
+    if (askable && !askHasLiveCard(cur)
+        && (!cur.controller || askFallbackDue(cur))) {
       api("/api/chat/live?sid=" + encodeURIComponent(cur.sid), null, { ws: cur.ws })
         .then((d) => {
           // 请求是异步的：回来时用户可能已经切走了，别把 A 的卡片画到 B 上
           if (S.tabs[S.activeSid] !== cur) return;
+          const got = ((d && d.asks) || []).length;
+          let painted = 0;
+          // 每道 continue 都带原因收进 skips，最后并进同一条 ask.paint。
+          // 为什么需要：这条路径以前只报 got/painted，一旦 got>0 而 painted=0
+          // （用户报的就是这种），光看两个数字分不出是哪道判据吞的 —— 而那几道
+          // 判据的修法完全不同（dup-node 是 DOM 残留，ws-mismatch 是归属串了，
+          // done/folded 是收尾账本先到了）。逐条 rtLog 不行：一轮可能捞到好几张，
+          // 会把 runtime.log 刷满，所以只汇总成一个短字段。
+          const skips = [];
           for (const a of ((d && d.asks) || [])) {
+            const skip = (why, detail) => {
+              skips.push(why + ":" + String((a && a.id) || "-").slice(0, 6)
+                + (detail ? "(" + detail + ")" : ""));
+            };
             // 已经画过（askNodes 有它**且节点还在文档里**）就跳过，否则会每 15 秒
             // 多出一个空气泡。没选项的画不出按钮，也不建行。
             //
             // 判 isConnected 而不是只判表里有：重铺（切标签 / clearMessages）之后
             // 节点已经不在文档里，只按 id 判等会让这张卡从此再也画不回来。
-            if (!a || !a.id || (askNodes[a.id] && askNodes[a.id].isConnected)) continue;
-            if (!(a.options || []).length) continue;
+            if (!a || !a.id) { skip("no-id"); continue; }
+            if (askNodes[a.id] && askNodes[a.id].isConnected) {
+              // 只记 "dup-node" 说明不了问题：它已经在 DOM 里，可用户报的是看不见。
+              // 高度 0 / 祖先不可见（offsetParent 为 null）/ 停在视口外，三种表现
+              // 在界面上一样，修法完全不同，所以把位置一起带出去。
+              const n = askNodes[a.id];
+              const r = (typeof n.getBoundingClientRect === "function")
+                ? n.getBoundingClientRect() : { top: 0, height: 0 };
+              skip("dup-node", "h=" + Math.round(r.height || 0)
+                + ",top=" + Math.round(r.top || 0)
+                + ",vp=" + (r.top >= 0 && r.top < (window.innerHeight || 0) ? 1 : 0)
+                + ",off=" + (n.offsetParent ? 1 : 0)
+                // askNodes 是**全局**表，不按标签分。卡片被画进后台标签的 box 时
+                // 就属于这里：askHasLiveCard(cur) 只看当前标签，所以放行；而
+                // isConnected 仍为 true，于是当前标签永远补不出一张。
+                + ",at=" + ((n.closest && (n.closest(".sess-panel") || {}).dataset || {}).sid
+                  || "-") + "/" + String(cur.sid || "-"));
+              continue;
+            }
+            if (!(a.options || []).length) { skip("no-options"); continue; }
             // 归属再核一遍：上面 askable 那次预判和这次请求是两次往返，中间
             // 切过会话就判不住了。
             //
@@ -2977,19 +3499,42 @@ async function syncActiveSessions() {
             // 相反：这条分支是**补画**，一次性把所有待答项摊到当前标签上，
             // 判不出归属就等于可能在往别人的会话里塞卡。缺字段意味着判不出，
             // 那就别画 —— 真属于这个标签的那张，SSE 会画（SSE 有确定的 h.tab）。
-            if (!a.ws) continue;
-            if (activeNorm(a.ws) !== activeNorm(cur.ws)) continue;
-            if (a.sid !== undefined && String(a.sid) !== String(cur.sid)) continue;
+            if (!a.ws) { skip("no-ws"); continue; }
+            if (activeNorm(a.ws) !== activeNorm(cur.ws)) { skip("ws-mismatch"); continue; }
+            if (a.sid !== undefined && String(a.sid) !== String(cur.sid)) { skip("sid-mismatch"); continue; }
             // 这一问已经收尾过（答过 / 失效）：它在账本里 / 文档里已是一行记录。
             // 再补画一张可点的活卡片，等于把刚折叠好的记录顶掉 —— 后端那边
             // `_ask_wait` 早就返回了，点了只会回「那一轮已结束」，用户看到的是
             // "选过了又说没选"。先判再建行，别留下一个空壳。
             const asid = (a.sid !== undefined) ? a.sid : cur.sid;
-            if (askDoneGet(a.ws, asid, a.id)) continue;
-            if (askFoldedIn(cur.box, a.id)) continue;
+            if (askDoneGet(a.ws, asid, a.id)) { skip("done"); continue; }
+            if (askFoldedIn(cur.box, a.id)) { skip("folded"); continue; }
             const host = addBotTo(cur, false);
-            if (host) renderAsk(host, a);
+            // addRow 取不到 tab.box 时返回 null（见 addRow 开头），这时建不出行，
+            // 也就没地方挂卡片 —— 同一类静默失败，单独给个原因。
+            if (!host) { skip("host-null"); continue; }
+            // 行是先建的（addBotTo），renderAsk 可能一个节点都不画（band 早退 /
+            // 已折叠 / 没有选项）。不回滚就等于每拍留一个空 .row.bot：日志里
+            // ask.paint got=1 painted=1 出现了 400+ 次，界面上就是一片上千像素的空白，
+            // 而且先吃掉 trimMessages 的名额、把真实历史行裁掉。
+            if (renderAsk(host, a) === false) {
+              dropEmptyRow(host);
+              skip("no-card");
+              continue;
+            }
+            painted += 1;
           }
+          // 这条路径以前是哑的：补画到底跑没跑、捞到几张，全看不出来，只能靠
+          // "用户说没卡"反推。留一条痕，下次直接搜 ask.paint。不按 got 加条件：
+          // got=0 是「/api/chat/active 说在等、live 却给不出」的不一致态，正是最
+          // 该留下的那一条。走到这里的频率本来就低（20 秒一次且确实没卡）。
+          rtLog("ask.paint", "补画", {
+            sid: cur.sid, ws: cur.ws || "",
+            via: cur.controller ? "fallback" : "resume", got, painted,
+            // skip 只在不为空时才有内容：空串说明每条都真画了（或后端没给），
+            // 这时 got-painted 自己就说得清，不用再堆一个字段。
+            skip: skips.join(","),
+          });
         })
         .catch(() => { /* 补画失败不影响状态同步，下一轮还会再试 */ });
     }
@@ -3000,8 +3545,9 @@ async function syncActiveSessions() {
   // 而这里顺手把"刚发现后端在跑"的那一刻也叫醒一次，不用等下一拍。
   liveMirrorSchedule();
 
-  // 还有镜像在跑就 3 秒问一次；都空了放慢（只为了发现"别的窗口在跑"）
-  scheduleActiveSync(ACTIVE_MIRROR.size ? 3000 : 15000);
+  // 还有镜像在跑、或刚点完人工作业在等续跑，就 3 秒问一次；
+  // 都空了放慢（只为了发现"别的窗口在跑"）
+  scheduleActiveSync((ACTIVE_MIRROR.size || HANDOFF_WAIT.size) ? 3000 : 15000);
 }
 
 function scheduleActiveSync(ms) {
@@ -3268,10 +3814,12 @@ async function liveMirrorTick() {
   if (d.unchanged) { liveMirrorSchedule(); return; }
   if (!d.running) {
     // 后端已经收尾：正式内容在历史里了，把临时气泡换成它。
-    // 从来没画过（painted=false）就不动界面 —— 交给 syncActiveSessions 收状态，
-    // 这里贸然收尾会把"刚被标成生成中"的按钮又翻回去。
+    // 「从来没画过」（painted=false）同样要收：以前这里只排下一拍，指望
+    // syncActiveSessions 收状态，可那个函数只认 ACTIVE_MIRROR 里的标签 ——
+    // 空白就一直挂着。settleMirrorTab 幂等（没有临时气泡就只复位按钮 + 重铺），
+    // 两边都收一次也不会画两遍。
     if (m && m.painted) liveMirrorDone(t);
-    else liveMirrorSchedule();
+    else settleMirrorTab(t);
     return;
   }
   liveMirrorPaint(t, d);
@@ -3280,7 +3828,13 @@ async function liveMirrorTick() {
 
 function liveMirrorSchedule() {
   if (LIVE_TIMER) return;
-  if (!ACTIVE_MIRROR.size && !LIVE_MIRROR.size) return;   // 没有要接的：停转，等 syncActiveSessions 叫醒
+  // 当前标签标着「生成中」却没有 controller（刷新 / 换窗口带过来的状态）也要转：
+  // 这种标签进不了 ACTIVE_MIRROR（那个集合只装后端还活着的），没人叫醒它就
+  // 永远空白、按钮也一直停在「停止」。转起来 liveMirrorTick 会去问后端，
+  // 问出 running=false 就 settleMirrorTab 收尾重铺（见 md/会话状态机.md）。
+  const _cur = S.tabs[S.activeSid];
+  const _orphan = !!(_cur && _cur.running && !_cur.controller);
+  if (!ACTIVE_MIRROR.size && !LIVE_MIRROR.size && !_orphan) return;   // 没有要接的：停转，等 syncActiveSessions 叫醒
   // 后台标签页里定时器会被节流到秒级、fetch 也可能被压住：这时慢一点没意义，
   // 但也不能停 —— 用户切回来那一拍要能立刻接上。
   const gap = document.hidden ? 3000 : 1500;
@@ -3308,16 +3862,23 @@ function stop(src) {
   // 查不出是谁发的。本机反复出现「我没点停止却显示已停止」，靠这条对时间线。
   //   btn   = 底部按钮（生成中它会被改成「停止」）
   //   queue = 队列「立即发送」（会先停掉正在跑的那一轮）
+  const ws = t.ws || "";
   if (typeof rtLog === "function") {
     rtLog("chat.stop.ask", "", {
-      sid: t.sid, ws: t.ws || S.workspace || "",
+      sid: t.sid, ws: ws,
       src: src || "?", force: force,
     });
+  }
+  if (!ws) {
+    // 标签自带的 ws 丢了就别发：后端认不出这是哪个工作区的会话，发出去
+    // 只会误停别处同名的 sid（两个工作区都有 s1）——「停 A 停成了 B」。
+    toast("这个标签没有绑定工作区，刷新页面后重新打开它再停止", true);
+    return;
   }
   let sp = null;
   try {
     sp = api("/api/chat/stop",
-      { sid: t.sid, ws: t.ws || S.workspace || "", force: force })
+      { sid: t.sid, ws: ws, force: force })
       .catch((e) => {
         // 以前这里 .catch(()=>{}) 把失败吞了：停止请求 401/404 时界面照样
         // 提示「已停止」，用户看到的却是那一轮还在跑。留一条客户端日志。
@@ -3422,7 +3983,10 @@ async function tryInject(tab, text, ws) {
     const r = await api("/api/chat/say",
       { sid: tab.sid, ws: ws || tab.ws || "", message: text },
       { timeout: 8000 });
-    if (!r || !r.ok || !r.running) return false;
+    // 只看 ok：running=false 也可能是**接住了** —— 那一轮停在人工作业上等人，
+    // 后端把话存进了挂起点（人点完成的续跑一起交给 AI）。按 running 判会退回
+    // 排队，用户看到的就是「插一句，流程却又从第 1 步重开」。
+    if (!r || !r.ok) return false;
     // 界面上得留痕：这条是「插进去的」，不是又开了一轮。
     // 打 .inject 记号：它此刻还没进历史（后端下一步才吸收），重铺历史时先摘掉
     // 再按历史重画，否则同一句话会和重画出来的那条并排显示两遍
@@ -3430,7 +3994,8 @@ async function tryInject(tab, text, ws) {
     const b = addUserTo(tab, text);
     const row = (b && b.closest) ? b.closest(".row") : null;
     if (row) row.classList.add("inject");
-    toast("已插入当前轮，AI 下一步就能看到");
+    toast(r.running ? "已插入当前轮，AI 下一步就能看到"
+                    : "已记下：这一步恢复时会一起交给 AI");
     return true;
   } catch (e) {
     return false;      // 后端没接（没在跑 / 超时）：退回排队，消息不丢
@@ -3496,6 +4061,10 @@ function renderQueue(tab) {
       b.addEventListener("click", fn);
       acts.appendChild(b);
     };
+    // 「插入当前轮」：不打断正在跑的这一轮，把这条塞进 AI 的下一步。
+    // 只在后端确实在跑的时候给这颗按钮 —— 没在跑的话这条本来就该等收尾后
+    // 正常发出去，给个"插入"只会让人以为按了会立刻生效。
+    if (tab.running) mk("插入", "", () => queueInjectNow(it.id));
     mk("立即发送", "", () => queueSendNow(it.id));
     mk("编辑", "", () => queueEdit(it.id));
     mk("取消", "danger", () => queueDrop(it.id));
@@ -3505,6 +4074,39 @@ function renderQueue(tab) {
     row.appendChild(acts);
     box.appendChild(row);
   });
+}
+
+/**
+ * 插入当前轮：不打断正在跑的这一轮，把这条塞进 AI 的下一步（后端 /api/chat/say）。
+ *
+ * 带附件的条目不插：tryInject 只发文本，硬插会把图/文件悄悄丢掉 —— 退回排队，
+ * 这轮结束后连附件一起发才不丢东西。插不进去（后端说这轮已经收尾了）同样
+ * 不删条目，它还在队列里等正常发送。
+ */
+async function queueInjectNow(id) {
+  const tab = curTab();
+  if (!tab || !tab.queue) return;
+  const i = tab.queue.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  const item = tab.queue[i];
+  if ((item.files || []).length) {
+    toast("带附件的条目不能插进当前轮，等这轮结束一起发", true);
+    return;
+  }
+  // 输入区挂着的草稿附件也会让 tryInject 返回 false（它按全局 S.attachments 判），
+  // 单独拦一下，否则会落到下面那句「这一轮刚好结束了」的错误措辞上。
+  if (S.attachments && S.attachments.length) {
+    toast("输入框里还挂着附件，先发掉或清掉再插入这条", true);
+    return;
+  }
+  // 成功不在这里 toast：tryInject 内部已经弹过了，而且它按后端的 running
+  // 分「已插入当前轮」/「已记下：这一步恢复时会一起交给 AI」两种，措辞更准。
+  if (await tryInject(tab, item.text || "", tab.ws || "")) {
+    tab.queue.splice(i, 1);
+    renderQueue(tab);
+  } else {
+    toast("这一轮刚好结束了，这条仍在队列里", true);
+  }
 }
 
 function queueDrop(id) {
@@ -3717,23 +4319,20 @@ async function send(opts) {
     }
     return;
   }
-  // 正在生成时把这句话「插」进当前轮（中途补充），插不进去就退回排队。
+  // 正在生成时一律排队，不动正在跑的这一轮 —— 与任务台同一规矩
+  // （37-detached.js 的 dtSendChat 在 running 时也只走 dtQueueHere）。
+  // 以前这里先试 tryInject：插得进去就直接进当前轮，结果同一句话在主界面
+  // 会被"插入"、在任务台只会"排队"，两端走出两种结果。要立刻插进去就点
+  // 队列表里的「插入」按钮 —— 那是显式动作，默认动作不改变正在跑的那一轮。
   // 出队（dequeue）跳过这一段：那一下后端可能还报 running（刚收尾），
-  // 走插入必失败、走排队会把它重新塞回队尾 —— 队列原地打转永远发不出去。
+  // 走排队会把它重新塞回队尾 —— 队列原地打转永远发不出去。
   if (!fromQueue && (tab.running || tab.sending)) {
-    if (await tryInject(tab, text, ws)) {
-      S.attachments = [];
-      renderAttachments();
-      if (ip) { ip.value = ""; ip.style.height = "auto"; }
-      return;
-    }
-    // 正在生成：不丢也不打断，先排进队列（见上面的「发送排队」）
     queuePush(tab, text, S.attachments.slice());
     S.attachments = [];
     renderAttachments();
     if (ip) { ip.value = ""; ip.style.height = "auto"; }
     renderQueue(tab);
-    toast("已排队 " + tab.queue.length + " 条，这轮结束后自动发送");
+    toast("已排队 " + tab.queue.length + " 条，这轮结束后自动发送（要立刻插进当前轮就点队列里的「插入」）");
     return;
   }
   // 出队：先把锁立起来。send 在下面还有 await（建会话 / 等 stopPromise），
@@ -3970,6 +4569,32 @@ async function readSSE(body, onEvent, onDone) {
 
 
 /**
+ * worker 回包写完 DOM 之后补一次贴底。
+ *
+ * 为什么必须有：`mdAsync`（01-md-core.js）把 markdown 丢给 worker 算，真正的
+ * `innerHTML` 落在那条异步回调里 —— 而段引擎收尾补的只有两帧
+ * （02-segs-paint.js 的 `pinBottom(log, true)`），两帧远早于 worker 回包。
+ * 于是这一行的最终高度是在"没人接管"的时候长出来的：视口停在离底约一行，
+ * 最后一行正文被裁在下面。表 / 代码块一进来（一次长高上百像素）就稳定复现。
+ *
+ * 判据和引擎那边同口径，另外补一条"已经贴底就别排 rAF"：重铺历史时每个气泡
+ * 回包都会调它，白排几十次 rAF 每帧还要读一次 scrollHeight（强制布局）。
+ * node 不在当前面板里（后台标签回包 / 已被重铺换掉）什么都不做。
+ */
+function pinAfterRender(node) {
+  const t = curTab();
+  if (!t || !t.box || !node || !node.isConnected) return;
+  if (!t.box.contains(node)) return;       // 不是这个会话的行
+  if (t.autoScroll === false) return;      // 用户上翻过：不抢他的位置
+  const b = t.box;
+  const gap = b.scrollHeight - b.scrollTop - b.clientHeight;
+  if (gap <= 2) return;                    // 已经在底上，没必要再排一帧
+  // 半屏以内算"跟在后面"；再远只能是用户自己翻上去了（autoScroll 之外的保险）
+  if (gap > Math.max(200, b.clientHeight * 0.6)) return;
+  scrollToBottomTo(t);
+}
+
+/**
  * 把一段正文按 Markdown 写进节点（缓存账本 + worker 渲染）。
  *
  * 和任务台的 `dtMdInto` 同一套口径：`_mdSrc` 挡住「这段文字没变」，
@@ -3993,6 +4618,7 @@ function chatMdInto(node, raw) {
     node.innerHTML = out;
     // 生成途中也能点路径：不用等这一轮结束、重铺历史之后才行
     if (text && typeof linkify === "function") linkify(node);
+    pinAfterRender(node);   // 回包这一下才真正长高，见函数注释
   });
 }
 
@@ -4022,6 +4648,7 @@ function renderBubble(b, text, final) {
       // `_mdHtml` 一起记，chatMdInto 那条路才不会以为「没画过」再画一遍
       b._mdSrc = text;
       b._mdHtml = html || "";
+      pinAfterRender(b);   // 同 chatMdInto：worker 回包之后补一次贴底
     });
   };
   if (final) { paint(); return; }
@@ -4079,7 +4706,8 @@ function handleEvent(h, obj) {
   if (obj.tool) chatTool(h, obj.tool.id, obj.tool.name);
   if (obj.tool_args) chatToolArgs(h, obj.tool_args.id, obj.tool_args.args);
   if (obj.tool_result) {
-    chatToolResult(h, obj.tool_result.id, obj.tool_result.ok, obj.tool_result.summary);
+    chatToolResult(h, obj.tool_result.id, obj.tool_result.ok,
+                   obj.tool_result.summary, obj.tool_result.detail);
     // AI 刚写完文件：立刻问一次磁盘，别等 2 秒的轮询。写文件不走编辑器保存，
     // 这是编辑器能拿到的最及时的"该刷新了"的信号（按 mtime 判，没变就不动）。
     if (typeof editorWatchTick === "function") editorWatchTick();
@@ -4101,6 +4729,19 @@ function handleEvent(h, obj) {
   if (obj.ask) {
     const at = (h && h.tab) || null;
     const a = obj.ask;
+    // 进入即留痕：这是「事件到底有没有送到主窗口」的唯一分界点。
+    // 排查时先搜 ask.sse —— 一条都没有说明 obj.ask 这分支压根没走到（流断了 /
+    // 别的窗口接走了 / 后端 emit 到了别处）；有 ask.sse 却没有卡片，问题才在
+    // 下面的归属判断或 renderAsk 的早退（那两边各有 ask.skip 留痕）。
+    // 为什么带 tabWs：归属对不上是最常见的静默吞卡，两个 ws 并排才看得出。
+    rtLog("ask.sse", "收到", {
+      id: String(a.id || "").slice(0, 6),
+      ws: (a.ws === undefined) ? "(undefined)" : String(a.ws),
+      sid: (a.sid === undefined) ? "(undefined)" : String(a.sid),
+      opts: (a.options || []).length,
+      tabWs: (at && at.ws) || "",
+      tabSid: (at && at.sid) || "",
+    });
     // 归属：后端送的是 `str(ws or "")`（见 agent_actions 的 emit 构造），
     // **ctx 里没有工作区时下发的是空串**，不是省略这个字段。
     //
@@ -4145,6 +4786,9 @@ function handleEvent(h, obj) {
     // 以为是自己看错）。现在上游中断会先出一张「已中断」卡片、再报错，更不能丢。
     chatError(h, obj.error);
   }
+  // 作业卡钉在消息区末尾：这条事件可能刚往 box 里加过行（正文段 / 工具行 /
+  // 统计行都直接 append），加完把还在待办的卡挪回末尾，别让它被新内容压过去。
+  handoffRestick(h);
 }
 
 function refreshUsage(u) {

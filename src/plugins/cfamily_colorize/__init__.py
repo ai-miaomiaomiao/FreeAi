@@ -30,26 +30,52 @@ EDITOR = {
     },
 }
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "colorize_code",
+#         "description": (
+#             "分析 C / C++ / Java 源码的词法结构，返回每个语法单元的类型"
+#             "（关键字、字符串、注释、数字、预处理指令等）。"
+#             "可用于统计代码构成，或给编辑器上色。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "code": {"type": "string", "description": "源码内容"},
+#                 "path": {"type": "string",
+#                          "description": "或者给文件路径，按扩展名自动判断语言"},
+#                 "lang": {"type": "string", "enum": ["c", "cpp", "java"],
+#                          "description": "显式指定语言，默认按扩展名猜"},
+#                 "max_bytes": {"type": "integer",
+#                               "description": "读取文件的上限字节数，默认 300000"},
+#             },
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "colorize_code",
         "description": (
-            "分析 C / C++ / Java 源码的词法结构，返回每个语法单元的类型"
-            "（关键字、字符串、注释、数字、预处理指令等）。"
-            "可用于统计代码构成，或给编辑器上色。"
+            "Analyse the lexical structure of C / C++ / Java source and return the type of every "
+            "syntactic unit (keyword, string, comment, number, preprocessor directive, etc.). Useful for "
+            "measuring what the code consists of, or for colouring an editor."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "源码内容"},
+                "code": {"type": "string", "description": "Source content"},
                 "path": {"type": "string",
-                         "description": "或者给文件路径，按扩展名自动判断语言"},
+                         "description": "Or give a file path and the language is inferred from the extension"},
                 "lang": {"type": "string", "enum": ["c", "cpp", "java"],
-                         "description": "显式指定语言，默认按扩展名猜"},
+                         "description": "Explicit language, default guessed from the extension"},
                 "max_bytes": {"type": "integer",
-                              "description": "读取文件的上限字节数，默认 300000"},
+                              "description": "Byte cap when reading the file, default 300000"},
             },
+            "required": ["code", "path", "lang", "max_bytes"],
         },
     },
 }

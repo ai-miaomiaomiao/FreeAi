@@ -30,16 +30,43 @@ import mcp_client
 NAME = "figma_tools"
 DESCRIPTION = "Figma 画布 / 设计稿操作（经 MCP server 转发，单参数 args）"
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "figma",
+#         "description": (
+#             "操作 Figma：读设计稿结构树、往画布写 / 改节点、导出图片。"
+#             "单个 `args` 参数写「子命令 + 参数」：`list` 看 server 有哪些工具、"
+#             "`show <工具名>` 看参数形状、`<工具名> key=value …` 调一次；"
+#             "配了多个 server 用 `<server>.<工具名> …`。"
+#             "工具名写错会回真实清单。速查见 md/figma速查.md。"
+#             "碰 Figma 界面按优先级选一条路，别每级都调：proxy > `device ui` > "
+#             "`device tap ref=N` > `image`；都别按坐标点击（会抢鼠标）。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "args": {
+#                     "type": "string",
+#                     "description": (
+#                         "**必传**。要执行的子命令，如 `list`、"
+#                         "`get_figma_data fileKey=abc nodeId=1:2`、"
+#                         "`create_frame {json}`。"
+#                     ),
+#                 },
+#             },
+#             "required": ["args"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "figma",
         "description": (
-            "操作 Figma：读设计稿结构树、往画布写 / 改节点、导出图片。"
-            "单个 `args` 参数写「子命令 + 参数」：`list` 看 server 有哪些工具、"
-            "`show <工具名>` 看参数形状、`<工具名> key=value …` 调一次；"
-            "配了多个 server 用 `<server>.<工具名> …`。"
-            "工具名写错会回真实清单。速查见 md/figma速查.md。"
+            "Operate Figma: read the design tree, write / change nodes on the canvas, export images. The single `args` param carries \"subcommand + params\" — its shape lives in that parameter. When touching the Figma UI pick one route by priority instead of trying every level: proxy > `device ui` > `device tap ref=N` > `image`; never click by coordinates (it grabs the mouse)."
         ),
         "parameters": {
             "type": "object",
@@ -47,9 +74,8 @@ SCHEMA = {
                 "args": {
                     "type": "string",
                     "description": (
-                        "**必传**。要执行的子命令，如 `list`、"
-                        "`get_figma_data fileKey=abc nodeId=1:2`、"
-                        "`create_frame {json}`。"
+                        "The subcommand to run, e.g. `list`, "
+                        "`get_figma_data fileKey=abc nodeId=1:2`, `create_frame {json}`."
                     ),
                 },
             },
@@ -412,18 +438,37 @@ def _value(raw: str):
     return raw
 
 
+def _kv_error(tok: str, last) -> str:
+    """`_kv` 遇到没有 `=` 的 token 时的报错文案。
+
+    `last` 是上一个成功解析的 `(key, 原始值文本)`：值里带空格时它会被切成多个
+    token，剩下的片段就会走到这里 —— 直接点名"这是上一个参数的值"，并给出能
+    照抄的写法，比只说"不是 key=value 形式"少一轮试错。
+    """
+    if not last:
+        return ("参数 %r 不是 key=value 形式（第一个参数就缺 =）"
+                "（值里带空格就加双引号，或整段写成 {json}）" % tok)
+    key, raw = last
+    value = (raw.strip().strip('"').strip("'") + " " + tok).strip()
+    quoted = json.dumps(value, ensure_ascii=False)
+    return ("参数 %r 不是 key=value 形式；它像是上一个参数 %s 的值的后半段 —— "
+            "改成 %s=%s，或整段写成 {\"%s\": %s}"
+            % (tok, key, key, quoted, key, quoted))
+
+
 def _kv(tokens) -> dict:
     """把一组 `key=value` token 解析成参数 dict。"""
     payload = {}
+    last = None
     for tok in tokens:
         tok = str(tok).strip()
         if not tok:
             continue
         if "=" not in tok:
-            raise _Bad("参数 %r 不是 key=value 形式"
-                       "（值里带空格就加双引号，或整段写成 {json}）" % tok)
+            raise _Bad(_kv_error(tok, last))
         key, val = tok.split("=", 1)
-        payload[key.strip()] = _value(val.strip())
+        last = (key.strip(), val.strip())
+        payload[last[0]] = _value(last[1])
     return payload
 
 

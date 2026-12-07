@@ -37,8 +37,16 @@ const DT = {
   // 切回来再装回去。以前只有一套字段，会话4 还在生成时切到会话6：
   //   · 会话4 的流回调继续往 live 里追加 → 会话6 的窗口里蹦出会话4 的正文；
   //   · sending 一直是 true → 会话6 点发送走 `if (sending) return`，静默发不出去。
+  // 待办清单（主界面的 tab 上新常驻那一份）。字段名照抄 25-tabs.js 的
+  // `todoEl / todoItems / todoOpen` —— 渲染直接复用 30-chat.js 的 renderTodo，
+  // 形状对不上的话它一进去就 return。sid / ws 是给 clearTodo 回写磁盘用的。
+  // sig = 上次画过的内容指纹（见 dtPaintTodo）。
+  todo: { todoEl: null, todoItems: [], todoOpen: true, sid: "", ws: "", sig: "" },
   chat: {
     ws: "", sid: "", seq: -1, running: false, sending: false,
+    // 增量账本（/api/chat/live 的 sn/off/tx/rlen/rx）：后端每拍把新的号发回来，
+    // 下一拍原样带回去就只收增量。-1 = 还没同步过（这一拍照旧拿全量）。
+    sn: -1, off: -1, tx: -1, rlen: -1, rx: -1,
     // 这个会话用的智能体（src/modes/*.json 的 id）。空 = 用默认模式；
     // 真正的值以会话文件为准（dtLoadHistory 拿到 /api/session 的 agent 后覆盖）。
     agent: "",
@@ -69,6 +77,10 @@ const DT = {
     histSid: "",            // 上面这两份属于哪个会话键：跨会话一律整块重铺
     histMore: null,         // 顶部「加载更早」按钮的引用（增量时要复用/更新文案）
     busy: "",               // 临时状态提示（如「校验中…」）：来自 /api/chat/live，不落历史
+    // SSE 里的 notice（「正在压缩上下文…」「已附带 2 个文件」）：主界面由
+    // addNotice 单独画，任务台以前整条分支都没有 —— 见下面 readSSE 里的说明。
+    // 和 busy 分开存：busy 每秒被 /api/chat/live 覆盖，notice 不该被它冲掉。
+    notice: "",
     // ---- 历史分页 ----
     // 首屏只铺最后 DT_PAGE 条，更早的点日志区顶部的「加载更早」往回翻。
     // 以前 /api/session 不带任何参数 = 全量：一个 8MB 的界面流水要一次铺出
@@ -122,7 +134,7 @@ function dtOn() {
   return (typeof DETACHED_BOARD !== "undefined") && DETACHED_BOARD;
 }
 
-//: 首屏铺多少条历史。口径和主界面一致（agent_llm.UI_PAGE_MESSAGES = 20）：
+//: 首屏铺多少条历史。口径和主界面一致（30-chat.js 的 UI_TAIL_MESSAGES = 20）：
 //: 用户要的是"接着上一条说"，不是一进来就铺满几百条。
 const DT_PAGE = 20;
 //: 一个工具行容器最多直接铺多少行，超过的折成一颗「展开」（见 dtFillTools）。
@@ -1221,6 +1233,16 @@ function dtBuild() {
   if (!chat || !term) return;
 
   chat.innerHTML = ""
+    // 待办清单：和主界面一样**常驻在最新面**（不在滚动容器 dtLog 里），
+    // 模型一调 todo 就更新。独立窗口最想看的恰恰是"还剩什么没做"，
+    // 塞进日志区跑几轮就滚没了。内容由 dtPaintTodo 画。
+    // 待办带：选择题 / 人工作业 / 采集条统一画在这儿（26-pending.js）。
+    // 关键是它在 dtLog **外面** —— 以前这些卡都往 dtLog 里插，而 dtLog
+    // 是所有会话共用的一块，A 会话的「完成」按钮会落到 B 会话头上。
+    // 它还是**浮层**（absolute, top:0）：不占位，直接盖在下面的待办清单 / 进度条
+    // 上；默认折成一行，点标题才展开 —— 以前占文档流，把这三块一起往下顶。
+    + '<div class="pend-dock hidden" id="dtPendDock"></div>'
+    + '<div class="todo-dock hidden" id="dtTodo"></div>'
     // 流程进度条：任务台看不到主界面 SSE 的内部事件，只能靠轮询 /api/chat/live
  // 拿 stage/stages。放在日志区**上方**而不是塞进 dtLog：dtLog 每轮重铺
  // （reset 时 textContent=""），进度条跟着重铺会闪，而且滚走就看不见了。
@@ -1950,7 +1972,7 @@ function dtPaintList() {
         const ico = document.createElement("span");
         ico.className = "bd-ico";
         if (r.kind === "chat") {
-          // 会话行画**模式**图标（⚡自由 / 💬聊天 / 🧭标准 / 🎨设计 / 🐞调试 …），
+          // 会话行画**模式**图标（⚡自由 / 💬聊天 / 🧭标准 / 🎨设计 / ∞永久 …），
           // 一眼就能看出这个会话在什么模式下跑。终端行还是 🖥。
           const mo = dtModeOf(r.agent);
           ico.className = "bd-ico bd-mode";
@@ -2196,8 +2218,23 @@ async function dtDropTerm(item) {
  * 输出仍然走 /api/term/tail 轮询，和一次性命令共用同一套增量协议。
  */
 async function dtEnsureShell(ws, cwd) {
+  // 目标工作区以**当前工作区**为准，`DT.term.ws` 只能垫底 —— 它是上一条 shell
+  // 建立时记下的值，切了工作区之后就是陈的；拿它跟自己比永远相等，等于永不重建。
+  const targetWs = ws || S.workspace || DT.term.ws || "";
+  // 旧 job 属于别的工作区时必须弃用：后端 `_shell_send` 只按 id 在 `_SHELLS` 里
+  // 找 shell（web_agent.py:1328），请求上的 `ws` **不参与寻址**。复用旧 job 的
+  // 后果是「在远程工作区的终端里敲 adb devices，跑的是本机那条 shell」—— 用户
+  // 看到的是本机设备列表，而远程明明接着设备（见 md/独立窗口终端串工作区.md）。
+  // 旧 shell **不 kill**：切回那个工作区还能接着用，后端有闲置回收。
+  if (DT.term.job && (DT.term.ws || "") !== targetWs) {
+    dtStopTail();
+    DT.term.job = "";
+    DT.term.off = 0;
+    DT.term.running = false;
+    DT.term.cwd = "";          // 旧 cwd 是别的工作区里的路径，不能带过去
+    DT.term.prevCwd = "";
+  }
   if (DT.term.job) return DT.term.job;
-  const targetWs = ws || DT.term.ws || S.workspace || "";
   const targetCwd = cwd || DT.term.cwd || targetWs;
   try {
     const r = await api("/api/term/shell", { ws: targetWs, cwd: targetCwd });
@@ -2935,6 +2972,10 @@ async function dtSelect(item) {
   dtMark();
   boardPane(item.kind === "chat" ? "chat" : "term");
   dtHead();
+  // 带子的默认展开态跟着「当前会话」走，切完立刻重画，别等下一拍轮询。
+  // 先清掉人手动点过的展开 / 折叠，否则上一处的选择会带到这个会话来。
+  if (typeof pdForget === "function") pdForget();
+  if (typeof pdKick === "function") pdKick();
 
   if (item.kind === "chat") {
     // 切走前把上一个会话的运行态（正在写的正文、是否在跑、seq）收进 bg。
@@ -2950,6 +2991,10 @@ async function dtSelect(item) {
         segs: DT.chat.segs,
         running: DT.chat.running,
         seq: DT.chat.seq,
+        // 账本跟着走：切回来时镜像是原样恢复的，号也得到同一版，否则下一拍
+        // 后端判"追不上"回落全量（不算错，但每切一次白传一次上百 KB）
+        sn: DT.chat.sn, off: DT.chat.off, tx: DT.chat.tx,
+        rlen: DT.chat.rlen, rx: DT.chat.rx,
       };
     }
     const b = (prevKey === nextKey) ? null : DT.chat.bg[nextKey];
@@ -2972,6 +3017,16 @@ async function dtSelect(item) {
       if (sb) { sb.classList.add("hidden"); sb.innerHTML = ""; }
     }
     DT.chat.segs = b ? (b.segs || []) : [];
+    // 镜像恢复到哪一版，账本就得到哪一版（没存过就是没同步过 → 下一拍取全量）
+    if (b && b.sn >= 0) {
+      DT.chat.sn = b.sn;
+      DT.chat.off = b.off;
+      DT.chat.tx = b.tx;
+      DT.chat.rlen = b.rlen;
+      DT.chat.rx = b.rx;
+    } else {
+      dtLiveReset();
+    }
     DT.chat.running = b ? !!b.running : false;
     // 切过来的这一下必须看到最新那条：置位后 dtLoadHistory 只拉最新一页，
     // dtPaintChat 强制贴底，铺完自己清掉（见 DT.chat.forceBottom 注释）。
@@ -3183,6 +3238,35 @@ function dtHead() {
   if (stop) stop.classList.toggle("hidden", !running);
 }
 
+// ai
+// 待办清单：任务台窗口自己那一份。数据是 /api/chat/live 的 `todo` 字段
+// （见 dtPollChat），切会话时由 dtLoadHistory 再兜一次。
+//
+// 渲染**直接复用**主界面的 renderTodo（30-chat.js），不复制一份 DOM 拼装：
+// 样式、折叠、进度条、点「清空」回写磁盘全跟着主界面走，两处不会慢慢走偏。
+// 它只认 {todoEl, todoItems, todoOpen} 三个字段，所以 DT.todo 就按这个形状建；
+// sid / ws 是 clearTodo 回写 `.ai/todo/<会话>.json` 用的。
+//
+// 为什么要自己判等：renderTodo **每次调用都重建 DOM** —— 主界面靠 SSE 事件驱动，
+// 一拍才一次；这里是每秒一次的轮询。不判等就会每秒重建一遍清单，打断正在点的
+// 那一下，还把列表的滚动位置弹回顶部。
+function dtPaintTodo(items, sid, ws) {
+  const t = DT.todo;
+  if (!t) return;
+  if (!t.todoEl) t.todoEl = $("dtTodo");     // 惰性取：dtBuild 先跑后跑都不怕
+  if (!t.todoEl) return;                     // 不在任务台窗口里（主界面没有这个 id）
+  if (sid !== undefined) t.sid = String(sid || "");
+  if (ws !== undefined) t.ws = String(ws || "");
+  const list = (items || []).filter((i) => i && String(i.text || "").trim());
+  const sig = JSON.stringify(list.map((i) => [String(i.text || ""), i.status || ""]));
+  if (sig === t.sig) return;                 // 没变：连 DOM 都不要碰
+  if (typeof renderTodo !== "function") return;
+  t.sig = sig;
+  // 空数组也会走到这里：renderTodo 内部把面板 hidden 起来并清空，
+  // 正好就是「这个会话没有清单」该有的样子。
+  renderTodo(t, list);
+}
+
 // ---- 会话 ----
 /**
  * 拉会话历史。
@@ -3198,6 +3282,11 @@ async function dtLoadHistory(sid, ws) {
   // 铺到 gp 的 s1 上（"任务台里串会话"就是这个）。
   const targetWs = (ws === undefined) ? DT.chat.ws : ws;
   const targetKey = dtSessKey(targetWs, target);
+  // 换会话了：先把上一个会话的清单摘掉 —— 否则会话6 的窗口里会挂着会话4 的
+  // 待办（后端每拍都带，但切过来那一拍还没回）。新的一份等 /api/session 回来再铺。
+  if (dtSessKey(DT.todo.ws, DT.todo.sid) !== targetKey) {
+    dtPaintTodo([], target, targetWs);
+  }
   // 同一会话重拉（每轮结束都会走一次）时按**已加载的页数**要，别把用户刚翻出来
   // 的老记录又收回去；切会话才回到一页。targetKey 上面已经算好，直接比。
   // 切换过来的（forceBottom）一律只要最新一页：用户要的是"最新那条"，
@@ -3240,6 +3329,11 @@ async function dtLoadHistory(sid, ws) {
     return;
   }
   DT.chat.history = (r && r.history) || [];
+  // ai
+  // 待办清单：/api/session 也带着这个会话的 todo（和主界面同一个来源），
+  // 这里铺一次兜底 —— 刚切过来时 live 那一拍可能还没回。r 为空（后端报错）
+  // 时不铺：留着上一次的比把一个空清单画上去强。
+  if (r && r.todo) dtPaintTodo(r.todo, target, targetWs);
   // 只铺一页：首屏给最近 DT_PAGE 条，更早的由「加载更早」往回翻。
   // `ui.start` 是后端给的**绝对**下标（正好是下一条的 before），`ui.total`
   // 是总条数。用相对下标翻页不行：翻的过程中会话还在往后追加，位置整体 +1，
@@ -3645,6 +3739,10 @@ function dtStatRow(stats) {
 function dtAskRow(ask) {
   const log = $("dtLog");
   if (!log || typeof renderAsk !== "function") return;
+  // 【AI改】待办统一画在固定带子 #dtPendDock 上（26-pending.js），选择题在这里
+  // 已经没有挂载点了。直接走开：每秒建一个空行再回收虽然看不见，但没必要。
+  // 判据带 pdKick —— 老页面（没这个 js）才退回到下面这套补画逻辑。
+  if (typeof pdKick === "function" && $("dtPendDock")) return;
   // 去重必须在**建行之前**：以前是先 dtMsgRow + append，再交给 renderAsk —— 而
   // renderAsk 按 ask.id 去重后直接 return，于是第二次起每秒往 #dtLog 里塞一个
   // 空行，`.dt-msg{margin-bottom:12px}` 照样占位。等 180 秒就是 180 个空行
@@ -3668,9 +3766,10 @@ function dtAskRow(ask) {
   const stick = dtNearBottom(log);
   const row = dtMsgRow("bot");
   log.appendChild(row);
-  renderAsk({ inner: row, bubble: null, tools: null, text: "" }, ask);
-  // renderAsk 没建出卡片（options 为空）就把空壳收回来，别在流里留 12px 空行
-  if (!row.firstChild) { row.remove(); return; }
+  const ok = renderAsk({ inner: row, bubble: null, tools: null, text: "" }, ask);
+  // renderAsk 明确回 false（没建出卡片）就把空壳收回来，别在流里留 12px 空行。
+  // 判据用返回值、DOM 只做兜底：老页面（renderAsk 还没有返回值）仍走 firstChild。
+  if (ok === false || !row.firstChild) { row.remove(); return; }
   if (stick) {
     log.scrollTop = log.scrollHeight;
     if (typeof dtPaintDown === "function") dtPaintDown();
@@ -3689,9 +3788,19 @@ function dtAskRow(ask) {
 function dtHandoffRow(ho) {
   const log = $("dtLog");
   if (!log || typeof renderHandoff !== "function") return;
+  // 【AI改】同上：人工作业也在固定带子上，日志区不再补画卡片。
+  if (typeof pdKick === "function" && $("dtPendDock")) return;
   const prev = (ho && ho.id) ? handoffNodes[ho.id] : null;
   if (prev) {
-    if (prev.isConnected) return;      // 这一秒什么都没变，一个节点都别动
+    if (prev.isConnected) {
+      // 节点还在时一般什么都不用动，但 status 从 pending 变成 done/cancelled
+      // 必须收起来 —— 这张卡很可能是在**另一个窗口**里点掉的，那边收不到
+      // 这里的 SSE。这个接口每秒打一次，就是跨窗收敛的保底路径。
+      if (String(ho.status || "pending") !== "pending") {
+        collapseHandoffById(ho.id, ho.status, ho.title, "dt-poll");
+      }
+      return;
+    }
     delete handoffNodes[ho.id];        // 被 dtPaintChat(true) 重铺清了，重画一次
   }
   const stick = dtNearBottom(log);
@@ -3710,9 +3819,6 @@ function dtNearBottom(log) {
   if (!log) return true;
   return log.scrollHeight - log.scrollTop - log.clientHeight < 80;
 }
-
-/** 钉底的校正窗口：这段时间内每帧贴一次，直到内容高度稳定。 */
-const DT_PIN_MS = 300;
 
 /** 用户一动鼠标 / 手指就停手，只挂一次。
  *  刚打开会话想往上翻，却被每帧拽回底部，比"没滚到底"更难受。
@@ -3765,8 +3871,9 @@ function dtRestoreView(log, snap) {
  * append 上去时，视口内那几行还没被记住真实高度，scrollHeight 是按 120px
  * 估出来的；等它们真渲染出来，高度从 120px 变成实际值 —— scrollHeight 变大、
  * scrollTop 不动，人就停在离底部一截的地方。「打开会话没有自动滚到最新」
- * 就是这一步。主界面早有兜底（30-chat.js:105 `scrollBoxToEnd` 双 rAF +
- * :128 ResizeObserver），任务台以前只有单次 rAF，所以这里补齐。
+ * 就是这一步。主界面那边以前只有双 rAF + ResizeObserver，收尾重铺那一瞬同样
+ * 补不到底，所以这一轮把两边合成一份公共实现（30-chat.js 的 `pinBoxBottom`），
+ * 这里的 `dtPinBottom` 只剩任务台的私事。下面三件事现在是那份公共实现的契约：
  *
  * 三件事：
  *   · **帧合并**（`_pinQueued`）：流式每个 delta 都调一次，不合并的话一帧能排
@@ -3781,55 +3888,14 @@ function dtRestoreView(log, snap) {
  */
 function dtPinBottom(log, light) {
   if (!log) return;
-  if (log._pinQueued) {
-    // 同一帧只排一次 —— 但**轻量档不能让完整档排队**。
-    // 以前这里无条件 return：上一个会话流式时排的那次轻量档还没跑完，用户就
-    // 切到了另一个会话，reset 分支发起的完整档被这句丢掉，只剩轻量档的两帧、
-    // 而且没加 cv-hold —— 屏外行按 contain-intrinsic-size 的 120px 估高，
-    // 于是停在离底部一截，看着就是「切会话没滚到最新」。
-    if (light) return;                           // 轻量档之间合并掉，本来就是一帧内重复调用
-    // 完整档（换会话 / 首次打开）抢占：世代号一推，旧循环下一帧自己退出。
-    // 旧循环被世代挡住时**不会**清 _pinQueued（它只在正常收尾时清），
-    // 所以这里必须自己清，否则后面再也排不进来。
-    log._pinGen = (log._pinGen || 0) + 1;
-    log._pinQueued = false;
-  }
-  log._pinQueued = true;
-  const gen = (log._pinGen = (log._pinGen || 0) + 1);
-  const now = () => (typeof performance === "object" && performance.now
-    ? performance.now() : Date.now());
-  const until = now() + DT_PIN_MS;
-  if (typeof requestAnimationFrame !== "function") {
-    log._pinQueued = false;
-    setTimeout(() => { log.scrollTop = log.scrollHeight; }, 0);
-    return;
-  }
-  if (!light) {
-    log.classList.add("cv-hold");
-    dtPinHook(log);
-  }
-  let last = -1, steady = 0, frames = 0;
-  const step = () => {
-    // 世代变了 = 被用户打断，或者又开了一轮钉底（它自己会接着贴），这里就别再动
-    if (log._pinGen !== gen) return;
-    log.scrollTop = log.scrollHeight;
-    frames++;
-    if (light) {
-      if (frames >= 2) { log._pinQueued = false; return; }
-      requestAnimationFrame(step);
-      return;
-    }
-    const h = log.scrollHeight;
-    if (h === last) steady++; else { steady = 0; last = h; }
-    // 高度连续两帧不变 = 屏外行都渲染完了，不用再排帧
-    if (steady >= 2 || now() >= until) {
-      log.classList.remove("cv-hold");
-      log._pinQueued = false;
-      return;
-    }
-    requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
+  // 实现搬到 30-chat.js 的 pinBoxBottom（主界面与任务台共用一份：帧合并 / 世代
+  // 抢占 / 连续两帧 scrollHeight 不变才算稳 / 完整档临时关掉屏外行的跳过渲染）。
+  // 任务台只留自己的两件私事：写 scrollTop 用裸赋值（日志容器不走主界面那套
+  // setBoxTop 夹位），完整档顺手挂 dtPinHook —— 用户一动鼠标 / 滚轮就停手，
+  // 别每帧把他拽回底部。
+  pinBoxBottom(log, light, {
+    onHold: (on) => { if (on) dtPinHook(log); },
+  });
 }
 
 /** 刷新「跳到最新」按钮：贴着底部就藏起来，翻上去了才露出来。 */
@@ -4063,7 +4129,9 @@ function dtChatTail(el) {
   // 2.7~3.1 秒 + 扫版本库），那两三秒里这一轮一个事件都不来。不摆一行字，
   // 任务台上看起来就是「跑着跑着不动了」—— 其实它在核对，没卡。
   // 后端一有真事件就把它清掉（见 web_agent 的 _chat_live_reset），所以这行会自己消失。
-  const busyTxt = DT.chat.busy || "";
+  // notice（压缩上下文 / 附带文件）优先于 busy：busy 是每秒轮询来的兜底稿，
+  // notice 是 SSE 里正在发生的事，更具体。正文一开始来就清掉（见 bump）。
+  const busyTxt = DT.chat.notice || DT.chat.busy || "";
   let busyEl = el.querySelector(".dt-busy");
   if (busyTxt) {
     if (!busyEl) {
@@ -4319,6 +4387,65 @@ function dtPaintStage(data) {
   }
 }
 
+/** 账本里的一个数：没同步过（负数）就发空串，后端当作"没带" → 回全量。 */
+function dtLiveNum(v) {
+  const n = Number(v);
+  return n >= 0 ? String(n) : "";
+}
+
+/** 记下后端发回来的账本（下一拍原样带回去）。 */
+function dtLiveBook(d) {
+  DT.chat.sn = Number(d.sn) || 0;
+  DT.chat.off = Number(d.off) || 0;
+  DT.chat.tx = Number(d.tx) || 0;
+  DT.chat.rlen = Number(d.rlen) || 0;
+  DT.chat.rx = Number(d.rx) || 0;
+}
+
+/** 账本清零：换会话 / 新一轮 / 收尾都要清，否则下一拍会拿着上一轮的号去追。 */
+function dtLiveReset() {
+  DT.chat.sn = -1;
+  DT.chat.off = -1;
+  DT.chat.tx = -1;
+  DT.chat.rlen = -1;
+  DT.chat.rx = -1;
+}
+
+/**
+ * 增量补丁 → 本地镜像（DT.chat.segs / live / reasoning）。
+ *
+ * 后端的短格式：seg 追加一段 / cat 末尾那段正文又长了 / set 覆盖某段字段
+ * （工具行的 args、result、run 都是这么回填的）/ pop 末尾那段被撤掉。
+ * 正文和思考过程走「尾巴」：textMore / reasoningMore 追加，textFull /
+ * reasoningFull 整体替换（偏移作废时后端才发全文）。
+ */
+function dtLivePatch(d) {
+  const segs = Array.isArray(DT.chat.segs) ? DT.chat.segs : (DT.chat.segs = []);
+  for (const p of (d.p || [])) {
+    if (!p) continue;
+    if (p.op === "seg") {
+      segs.push(p.s || {});
+    } else if (p.op === "cat") {
+      const s = segs[p.i];
+      if (s) s.text = (s.text || "") + (p.t || "");
+    } else if (p.op === "set") {
+      const s = segs[p.i];
+      if (s && p.f) Object.assign(s, p.f);
+    } else if (p.op === "pop") {
+      segs.pop();
+    }
+  }
+  if (typeof d.textFull === "string") DT.chat.live = d.textFull;
+  else if (typeof d.textMore === "string") {
+    DT.chat.live = (DT.chat.live || "") + d.textMore;
+  }
+  if (typeof d.reasoningFull === "string") DT.chat.reasoning = d.reasoningFull;
+  else if (typeof d.reasoningMore === "string") {
+    DT.chat.reasoning = (DT.chat.reasoning || "") + d.reasoningMore;
+  }
+  dtLiveBook(d);
+}
+
 async function dtPollChat() {
   const sid = DT.chat.sid;
   if (!sid) return;
@@ -4351,7 +4478,14 @@ async function dtPollChat() {
     // 「没变」，不重传上限 120KB 的正文和最多 300 段的 segs。`-1`（刚切会话）
     // 表示没同步过，后端按"没带"处理。
     data = await api("/api/chat/live?sid=" + encodeURIComponent(sid)
-                     + "&seq=" + (Number(DT.chat.seq) >= 0 ? DT.chat.seq : ""),
+                     + "&seq=" + (Number(DT.chat.seq) >= 0 ? DT.chat.seq : "")
+                     // 增量账本：后端上一拍自己发下来的号，原样带回去。一个都
+                     // 不带（首次 / 刚切会话）→ 后端回全量快照，顺带把号发回来。
+                     + "&sn=" + dtLiveNum(DT.chat.sn)
+                     + "&off=" + dtLiveNum(DT.chat.off)
+                     + "&tx=" + dtLiveNum(DT.chat.tx)
+                     + "&rlen=" + dtLiveNum(DT.chat.rlen)
+                     + "&rx=" + dtLiveNum(DT.chat.rx),
                      undefined, { ws: DT.chat.ws || "" });
   } catch (e) { return; }
   if (!data) return;
@@ -4368,6 +4502,13 @@ async function dtPollChat() {
   // 流程进度条跟着每次轮询刷新：stage 变化时后端会 +1 seq，但"这一步跑了多久"
   // 是随时间涨的，所以**每轮都画**（内部按 sig 判等，没变就不动 DOM）。
   if (!unchanged) dtPaintStage(data);
+  // 待办清单：模型调一次 todo 就变，和正文/进度条无关 —— 所以这里**不带
+  // !unchanged 条件**（后端在 unchanged 那拍也把 todo 塞回来了）。判等交给
+  // dtPaintTodo，没变就不动 DOM。
+  // `[]` 和「读不到」必须分开：后端解析不出工作区时带的是 null（见 _live_extras
+  // 的 todo 字段），这时**不能**拿一份空清单去覆盖已有内容 —— 那会表现为清单
+  // 每隔一拍闪一下消失。只有明确的数组（哪怕空）才是"这个会话确实没有清单"。
+  if (Array.isArray(data.todo)) dtPaintTodo(data.todo, DT.chat.sid, DT.chat.ws);
   // 模型正在等用户点选项：ask 事件是走 SSE 的，这个窗口只轮询，收不到 ——
   // 不在这里补画，用户看到的就是「生成中」一直不动，直到后端超时（以前
   // 就是这个表现，看着像卡死）。renderAsk 内部按 ask.id 去重，重复画安全。
@@ -4379,12 +4520,38 @@ async function dtPollChat() {
   // 真属于这个会话的那张由 SSE 画（那条有确定的 myKey，见下面的 obj.ask 分支）。
   const askWs = dtWsKey(DT.chat.ws);
   const askSid = String(DT.chat.sid || "");
-  for (const ask of (data.asks || [])) {
-    if (!ask) continue;
-    if (!ask.ws) continue;
-    if (dtWsKey(ask.ws) !== askWs) continue;
-    if (ask.sid !== undefined && String(ask.sid) !== askSid) continue;
+  // 这一圈以前是哑的：题没画出来，界面上只表现为「生成中」一直转，事后完全
+  // 分不清是后端没给、还是被下面哪一条判据挡掉了。留一条汇总痕，带上是哪条
+  // 判据挡的（skip），下次直接搜 `dt.ask`。
+  const askList = (data.asks || []);
+  let askDrawn = 0;
+  const askWhy = [];
+  for (const ask of askList) {
+    if (!ask) { askWhy.push("null"); continue; }
+    if (!ask.ws) { askWhy.push("no-ws"); continue; }
+    if (dtWsKey(ask.ws) !== askWs) { askWhy.push("ws-mismatch"); continue; }
+    if (ask.sid !== undefined && String(ask.sid) !== askSid) { askWhy.push("sid-mismatch"); continue; }
     dtAskRow(ask);
+    askDrawn += 1;
+  }
+  // **必须限频**：dtTick 空闲 3s、有会话在跑时 1s 一拍，同一张画不出来的卡会
+  // 连续几十拍重复命中。所以只在「确有代答项」且「本拍结论与上拍不同」时打
+  // 一条汇总（不逐条打，也不在没题的空拍打）；题消失后把签名清掉，下次再来
+  // 题能重新记一条。
+  if (askList.length) {
+    const askSig = askList.length + "|" + askDrawn + "|" + askWhy.join(",")
+      + "|" + askWs + "|" + askSid;
+    if (askSig !== DT.askLogSig) {
+      DT.askLogSig = askSig;
+      if (typeof rtLog === "function") {
+        rtLog("dt.ask", "任务台补画", {
+          dtWs: askWs, dtSid: askSid,
+          asks: askList.length, drawn: askDrawn, skip: askWhy.join(","),
+        });
+      }
+    }
+  } else if (DT.askLogSig) {
+    DT.askLogSig = "";
   }
   // 人工作业卡片：同样靠这里补画（SSE 这个窗口收不到）。
   // 归属判据和上面一问一模一样：ws 对不上就不画（fail-closed）。
@@ -4400,7 +4567,19 @@ async function dtPollChat() {
   }
   // trace 和正文不一定同步变（工具调用期间没有 delta），所以分开比
   // trace / segs 都随 seq 一起推（后端每个工具事件也 +1），比一次就够了
-  if (data.seq !== DT.chat.seq) {
+  if (data.inc) {
+    // 增量：后端只发了这一拍新长出来的那点东西（补丁 + 正文/思考的尾巴），
+    // 直接补到本地镜像上 —— 不再 JSON.parse 上百 KB、不再重建几十个段对象。
+    // 「还在跑才当成正在写的正文」这条规则照样成立：收尾那一拍把 live 清掉，
+    // 下一拍的 wasRunning 分支会去拉历史。
+    dtLivePatch(data);
+    DT.chat.seq = data.seq;
+    if (!DT.chat.running) {
+      DT.chat.live = "";
+      DT.chat.reasoning = "";
+    }
+    dtPaintChat(false);
+  } else if (data.seq !== DT.chat.seq) {
     DT.chat.seq = data.seq;
     // 只在**还在跑**的时候才把后端缓冲当成"正在写的正文"。这一轮已经结束时，
     // 正文和轨迹都已经进历史了；再塞进 live，dtPaintChat 会在历史下面
@@ -4414,6 +4593,8 @@ async function dtPollChat() {
     // 临时状态提示（「校验中…」）：交付前的核对是同步的，那两三秒里后端
     // 发不出任何真事件，任务台不接着一行就只剩"转圈不动"（见 dtPaintChat）
     DT.chat.busy = data.running ? (data.busy || "") : "";
+    // 全量里也带着账本：记下来，下一拍就只剩增量了
+    dtLiveBook(data);
     dtPaintChat(false);
   }
   if (wasRunning && !DT.chat.running) {
@@ -4423,6 +4604,9 @@ async function dtPollChat() {
     DT.chat.reasoning = "";
     DT.chat.segs = [];
     DT.chat.busy = "";
+    // segs 都清空了，账本必须一起清：留着旧号会让下一拍带上一轮的 sn 去追，
+    // 后端判"追不上"回落全量 —— 白传一次上百 KB
+    dtLiveReset();
     await dtLoadHistory(sid, DT.chat.ws);
     if (dtCurKey() === myKey) dtPaintChat(true);
   }
@@ -4681,12 +4865,19 @@ async function dtQueueSendNow(id) {
     dtQueuePlay(key, item);
     return;
   }
+  const ws = DT.chat.ws || "";
+  if (!ws) {
+    // 没绑工作区就别发停止：后端认不出这是哪个工作区的会话，发出去只会
+    // 误停别处同名的 sid（两个工作区都有 s1）——「停 A 停成了 B」。
+    toast("这个会话没有绑定工作区，刷新页面后再插队", true);
+    return;
+  }
   for (const x of q) x.urgent = false;  // 只保留这一条插队标记
   item.urgent = true;
   dtQueueRender();
   toast("已插队：先停这一轮，收尾后立刻发它");
   try {
-    await api("/api/chat/stop", { sid: DT.chat.sid, ws: DT.chat.ws || S.workspace || "" });
+    await api("/api/chat/stop", { sid: DT.chat.sid, ws: ws });
   } catch (e) {
     // 停止请求没送达：撤掉标记，别让它一直占着"下一轮先发它"
     item.urgent = false;
@@ -4777,7 +4968,9 @@ async function dtTryInject(sid, ws, text) {
   try {
     const r = await api("/api/chat/say",
       { sid, ws: ws || "", message: text }, { timeout: 8000 });
-    if (!r || !r.ok || !r.running) return false;
+    // 只看 ok：running=false 也可能是接住了（那一轮停在人工作业上，话已存进
+    // 挂起点，人点完成的续跑一起交给 AI）。和主界面 tryInject 同一规矩。
+    if (!r || !r.ok) return false;
     // 界面上得留痕：用户要看到自己这句话确实进去了。这一轮还在跑，live 容器
     // 继续往下写，所以这里**不碰** DT.chat.sendingSet / liveEl。
     const log = $("dtLog");
@@ -4790,7 +4983,8 @@ async function dtTryInject(sid, ws, text) {
       log.appendChild(u);
       log.scrollTop = log.scrollHeight;
     }
-    toast("已插入当前轮，AI 下一步就能看到");
+    toast(r.running ? "已插入当前轮，AI 下一步就能看到"
+                  : "已记下：这一步恢复时会一起交给 AI");
     return true;
   } catch (e) {
     return false;      // 后端没接（没在跑 / 超时）：退回排队，消息不丢
@@ -4885,6 +5079,8 @@ async function dtSendChat(mode) {
   //: 别的会话，正文必须走后端缓冲，不能铺进用户正在看的窗口。
   const mine = () => dtCurKey() === myKey && !DT_Q_SUPPRESS.has(myKey);
   const bump = (delta, replace) => {
+    // 真正文到了：压缩 / 附件那行提示到此为止，别挂在答案上面装成还在忙
+    DT.chat.notice = "";
     if (mine()) {
       if (replace !== undefined) DT.chat.live = replace;
       else DT.chat.live += delta;
@@ -4915,6 +5111,7 @@ async function dtSendChat(mode) {
   if (mine()) {
     DT.chat.running = true;
     DT.chat.live = "";
+    DT.chat.notice = "";
     DT.chat.reasoning = "";
     DT.chat.trace = "";
     DT.chat.traceSig = "";
@@ -4926,6 +5123,8 @@ async function dtSendChat(mode) {
     DT.chat.segMoreEl = null;
     DT.chat.toolRows = [];
     DT.chat.seq = -1;
+    // 新一轮从零开始：段列表已经清空，账本不清就会拿上一轮的号去追补丁
+    dtLiveReset();
     dtPaintChat(false);
     dtHead();
   } else {
@@ -5012,6 +5211,27 @@ async function dtSendChat(mode) {
         // （fail-closed）把它画回来，所以这里不画不等于丢。
         if (mine()) dtAskRow(a);
       }
+      else if (obj.notice) {
+        // 后端在真事件之前只发 notice：最常见的是「正在压缩上下文…」——
+        // 会话攒到几十万 token 时，压缩要跑 7 块、几分钟，这几分钟里一个
+        // delta 都不会来。主界面早就画了（30-chat.js 的 addNotice），任务台
+        // **漏了这一条分支**，于是同样的等待在一个窗口里是"有提示"，在另一个
+        // 窗口里是"发出去就没反应"。
+        //
+        // 不往 #dtLog 里追加：notice 每 3 秒来一条，追加就是刷屏。走 dtChatTail
+        // 那行临时状态（.dt-busy），相同的文案不重画；正文一开始就由 bump 清掉。
+        const nt = (typeof obj.notice === "string")
+          ? obj.notice
+          : String((obj.notice && obj.notice.text) || "");
+        if (nt) {
+          if (mine()) {
+            DT.chat.notice = nt;
+            dtPaintChat(false);
+          }
+          const b = DT.chat.bg[myKey];
+          if (b) b.notice = nt;
+        }
+      }
       else if (obj.error) bump("\n\n[错误] " + obj.error);
     });
   } catch (e) {
@@ -5026,6 +5246,9 @@ async function dtSendChat(mode) {
     if (mine()) {
       DT.chat.running = false;
       DT.chat.live = "";
+      // 这一轮结束了：压缩/附件那行提示不能留到下一轮（下一轮开头还会再置空一次，
+      // 但重铺历史就在下面几步，留着会闪一下）
+      DT.chat.notice = "";
       await dtLoadHistory(sid, ws);
       dtPaintChat(true);
       dtHead();
@@ -5383,8 +5606,9 @@ function dtEnsureTail() {
  * 比"这次没发出去"糟得多。
  */
 async function dtRawKey(data) {
-  let id = DT.term.job;
-  if (!id) id = await dtEnsureShell();
+  // 每次都过 dtEnsureShell：它负责判「这条 job 还属不属于当前工作区」，
+  // 直接读 DT.term.job 会跳过这道关卡（见上面那段注释）。
+  const id = await dtEnsureShell();
   if (!id) return false;
   try {
     await api("/api/term/shell/input", { id: id, text: data, raw: true });
@@ -5409,7 +5633,10 @@ async function dtRunCmd() {
   // 只在「这条终端有活干」时放行；空闲时空 Enter 仍然什么都不做
   // （否则每次都发一行空命令，还会多冒一个提示符）。
   const blank = !cmd;
-  if (blank && !(DT.term.job && DT.term.running)) return;
+  // 只认**当前工作区**那条 shell 的运行态：job 属于别的工作区时 `running` 是
+  // 那边留下的，放行的话这个空行会投进上一台机器的 shell。
+  const liveJob = DT.term.job && (DT.term.ws || "") === (S.workspace || "");
+  if (blank && !(liveJob && DT.term.running)) return;
   if (ip) {
     ip.value = "";
     // 清空后要重新量高度：不然 textarea 停在"装了五行"的高度，留一大块空白
@@ -5420,8 +5647,10 @@ async function dtRunCmd() {
     dtHistIdx = -1;
   }
 
-  let id = DT.term.job;
-  if (!id) id = await dtEnsureShell();
+  // 不再从 `DT.term.job` 起手：那是**全局寻址**的 job id，切工作区后旧值
+  // 仍指着上一个工作区的 shell，命令会跑错机器。交给 dtEnsureShell 判。
+  // 仍然是 let：下面 catch 里"shell 没了 → 重建再发一次"要重新赋值。
+  let id = await dtEnsureShell();
   if (!id) return;
   // 确认常驻流连着：刚开出来的 shell、或上一次连断了，都要在这一下发出去
   // 之前接上，否则第一批输出要等到下一拍 tick 才会连（观感是"命令跑了但没反应"）。

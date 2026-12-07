@@ -14,8 +14,11 @@ rem    install_autostart.bat install 8000
 rem    set AGENT_PORT=8000 ^&^& install_autostart.bat install
 rem
 rem  A scheduled task starts src\watchdog.py via pythonw.exe (windowless) at
-rem  logon and, if allowed, at boot. The watchdog keeps web_agent.py alive and
-rem  restarts it within seconds whenever it dies -- see src\watchdog.py.
+rem  logon and, if allowed, at boot. The watchdog only OBSERVES web_agent.py:
+rem  it logs when the service stops answering but never restarts or kills it
+rem  (an over-eager kill on 2026-11-28 truncated in-flight sessions).
+rem  The scheduled tasks still launch the service at boot / logon via
+rem  `watchdog.py --once` (start only, never kill) -- see src\watchdog.py.
 rem
 rem  NOTE: keep every line of this file ASCII. cmd parses UTF-8 batch files
 rem  byte by byte; multi-byte characters can be cut apart into commands

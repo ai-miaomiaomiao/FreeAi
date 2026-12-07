@@ -447,56 +447,28 @@ $("memBtn").addEventListener("click", async () => {
 
   let scope = "global";
 
-  // foot 先建好：paint() 要按当前标签页决定「AI 初始化」按钮显不显示
   const foot = document.createElement("div");
   const info = document.createElement("span");
   info.style.cssText = "font-size:12px;color:var(--muted);flex-shrink:0";
-  info.textContent = "全局记忆所有工作区共用；工作区记忆跟着当前工作区走";
-
-  const initBtn = document.createElement("button");
-  initBtn.className = "tbtn";
-  initBtn.textContent = "AI 初始化";
-  initBtn.title = "让 AI 重新探索当前工作区，重写「工作区记忆」（会覆盖现有内容）";
-
-  const tplBtn = document.createElement("button");
-  tplBtn.className = "tbtn";
-  tplBtn.textContent = "填入默认模板";
-  tplBtn.title = "把内置模板填进编辑框（可以继续改），保存后覆盖当前内容";
 
   const sp = document.createElement("span");
   sp.className = "spacer";
   const status = document.createElement("span");
   status.style.cssText = "font-size:12px;color:var(--muted);white-space:nowrap";
   foot.appendChild(info);
-  foot.appendChild(initBtn);
-  foot.appendChild(tplBtn);
   foot.appendChild(sp);
   foot.appendChild(status);
 
   function paint() {
     for (const b of tabs.children) b.classList.toggle("on", b.dataset.scope === scope);
-    const isInit = scope === "init";
-    const cur = isInit ? (snap.initPrompt || {}) : (snap[scope] || {});
-    hint.textContent = isInit
-      ? (cur.path || "（无）") +
-        "　（写 # 开头的章节就整段当记忆模板；只写几句话则当作额外叮嘱；留空用内置模板）"
-      : (cur.path || "（无）") +
-        "　（每次对话都会作为上下文发送；停止输入 1 秒自动保存）";
+    const cur = snap[scope] || {};
+    hint.textContent = (cur.path || "（无）") +
+      "　（每次对话都会作为上下文发送；停止输入 1 秒自动保存）";
     ta.value = cur.text || "";
-    ta.placeholder = isInit
-      ? "留空 = 使用内置模板。\n\n也可以自己写整段模板，例如：\n" +
-        "## 项目背景\n（这是什么项目…）\n## 目录结构\n（关键目录…）"
-      : "";
-    // 初始化只作用于当前工作区；模板按钮只在模板页出现
-    initBtn.style.display = scope === "workspace" ? "" : "none";
-    tplBtn.style.display = isInit ? "" : "none";
-    info.textContent = isInit
-      ? "模板对所有工作区生效"
-      : "全局记忆所有工作区共用；工作区记忆跟着当前工作区走";
+    info.textContent = "全局记忆所有工作区共用；工作区记忆跟着当前工作区走";
   }
 
-  for (const [key, label] of [["global", "全局记忆"], ["workspace", "工作区记忆"],
-                              ["init", "初始化模板"]]) {
+  for (const [key, label] of [["global", "全局记忆"], ["workspace", "工作区记忆"]]) {
     const b = document.createElement("button");
     b.className = "tbtn";
     b.dataset.scope = key;
@@ -537,17 +509,11 @@ $("memBtn").addEventListener("click", async () => {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     const s = scope;
     const text = ta.value;
-    const cur = s === "init" ? (snap.initPrompt || {}) : (snap[s] || {});
+    const cur = snap[s] || {};
     if (text === String(cur.text || "")) return;
     try {
-      if (s === "init") {
-        // 关键词是全局的：走自己的接口，存在 ~/.web_ai/初始化关键词.md
-        await api("/api/memory/init_prompt", { text });
-        snap.initPrompt = Object.assign({}, snap.initPrompt, { text });
-      } else {
-        await api("/api/memory", { text, scope: s });
-        snap[s] = Object.assign({}, snap[s], { text });
-      }
+      await api("/api/memory", { text, scope: s });
+      snap[s] = Object.assign({}, snap[s], { text });
       // 保存期间用户可能已经切到另一个标签了，那时这行状态就不属于他了
       if (s === scope) setMemStatus("已自动保存 " + stamp());
     } catch (e) {
@@ -559,50 +525,6 @@ $("memBtn").addEventListener("click", async () => {
     setMemStatus("待保存…");
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => { saveTimer = null; saveNow(); }, AUTO_SAVE_DELAY);
-  });
-
-  // ---- AI 初始化（只对当前工作区）----
-  initBtn.addEventListener("click", async () => {
-    if (!S.workspace) { toast("当前没有工作区", true); return; }
-    if (!confirm("让 AI 重新探索当前工作区，重写「工作区记忆」？\n\n"
-        + "会覆盖现有内容，大约需要几十秒，期间请别关这个窗口。")) return;
-
-    await saveNow();                 // 先把还没落盘的编辑存掉
-    const oldLabel = initBtn.textContent;
-    initBtn.disabled = true;
-    initBtn.textContent = "整理中…";
-    setMemStatus("AI 正在探索项目，请稍候…");
-    try {
-      // 这个接口是**同步阻塞**的：模型要跑十几轮工具才写完记忆，几十秒很正常。
-      // 不传 timeout 就是默认 15 秒 —— 后端还在干活，界面已经报"服务可能卡住了"。
-      const r = await api("/api/memory/init", { force: true }, { timeout: 180000 });
-      if (!r.ok) throw new Error(r.error || "模型没有产出记忆");
-      snap.workspace = Object.assign({}, snap.workspace, { text: r.memory || "" });
-      if (scope === "workspace") ta.value = snap.workspace.text;
-      setMemStatus("AI 初始化完成 " + stamp());
-      toast("工作区记忆已更新");
-    } catch (e) {
-      // 404 基本只有一个原因：后端还是改代码之前启动的那个进程。
-      // 页面每次请求都从磁盘重读，所以按钮是新的、接口却不在 —— 不说清楚很难猜。
-      const msg = e.message === "not found"
-        ? "服务端没有这个接口，八成是后端还是旧进程 —— 重启 web_agent.py 再试"
-        : e.message;
-      setMemStatus("初始化失败：" + msg, true);
-      toast("初始化失败：" + msg, true);
-    } finally {
-      initBtn.disabled = false;
-      initBtn.textContent = oldLabel;
-    }
-  });
-
-  // ---- 填入内置模板（模板页）----
-  tplBtn.addEventListener("click", async () => {
-    const def = (snap.initPrompt || {}).default || "";
-    if (!def) { toast("没有内置模板", true); return; }
-    if (ta.value.trim() && !confirm("用内置模板覆盖编辑框里的内容？")) return;
-    ta.value = def;
-    await saveNow();
-    setMemStatus("已填入内置模板 " + stamp());
   });
 
   openModal("长期记忆", body, foot);

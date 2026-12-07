@@ -14,8 +14,10 @@
 就先走（Invoke / Value 不碰光标），只有 UIA 那条路走不通才回落到这里。
 
 `PostMessage` 的那一层（不抢焦点）也在这里：给 hwnd + 屏幕坐标，
-换算成客户区坐标发给窗口。它不移动光标，但**只对老式 Win32 控件有效**，
-现代 UI（WPF / Chromium / UWP）多半不认 —— 所以它排第二，最后才 SendInput。
+换算成客户区坐标发给窗口。它不移动光标；Chromium / Electron 的顶层窗口
+自己不处理鼠标消息，消息必须发给渲染子窗口 `Chrome_RenderWidgetHostHWND`，
+所以这一层会自动往下钻到覆盖该点的最深子窗口。窗口最小化时渲染子窗口会被
+销毁，先 `SW_SHOWNOACTIVATE` 还原 —— 只显示、不激活，前台还是原来那个窗口。
 """
 
 from __future__ import annotations
@@ -285,20 +287,137 @@ if IS_WIN:                                             # pragma: no cover
             time.sleep(0.005)
         return (n > 0), ("" if n > 0 else "SendInput 被拒绝")
 
+    # ChildWindowFromPointEx 默认按 int 返回，64 位下句柄会被截断到低 32 位，
+    # 必须显式声明 —— 否则拿到的「子窗口」句柄是错的，PostMessage 打空。
+    _user32.ChildWindowFromPointEx.argtypes = [_w.HWND, _w.POINT, ctypes.c_uint]
+    _user32.ChildWindowFromPointEx.restype = _w.HWND
+    _user32.GetClassNameW.argtypes = [_w.HWND, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.IsIconic.argtypes = [_w.HWND]
+    _user32.IsIconic.restype = _w.BOOL
+    _user32.ShowWindow.argtypes = [_w.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = _w.BOOL
+    _user32.IsWindowVisible.argtypes = [_w.HWND]
+    _user32.IsWindowVisible.restype = _w.BOOL
+    _user32.GetForegroundWindow.restype = _w.HWND
+    _user32.SetForegroundWindow.argtypes = [_w.HWND]
+    _user32.SetForegroundWindow.restype = _w.BOOL
+
+    #: ChildWindowFromPointEx 的 CWP_SKIPINVISIBLE：只在可见子窗口里找。
+    _CWP_SKIPINVISIBLE = 0x0001
+    #: ShowWindow 的 SW_SHOWNOACTIVATE：显示出来，但不激活、不抢前台焦点。
+    _SW_SHOWNOACTIVATE = 4
+    #: 最多往下钻几层，防止自绘窗口的父子环把循环卡死。
+    _MAX_DRILL = 8
+
+    def restore_noactivate(hwnd: int) -> bool:
+        """最小化的窗口还原成「显示但不激活」。还原过返回 True。
+
+        Chromium 最小化时会销毁渲染子窗口（只剩一个 rect 退化成远处的
+        Intermediate D3D Window），UIA 树也一并退化 —— 不还原就既取不到
+        控件表、也没地方 PostMessage。`SW_SHOWNOACTIVATE` 本身不激活窗口，
+        但最小化窗口的「还原」这一步 Windows 会顺带把它提到前台，所以还原
+        之后要把前台还给原来那个窗口 —— 否则等于替用户切了个窗口。
+        """
+        try:
+            hwnd = int(hwnd)
+            if not _user32.IsIconic(hwnd):
+                return False
+            prev = _user32.GetForegroundWindow()
+            _user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+            # 给 Chromium 一帧时间重建渲染子窗口，太急拿到的还是空壳。
+            time.sleep(0.12)
+            if prev and int(prev) != hwnd:
+                _user32.SetForegroundWindow(prev)
+            return True
+        except Exception:                              # noqa: BLE001
+            return False
+
+    #: Chromium 的渲染子窗口类名：鼠标消息必须发给它，发顶层不认。
+    _RENDER_CLASS = "Chrome_RenderWidgetHostHWND"
+
+    _user32.GetWindowRect.argtypes = [_w.HWND, ctypes.POINTER(_w.RECT)]
+    _user32.GetWindowRect.restype = _w.BOOL
+    _user32.EnumChildWindows.restype = _w.BOOL
+
+    def _rect_of(hwnd: int) -> tuple:
+        r = _w.RECT()
+        _user32.GetWindowRect(int(hwnd), ctypes.byref(r))
+        return (r.left, r.top, r.right, r.bottom)
+
+    def _child_render_host(parent: int, x: int, y: int) -> int:
+        """在 parent 的直接子窗口里找包住屏幕点 (x, y) 的渲染窗口。找不到给 0。"""
+        hits = []
+
+        def _cb(h, _l):
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(h, buf, 256)
+            if buf.value == _RENDER_CLASS:
+                left, top, right, bottom = _rect_of(h)
+                if left <= x < right and top <= y < bottom:
+                    hits.append(h)
+            return 1
+
+        proc = ctypes.WINFUNCTYPE(ctypes.c_int, _w.HWND, _w.LPARAM)(_cb)
+        _user32.EnumChildWindows(int(parent), proc, 0)
+        return hits[0] if hits else 0
+
+    def _render_target(hwnd: int, x: int, y: int) -> int:
+        """找覆盖屏幕点 (x, y) 的渲染子窗口，找不到就返回原窗口。
+
+        Chromium / Electron 的顶层窗口（类名 `Chrome_WidgetWin_*`）自己不
+        处理鼠标消息，消息得发给它下面的 `Chrome_RenderWidgetHostHWND`。
+        合成层 `Intermediate D3D Window` 盖在渲染窗口上面，命中它没用 ——
+        换成同一层的渲染窗口。别的窗口没有这一层，原样返回，老式 Win32
+        控件的行为一点不变。
+        """
+        hwnd = int(hwnd)
+        buf = ctypes.create_unicode_buffer(256)
+        _user32.GetClassNameW(hwnd, buf, 256)
+        if not buf.value.startswith("Chrome_WidgetWin"):
+            return hwnd
+        cur = hwnd
+        for _ in range(_MAX_DRILL):
+            pt = _w.POINT(int(x), int(y))
+            # 每层都用**这一层**的客户区坐标，屏幕坐标直接喂下去会找错层。
+            if not _user32.ScreenToClient(cur, ctypes.byref(pt)):
+                break
+            hit = _user32.ChildWindowFromPointEx(cur, pt, _CWP_SKIPINVISIBLE)
+            if hit:
+                cls = ctypes.create_unicode_buffer(256)
+                _user32.GetClassNameW(hit, cls, 256)
+                if cls.value != _RENDER_CLASS:
+                    hit = _child_render_host(cur, x, y) or hit
+            if not hit or hit == cur:
+                break
+            cur = hit
+        return cur
+
     def post_click(hwnd: int, x: int, y: int) -> tuple:
         """不抢焦点的点击：把屏幕坐标换算成客户区坐标，PostMessage 给窗口。
 
-        只对吃 WM_LBUTTONDOWN 的老式控件有效。现代 UI 框架自己画、自己
-        处理消息循环，多半直接忽略 —— 所以它是降级链的第二层，不是首选。
-        返回 (ok, err)。
+        目标会自动下钻到覆盖该点的渲染子窗口（见 `_render_target`）；窗口
+        最小化时先无激活还原（见 `restore_noactivate`）。返回 (ok, err)。
         """
         try:
+            hwnd = int(hwnd)
+            restore_noactivate(hwnd)
+            target = _render_target(hwnd, x, y)
+            top_cls = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(hwnd, top_cls, 256)
+            tgt_cls = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(target, tgt_cls, 256)
+            if (top_cls.value.startswith("Chrome_WidgetWin")
+                    and tgt_cls.value != _RENDER_CLASS):
+                # 顶层是 Chromium 却没落到渲染子窗口上（停在顶层或合成层），
+                # 这些窗口都不处理鼠标消息 —— 明说没点中，别假装成功。
+                return False, "没找到 Chromium 渲染子窗口（窗口可能被完全遮挡）"
             pt = _w.POINT(int(x), int(y))
-            _user32.ScreenToClient(int(hwnd), ctypes.byref(pt))
+            _user32.ScreenToClient(target, ctypes.byref(pt))
             lp = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
-            _user32.PostMessageW(int(hwnd), 0x0200, 0, lp)   # WM_MOUSEMOVE
-            _user32.PostMessageW(int(hwnd), 0x0201, 1, lp)   # WM_LBUTTONDOWN
-            _user32.PostMessageW(int(hwnd), 0x0202, 0, lp)   # WM_LBUTTONUP
+            _user32.PostMessageW(target, 0x0200, 0, lp)   # WM_MOUSEMOVE
+            _user32.PostMessageW(target, 0x0201, 1, lp)   # WM_LBUTTONDOWN
+            _user32.PostMessageW(target, 0x0202, 0, lp)   # WM_LBUTTONUP
             return True, ""
         except Exception as e:                         # noqa: BLE001
             return False, "%s: %s" % (type(e).__name__, e)

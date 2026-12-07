@@ -19,18 +19,52 @@ import mcp_client
 NAME = "mcp_tools"
 DESCRIPTION = "MCP 客户端：查看 / 重载 / 调试外部 MCP server"
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "mcp",
+#         "description": (
+#             "MCP（Model Context Protocol）客户端的管理工具。"
+#             "各 server 的工具已经以 `mcp_<server>_<tool>` 的名字**直接进工具表**，"
+#             "平时不用调这个；这里只管配置与排查。"
+#             "action=list 看每个 server 起没起来 / 几个工具 / 报什么错；"
+#             "action=reload 改完 web/.ai/mcp.json 后重载（会重启所有 server 进程）；"
+#             "action=tools 看某个 server 原始工具清单（用来挑 tools 白名单）；"
+#             "action=call 手动调一次 <server>.<tool>，验证 token / 参数。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["list", "reload", "tools", "call"],
+#                     "description": "list=状态；reload=重载配置；tools=原始工具清单；call=手动调一次。",
+#                 },
+#                 "server": {
+#                     "type": "string",
+#                     "description": "server 名（`.ai/mcp.json` 的 servers 键）。action=tools / call 时必填。",
+#                 },
+#                 "tool": {
+#                     "type": "string",
+#                     "description": "server 侧的**原始**工具名（不是 mcp_ 前缀那个）。action=call 时必填。",
+#                 },
+#                 "arguments": {
+#                     "type": "object",
+#                     "description": "透传给该工具的 JSON 参数对象，原样转发。action=call 时用。",
+#                 },
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "mcp",
         "description": (
-            "MCP（Model Context Protocol）客户端的管理工具。"
-            "各 server 的工具已经以 `mcp_<server>_<tool>` 的名字**直接进工具表**，"
-            "平时不用调这个；这里只管配置与排查。"
-            "action=list 看每个 server 起没起来 / 几个工具 / 报什么错；"
-            "action=reload 改完 web/.ai/mcp.json 后重载（会重启所有 server 进程）；"
-            "action=tools 看某个 server 原始工具清单（用来挑 tools 白名单）；"
-            "action=call 手动调一次 <server>.<tool>，验证 token / 参数。"
+            "Management tool for the MCP (Model Context Protocol) client. Each server's tools already enter the tool table **directly** as `mcp_<server>_<tool>`, so you don't normally call this; it is only for configuration and troubleshooting — the actions (list / reload / tools / call) are described in the action param."
         ),
         "parameters": {
             "type": "object",
@@ -38,22 +72,26 @@ SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "reload", "tools", "call"],
-                    "description": "list=状态；reload=重载配置；tools=原始工具清单；call=手动调一次。",
+                    "description": "list=status; reload=reload config; tools=raw tool list; call=call once "
+                                   "by hand.",
                 },
                 "server": {
                     "type": "string",
-                    "description": "server 名（`.ai/mcp.json` 的 servers 键）。action=tools / call 时必填。",
+                    "description": "Server name (a servers key in `.ai/mcp.json`). Required for "
+                                   "action=tools / call.",
                 },
                 "tool": {
                     "type": "string",
-                    "description": "server 侧的**原始**工具名（不是 mcp_ 前缀那个）。action=call 时必填。",
+                    "description": "The server's **raw** tool name (not the mcp_-prefixed one). Required "
+                                   "for action=call.",
                 },
                 "arguments": {
                     "type": "object",
-                    "description": "透传给该工具的 JSON 参数对象，原样转发。action=call 时用。",
+                    "description": "JSON argument object passed through to that tool verbatim. Used with "
+                                   "action=call.",
                 },
             },
-            "required": ["action"],
+            "required": ["action", "server", "tool", "arguments"],
         },
     },
 }

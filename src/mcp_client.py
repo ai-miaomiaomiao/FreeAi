@@ -27,7 +27,7 @@ schema。MCP server 反过来：它自己用 `tools/list` 报出全部工具、�
 - `tools`：可选白名单，只暴露这几个（大 server 动辄 20+ 工具）。
   **没写 / `null` = 全要；`[]` = 一个都不要**（后者配合 `figma` 那种转发插件
   用：能力照样全，但工具表里不占位）
-- `always`：true 时这些工具按 ALWAYS_TOOLS 待遇常驻（见 agent_modes.filter_schemas）
+- `always`：true 时这些工具不写进任何白名单也常驻（见 agent_modes.filter_schemas）
 - 文件不存在 = 没有 server，静默返回空
 
 ## 名字与生命周期

@@ -4,7 +4,7 @@
 和 ask_user、probe 的分工（**三者是并联关系，不是备选关系**）：
 
   · `ask_user`（`agent_actions._ask_wait`）是「必须当场选一个才能继续」的选择题，
-    它在工具里**真的阻塞** 600 秒，期间模型一步都走不了 —— 天生与「并行」互斥；
+    它在工具里**真的阻塞**等答案（ASK_MAX_WAIT），期间模型一步都走不了 —— 天生与「并行」互斥；
   · `probe`（`plugins/adb_tools/_timeline.py`）是**采集器**：起一条流，每隔
     1 秒采设备界面 / 电脑前台窗口，与 logcat 按同一时间轴合并，边采边落盘。
     它自然不会「等人」，但这不等于两者互斥 —— 它正是用来**记录人操作的那段
@@ -30,6 +30,8 @@
   · 纯 JSON、人可读，读失败一律当空 —— 不让它挡住对话。
 """
 
+from __future__ import annotations
+
 import datetime
 import os
 import re
@@ -46,6 +48,8 @@ DIRNAME = "handoff"
 MAX_ITEMS = 20
 #: 未结 + 刚完成未读，最多喂几条给模型
 NOTE_MAX = 6
+#: 挂起点里最多存几条用户插话。再多也没人认真读，纯占上下文。
+HOLD_INJECT_MAX = 6
 
 STATUSES = ("pending", "done", "cancelled")
 
@@ -311,6 +315,37 @@ def open_items(ai_dir: str, sid: str) -> list:
     return [it for it in load(ai_dir, sid) if it["status"] == "pending"]
 
 
+def pending_snapshot(sessions) -> list:
+    """全部会话里还没结的人工作业（`GET /api/pending` 用它画固定待办带）。
+
+    `sessions` 由调用方给 `[(ws, ai_dir, sid, title), ...]` —— 本模块只认目录，
+    不认识工作区列表，也不该自己去扫盘（谁有会话由 session store 说了算）。
+
+    为什么要这份全局快照：人工作业的卡片原来是跟着某一轮的流画的，换到别的
+    会话就看不见、刷新后还得靠 `live` 补画；任务台更糟 —— 所有会话的卡都画进
+    同一块日志区，直接串台。固定带子只读这份快照，和流断不断无关。
+    """
+    out = []
+    for ws, ai_dir, sid, title in (sessions or []):
+        if not (ai_dir and sid):
+            continue
+        try:
+            items = open_items(ai_dir, sid)
+        except Exception as e:
+            print("[handoff] 读未结作业失败 %s/%s：%s" % (ai_dir, sid, e))
+            continue
+        for it in items:
+            out.append({"hid": str(it.get("id") or ""),
+                        "ws": str(ws or ""),
+                        "sid": str(sid or ""),
+                        "title": str(title or ""),
+                        "text": str(it.get("title") or ""),
+                        "detail": str(it.get("detail") or ""),
+                        "ats": list(it.get("ats") or []),
+                        "capture": bool(it.get("capture"))})
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 流程挂起点：有未结人工作业时，多步流程停在阶段边界
 # ---------------------------------------------------------------------------
@@ -356,6 +391,7 @@ def get_hold(ai_dir: str, sid: str) -> dict | None:
     if not stage:
         return None
     notes = data.get("notes")
+    inject = data.get("inject")
     try:
         ts = float(data.get("ts") or 0)
     except (TypeError, ValueError):
@@ -363,6 +399,9 @@ def get_hold(ai_dir: str, sid: str) -> dict | None:
     return {"mode": str(data.get("mode") or ""), "stage": stage,
             "notes": [n for n in (notes if isinstance(notes, list) else [])
                       if isinstance(n, dict)],
+            # 挂起期间用户插的话：续跑那一轮一起交给模型（见 add_hold_inject）
+            "inject": [str(x) for x in (inject if isinstance(inject, list) else [])
+                       if str(x).strip()],
             "ts": ts}
 
 
@@ -374,6 +413,39 @@ def clear_hold(ai_dir: str, sid: str) -> None:
         os.remove(hold_path(ai_dir, sid))
     except OSError:
         pass
+
+
+def add_hold_inject(ai_dir: str, sid: str, text: str) -> int:
+    """挂起期间用户插的一句话：存进挂起点，续跑那一轮一起交给模型。
+
+    为什么需要：挂起态那一轮**已经结束**（没有循环在跑），`/api/chat/say`
+    的信箱没人取；前端拿到「没在跑」就退回正常发送，等于悄悄新开一轮、
+    流程从第 1 步重来 —— 用户看到的就是「插一句，流程却已结束」。
+
+    为什么落盘：人点完成可能隔着一次服务重启，内存里的待办会没。
+
+    返回存下之后 pending 的条数；0 = 没有挂起点（调用方按「没接住」处理，
+    仍然让前端走正常发送）。
+    """
+    hold = get_hold(ai_dir, sid)
+    if not hold:
+        return 0
+    body = str(text or "").strip()
+    if not body:
+        return 0
+    items = list(hold.get("inject") or []) + [body]
+    items = items[-HOLD_INJECT_MAX:]
+    rec = {"mode": hold.get("mode") or "",
+           "stage": hold.get("stage") or "",
+           "notes": hold.get("notes") or [],
+           "inject": items,
+           "ts": time.time()}
+    try:
+        agent_tools.write_json(hold_path(ai_dir, sid), rec)
+    except Exception as e:
+        print("[warn] 插话存入挂起点失败：%s" % e)
+        return 0
+    return len(items)
 
 
 def summary_line(it: dict) -> str:
@@ -494,11 +566,29 @@ def tick_due(now=None) -> list:
 
 #: sid → ai_dir（tick 需要把 fired 标回盘上，但它手里只有 sid）
 _AI_DIRS: dict = {}
+#: 同一个 sid 被两个工作区登记过 → 光凭 sid 认不出是哪一个，作废
+_AI_DIRS_AMBIG: set = set()
 
 
 def remember_dir(sid: str, ai_dir: str) -> None:
-    if sid and ai_dir:
-        _AI_DIRS[agent_todo.safe_id(sid)] = ai_dir
+    """记下 sid 属于哪个 ai_dir；同名会话分属两个工作区时作废这条登记。
+
+    参数 sid 是会话 id，ai_dir 是它所在的 .ai 目录。
+    会话 id 在每个工作区各自从 s1 递增，两个工作区都有 s1 —— 只凭 sid
+    找回目录必错一半，所以冲突时宁可不给：调用方读不到就跳过（tick）
+    或保留手上那份（`_live_extras` 的兜底），不至于照着别人的盘来画。
+    """
+    if not sid or not ai_dir:
+        return
+    sid = agent_todo.safe_id(sid)
+    old = _AI_DIRS.get(sid)
+    if old and old != ai_dir:
+        _AI_DIRS.pop(sid, None)
+        _AI_DIRS_AMBIG.add(sid)
+        return
+    if sid in _AI_DIRS_AMBIG:
+        return
+    _AI_DIRS[sid] = ai_dir
 
 
 def _ai_dir_of(sid: str) -> str:

@@ -54,6 +54,9 @@ function expandPanel(name) {
   // 会直接 "Cannot access 'NAV' before initialization"。初始态在脚本末尾刷。
   $("edBack").addEventListener("click", () => navBack());
   $("edForward").addEventListener("click", () => navForward());
+  // 重新加载在点击时才求值 edReloadFromDisk —— 它的声明在本文件更后面，
+  // 直接在这里调会撞上函数还没定义（initPanels 是立即执行的 IIFE）。
+  $("edReload").addEventListener("click", () => edReloadFromDisk());
 })();
 
 // ---------------------------------------------------------------------------
@@ -855,6 +858,7 @@ function hlPaintLines(text, lm, tokens, w, shift) {
     hlDom.first = w.first;
     hlDom.last = w.last;
     hlSyncScroll();
+    efMarkPaint();          // 窗口换了一批 span：查找色块的几何要重算
     return;
   }
 
@@ -880,6 +884,7 @@ function hlPaintLines(text, lm, tokens, w, shift) {
             first: w.first, last: w.last, from: w.from, to: w.to };
   hlSyncScroll();
   requestAnimationFrame(hlSyncScroll);
+  efMarkPaint();            // 整窗重建后 span 引用全换了，色块要重新按新 DOM 量
 }
 
 function renderHighlight() {
@@ -1332,6 +1337,14 @@ function paintEditor() {
   }
 
   if (e.preview) {
+    // 【AI改】文本域是「当前文件内容」的另一份副本：预览不显示它，但别的路径
+    // （保存、切标签、脏检查）仍在读它。所以进预览时先把它对齐到 e.text，
+    // 否则它会一直留着上一个源码态文件的正文 —— 那条正文迟早被回收进
+    // 某个标签的 e.text（见 switchEditor 的 !cur.preview）。
+    // 半份内容（首屏分片 / 超大文件被截断）不写：文本域可编辑，塞残文件更危险。
+    if (!(e.partial || e.truncated || (e.remote && e.remote.truncated))) {
+      if ($("edArea").value !== (e.text || "")) $("edArea").value = e.text || "";
+    }
     $("edStack").classList.add("hidden");
     $("edPreviewBox").classList.remove("hidden");
     const box = $("edPreviewBox");
@@ -1389,7 +1402,10 @@ function paintEditor() {
   // 把截断过的内容写回去，等于把设备上的原文件从中间截掉。
   // `e.partial` = 首屏分片还在等全文（见 openInEditor）：这一段文本**不是全文**，
   // 放开编辑的话用户敲的字会落在半份内容上，保存就把文件写残了。等全文到了再解锁。
-  $("edArea").readOnly = !!(e.partial || (e.remote && e.remote.truncated));
+  // e.truncated = 本地文件超过读盘上限、手上是残文件（见 openInEditor / edLoadFull）：
+  // 和 partial 同理，放开编辑再保存就把磁盘上的原文件截断了。
+  $("edArea").readOnly = !!(e.partial || e.truncated
+    || (e.remote && e.remote.truncated));
 
   if (e.sel != null) {
     try { $("edArea").setSelectionRange(e.sel, e.sel); } catch (err) { /* 忽略 */ }
@@ -1407,10 +1423,16 @@ function paintEditor() {
 function switchEditor(i) {
   const cur = ed();
   if (cur) {
-    // 切走之前把文本收进内存（input 里不维护它）
-    cur.text = $("edArea").value;
-    cur.sel = $("edArea").selectionStart;
-    cur.scroll = $("edArea").scrollTop;
+    // 切走之前把文本收进内存（input 里不维护它）。
+    // 【AI改】**预览态不能收**：预览时文本域是隐藏的、也没人给它刷当前文件的内容，
+    // 切到源码态的文件 B 时它被填成 B 的正文；这时再切回预览态的 A，一收就把
+    // B 的正文盖到 A 上，A 从此恒显示 B 的内容（要重新从磁盘加载才恢复）。
+    // sel / scroll 同理：那是别的文件里的位置，收进来也没有意义。
+    if (!cur.preview) {
+      cur.text = $("edArea").value;
+      cur.sel = $("edArea").selectionStart;
+      cur.scroll = $("edArea").scrollTop;
+    }
   }
   // 点文件标签就把 Logcat / 对比让开 —— 但它们的标签本身留着
   //（那是"还开着"的面板），再点一下那个标签就切回去
@@ -1634,6 +1656,16 @@ function jumpTo(line, col, wordLen) {
   const ta = $("edArea");
   if (!line || line < 1) return;
   const rows = ta.value.split("\n");
+  // 目标行超出当前内容：以前 Math.min 静默夹到最后一行，滚到 1606 行
+  // 却一句提示都没有 —— 屏幕上就是「跳错了」。这里说明白，并把全文催一遍。
+  if (line > rows.length) {
+    const ent = ed();
+    setEdStatus("要跳的第 " + line + " 行还没加载出来（当前只有 " + rows.length + " 行）", true);
+    if (ent && ent.partial && !ent._fullFailed) {
+      if (!ent._fullP) ent._fullP = edLoadFull(ent);
+      ent._fullP.then(() => { if (ent === ed() && !ent.partial) jumpTo(line, col, wordLen); });
+    }
+  }
   const idx = Math.min(line - 1, rows.length - 1);
   let pos = 0;
   for (let i = 0; i < idx; i++) pos += rows[i].length + 1;
@@ -1649,10 +1681,10 @@ function jumpTo(line, col, wordLen) {
 
   const lh = parseFloat(getComputedStyle(ta).lineHeight) || 22;
   ta.scrollTop = Math.max(0, idx * lh - ta.clientHeight / 3);
-  $("edHl").scrollTop = ta.scrollTop;
-  // 行号槽不跟着走的话，跳转到第 800 行后左边还停在开头
-  const g = $("edGutter");
-  if (g && !g.classList.contains("hidden")) g.scrollTop = ta.scrollTop;
+  // 三层（正文 / 高亮 / 行号槽）的对齐只走这一个入口：裸写 scrollTop 会绕开
+  // 它「值没变就跳过」的判断，也让补染时机和别处错开，留下半屏白。
+  hlSyncScroll();
+  hlScrollSoon();
 }
 
 /** 兼容老调用方：只知道行号时选整行。 */
@@ -1664,10 +1696,13 @@ function jumpToLine(line) { jumpTo(line, 0, 0); }
 // 不做"全部命中高亮"：正文是透明 textarea，只能有一个原生选区；多选高亮得换成
 // contenteditable 或自绘光标，代价远超收益。现在的做法是选中当前命中 + 显示
 // 「第 N 项，共 M 项」，用 ↑↓ 逐个过。
+// 只存「界面上开着什么、当前停在第几个」。命中位置**不缓存**：
+// 缓存的偏移只有在文本、查找词、大小写/全词/正则三项选项全都没变时才有效，
+// 一旦有一项不同步，色块就会画到上一处命中上（表现是行和列全飘）。
 const EF = {
   open: false,
   caseSensitive: false, whole: false, regex: false,
-  hits: [], idx: -1,
+  idx: -1,
 };
 
 function efIsOpen() {
@@ -1681,6 +1716,7 @@ function efOpen(showReplace) {
   EF.open = true;
   $("edFind").classList.remove("hidden");
   $("efReplRow").classList.toggle("hidden", !showReplace);
+  efSyncReplaceBtn();
 
   // 有选中就把选中的词填进去（和 VS Code 一致）；太长或跨行就不填
   const ta = $("edArea");
@@ -1695,9 +1731,7 @@ function efOpen(showReplace) {
 
 function efClose() {
   EF.open = false;
-  EF.hits = [];
   EF.idx = -1;
-  EF_MARK = null;              // 换了文件：上次量的行列不再属于这份正文
   const box = $("edFind");
   if (box) box.classList.add("hidden");
   efMarkHide();
@@ -1730,104 +1764,216 @@ function efCollect() {
   return hits;
 }
 
-function efCount() {
+/** 现算一遍命中，顺带把 EF.idx 夹进新长度。
+ *
+ * 为什么不留缓存：偏移只有在「文本、查找词、大小写/全词/正则」全都没变时才有效。
+ * 以前 efSearch 算一次就存着，而它在首屏分片时会「等全文」提前 return —— 等待
+ * 期间改查找词不生效，色块照着旧命中的偏移画，看着就是行和列都不对。
+ *
+ * 夹 idx 是必须的：全文加载完 / 替换之后命中数会变少，旧下标越界后
+ * efGoto / efMarkPaint 拿到 undefined，色块要么不画要么抛错。
+ */
+function efHits() {
+  const hits = efCollect();
+  if (!hits.length) EF.idx = -1;
+  else if (EF.idx < 0) EF.idx = 0;
+  else if (EF.idx >= hits.length) EF.idx = hits.length - 1;
+  return hits;
+}
+
+/** 刷新「第 N 项 / 共 M 项」。hits 由调用方给，避免为一行字再扫一遍全文。 */
+function efCount(hits) {
   const el = $("efCount");
   if (!el) return;
-  el.textContent = EF.hits.length ? (EF.idx + 1) + "/" + EF.hits.length : "0/0";
-  el.classList.toggle("none", !EF.hits.length);
+  const n = hits ? hits.length : 0;
+  el.textContent = n ? (EF.idx + 1) + "/" + n : "0/0";
+  el.classList.toggle("none", !n);
 }
 
 // ---- 当前命中的色块 ----
 // 正文是**透明的 textarea**，命中只能靠 setSelectionRange 选中；而浏览器只在
 // textarea 拿到焦点时才绘制选区。用查找框输入时焦点在 input 里，于是按 Enter
-// 只看到「3/4」在变、画面一动不动（看着像没生效）。这里自绘一块半透明色盖在
-// 命中位置上；焦点回到编辑器时再藏起来 —— 那时原生选区看得见，两层叠着会发黑。
-let EF_MARK = null;          // 上次量出来的行/列，滚动时只改偏移不重量
+// 只看到「3/4」在变、画面一动不动（看着像没生效）。这里直接给命中那几个字
+// 包一个 <mark>；焦点回到编辑器时再摘掉 —— 那时原生选区看得见，两层叠着会发黑。
+
+/** 摘掉已经包上的命中 mark：子节点放回原位、删掉 mark、再合并相邻文本节点。
+ *
+ * normalize() 不能省：extractContents + insertNode 会把一行的文本节点切碎，
+ * 碎片不影响显示，但下次 efSpanAt 走 TreeWalker 时节点更多、更容易踩到边界。
+ */
+function efMarkStrip() {
+  const box = $("edHlCode");
+  if (!box) return;
+  const olds = box.querySelectorAll("mark.ef-hit");
+  for (const m of olds) {
+    const p = m.parentNode;
+    if (!p) continue;
+    while (m.firstChild) p.insertBefore(m.firstChild, m);
+    p.removeChild(m);
+    p.normalize();
+  }
+}
 
 function efMarkHide() {
+  efMarkStrip();
   const m = $("edFindMark");
   if (m) m.classList.add("hidden");
 }
 
-function efMarkPaint() {
-  const m = $("edFindMark");
+/** 在当前命中那一行里包一个 <mark class="ef-hit">。
+ *
+ * 为什么用 DOM 而不是自绘一块绝对定位的色块：`.ed-hl` 是按行切片渲染的，
+ * 跨行、跨 tk-* span 时「字符偏移 → 视口矩形」得自己算，连着几版都栽在这层
+ * （先是行对列不对，后来行列都不对）。包进 DOM 之后位置由浏览器排版给出，
+ * 和语法染色、双击选中是同一套机制，不再有任何换算。
+ *
+ * 先按 efSpanAt 定位到那一行的 span，再用 Range + extractContents 取出命中
+ * 那几个字、包进 mark 插回原位 —— extractContents 不限单一文本节点，命中跨过
+ * tk-* span 也能整个包住。
+ */
+function efMarkInline(hs) {
   const ta = $("edArea");
-  if (!m || !ta) return;
-  const h = EF.open && EF.idx >= 0 ? EF.hits[EF.idx] : null;
-  // 跨行命中不画：色块只有一行高，画出来是错的（滚动位置照旧由 efGoto 负责）
-  if (!h || document.activeElement === ta
+  // 高亮层还是旧文本时别包：efSpanAt 是按 spans 定位的，那批 span 属于上一版
+  // 正文，包出来就是错位置。等下一次 hlPaintLines 跟上再说。
+  if (!ta || !hlDom || hlDom.text !== ta.value) return;
+  const h = hs && EF.idx >= 0 ? hs[EF.idx] : null;
+  if (!h) return;
+  const at = efSpanAt(h.start);
+  if (!at) return;                                  // 目标行不在已渲染窗口里
+  const sp = at.sp;
+  if (h.end > at.lineStart + at.lineLen) return;    // 跨行不包
+  // 行内还嵌着 tk-* span，文本被拆成多个文本节点：按字符数累加换算成
+  // 「第几个文本节点 + 节点内偏移」。
+  const total = sp.textContent.length;
+  const s = Math.min(Math.max(0, at.off), total);
+  const e = Math.min(Math.max(s, h.end - at.lineStart), total);
+  if (e <= s) return;
+  const walk = document.createTreeWalker(sp, NodeFilter.SHOW_TEXT, null);
+  let seen = 0;
+  let a = null;
+  let b = null;
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const len = n.nodeValue.length;
+    if (!a && s <= seen + len) a = { node: n, off: s - seen };
+    if (!b && e <= seen + len) b = { node: n, off: e - seen };
+    if (a && b) break;
+    seen += len;
+  }
+  if (!a || !b) return;
+  const range = document.createRange();
+  range.setStart(a.node, Math.max(0, a.off));
+  range.setEnd(b.node, Math.max(0, b.off));
+  const mark = document.createElement("mark");
+  mark.className = "ef-hit";
+  mark.appendChild(range.extractContents());
+  range.insertNode(mark);
+}
+
+/** 全局字符偏移 → 已渲染的那一行（1-based row + 行内 offset）。
+ *
+ * 行号、行内列这些「数出来的」下标在 1-based / 0-based / 窗口内相对下标之间
+ * 来回换算，错一处整块就画到别的行去。改成跟双击选中同一个口径：全局字符
+ * 偏移（`ta.selectionStart` 那一套），只在这里换算一次。
+ *
+ * spans 之间隔着 1 个 "\n" 文本节点（hlPaintLines 里 createTextNode），
+ * 所以每跨一行 acc 要多加 1。pos 落在窗口外返回 null。
+ */
+function efSpanAt(pos) {
+  if (!hlDom || !hlDom.spans || !hlDom.spans.length) return null;
+  const from = hlDom.from || 0;
+  if (pos < from) return null;
+  let acc = from;
+  for (let i = 0; i < hlDom.spans.length; i++) {
+    const sp = hlDom.spans[i];
+    const len = sp.textContent.length;
+    if (pos <= acc + len) {
+      return { sp: sp, off: Math.max(0, Math.min(pos - acc, len)),
+               lineStart: acc, lineLen: len, idx: i, row: hlDom.first + i + 1 };
+    }
+    acc += len + 1;                    // 行间那个 "\n"
+  }
+  return null;
+}
+
+function efMarkPaint(hits) {
+  const ta = $("edArea");
+  const hs = hits || efHits();
+  const h = EF.open && EF.idx >= 0 ? hs[EF.idx] : null;
+  // 跨行命中不包：mark 只有一个行盒，跨行会把换行也吞进高亮块。
+  // 条件一成立就整块摘掉，否则旧 mark 会留在原地不动。
+  if (!h || !ta || document.activeElement === ta
       || ta.value.slice(h.start, h.end).indexOf("\n") >= 0) {
     efMarkHide();
     return;
   }
-  // 量的那一步要 split 整个前缀（大文件几百 KB），滚动每帧都做会拖慢；
-  // 命中没变就复用上次的行号与像素宽度，只把滚动偏移套上去。
-  const key = h.start + ":" + h.end + ":" + ta.value.length;
-  if (!EF_MARK || EF_MARK.key !== key) {
-    const cs = getComputedStyle(ta);
-    const before = ta.value.slice(0, h.start);
-    const lineStart = before.lastIndexOf("\n") + 1;
-    // 列的像素位置只能拿隐形尺子量（textarea 不暴露字符坐标），字体必须和正文一致
-    COMP_MIRROR.textContent = ta.value.slice(lineStart, h.start);
-    const x1 = COMP_MIRROR.getBoundingClientRect().width;
-    COMP_MIRROR.textContent = ta.value.slice(lineStart, h.end);
-    const x2 = COMP_MIRROR.getBoundingClientRect().width;
-    EF_MARK = {
-      key: key, row: before.split("\n").length, x1: x1, x2: x2,
-      lh: parseFloat(cs.lineHeight) || 22,
-      padL: parseFloat(cs.paddingLeft) || 12,
-      padT: parseFloat(cs.paddingTop) || 10,
-    };
-  }
-  const k = EF_MARK;
-  m.style.left = (k.padL + k.x1 - ta.scrollLeft) + "px";
-  m.style.top = (k.padT + (k.row - 1) * k.lh - ta.scrollTop) + "px";
-  m.style.width = Math.max(2, k.x2 - k.x1) + "px";
-  m.style.height = k.lh + "px";
-  m.classList.remove("hidden");
+  efMarkStrip();
+  efMarkInline(hs);
 }
 
-function efGoto(i, keepFocus) {
+function efGoto(i, keepFocus, hits) {
   const ta = $("edArea");
-  if (!EF.hits.length) { EF.idx = -1; efCount(); efMarkHide(); return; }
-  EF.idx = ((i % EF.hits.length) + EF.hits.length) % EF.hits.length;
-  const h = EF.hits[EF.idx];
+  const hs = hits || efHits();
+  if (!hs.length) { EF.idx = -1; efCount(hs); efMarkHide(); return; }
+  EF.idx = ((i % hs.length) + hs.length) % hs.length;
+  const h = hs[EF.idx];
   try { ta.setSelectionRange(h.start, h.end); } catch (e) { return; }
   const line = ta.value.slice(0, h.start).split("\n").length;
   const lh = parseFloat(getComputedStyle(ta).lineHeight) || 22;
   ta.scrollTop = Math.max(0, (line - 1) * lh - ta.clientHeight / 3);
-  const hl = $("edHl");
-  if (hl) hl.scrollTop = ta.scrollTop;
-  const g = $("edGutter");
-  if (g && !g.classList.contains("hidden")) g.scrollTop = ta.scrollTop;
+  hlSyncScroll();
+  hlScrollSoon();
   if (!keepFocus) ta.focus();
-  efCount();
-  efMarkPaint();          // 焦点还在查找框里时，靠这块色告诉用户"跳到这一处了"
+  efCount(hs);
+  // 把同一份 hits 传下去：中途若有人改了正文，重算会得到和上面选中的命中不同的位置
+  efMarkPaint(hs);        // 焦点还在查找框里时，靠这块色告诉用户"跳到这一处了"
 }
 
-/** 输入时用：重建命中并跳到第一个，但不抢焦点。 */
+/** 输入时用：现算命中并跳到第一个，但不抢焦点。 */
 function efSearch() {
   if (!EF.open) return;
-  EF.hits = efCollect();
-  EF.idx = EF.hits.length ? 0 : -1;
-  efCount();
-  if (EF.hits.length) efGoto(0, true); else efMarkHide();
+  const e = ed();
+  // 先按**当前手上这份文本**搜一遍并跳过去。首屏分片时命中会少几处，
+  // 但位置一定是当前文本的正确位置 —— 这比「等全文再给完整答案」重要：
+  // 上一版等全文时提前 return，等待期间改查找词都不生效，色块停在旧命中的位置。
+  const hits = efHits();
+  EF.idx = hits.length ? 0 : -1;
+  efCount(hits);
+  if (hits.length) efGoto(0, true, hits); else efMarkHide();
+
+  if (!e || !e.partial) return;
+  // 全文确实读不到：只能搜手上这段，说清范围别让人以为「就这么多」
+  if (e._fullFailed) {
+    setEdStatus("全文没读到，搜索只覆盖已加载的前 "
+      + $("edArea").value.split("\n").length + " 行", true);
+    return;
+  }
+  if (!e._fullP) e._fullP = edLoadFull(e);
+  if (e._efWait) return;
+  e._efWait = true;
+  // 成功和失败都要解锁再补搜一次：以前只有 then 没有 catch，读全文一旦失败
+  // （或期间切走了标签）_efWait 就永久卡 true，此后 efSearch 只会 return，
+  // 命中再也不会更新。
+  const done = () => {
+    e._efWait = false;
+    if (e === ed() && EF.open) efSearch();
+  };
+  e._fullP.then(done, done);
 }
 
 /** 替换后用：重建命中，停在原来的位置附近。 */
 function efReflow() {
-  const keep = EF.idx;
-  EF.hits = efCollect();
-  if (!EF.hits.length) { EF.idx = -1; efCount(); return; }
-  EF.idx = Math.min(Math.max(0, keep), EF.hits.length - 1);
-  efCount();
-  efGoto(EF.idx, true);
+  // 替换后命中会变少：efHits 把 EF.idx 夹进新长度，于是停在最近的一处
+  const hits = efHits();
+  if (!hits.length) { EF.idx = -1; efCount(hits); efMarkHide(); return; }
+  efCount(hits);
+  efGoto(EF.idx, true, hits);
 }
 
 function efReplaceOne() {
   const ta = $("edArea");
-  if (!EF.hits.length) return;
-  const h = EF.hits[EF.idx];
+  const hits = efHits();
+  if (!hits.length) return;
+  const h = hits[EF.idx];
   // 只在选区确实落在这处命中上时才替换，避免"看着 A、改的是 B"
   if (ta.selectionStart !== h.start || ta.selectionEnd !== h.end) {
     efGoto(EF.idx);
@@ -1907,6 +2053,19 @@ $("efClose").addEventListener("click", efClose);
 $("efReplaceOne").addEventListener("click", () => { efReplaceOne(); $("efReplace").focus(); });
 $("efReplaceAll").addEventListener("click", () => { efReplaceAll(); $("efReplace").focus(); });
 
+// 替换行展开按钮：和 Ctrl+H 共用同一套折叠状态，图标随显隐切换。
+// 用 function 声明（会提升），efOpen 在前面也能安全调用。
+function efSyncReplaceBtn() {
+  const b = $("efToggleReplace");
+  if (b) b.textContent = $("efReplRow").classList.contains("hidden") ? "▾" : "▴";
+}
+$("efToggleReplace").addEventListener("click", () => {
+  const row = $("efReplRow");
+  row.classList.toggle("hidden");
+  efSyncReplaceBtn();
+  if (!row.classList.contains("hidden")) $("efReplace").focus();
+});
+
 // 这个文件该不该「打开就是预览」，而不是当文本读。
 //
 // 为什么必须在这里拦：openInEditor 原本无条件走 /api/fs/read，而后端
@@ -1965,16 +2124,25 @@ async function remoteLocalFallback(path) {
  *   · 读失败（文件被删、没权限）静默放过，别用一句报错打断正在看的文件。
  *
  * 返回 true 表示内容真的换了（调用方据此提示一句）。
+ *
+ * `force` 是用户手动点「重新加载」时的意图：以磁盘为准。它只放宽两条
+ * ——未保存改动（调用方已经确认过）与 ssh:// 的往返代价；读盘失败也不再
+ * 静默，改成抛出，让调用方把"文件被删/没权限"说出来。`e.remote` 与
+ * 媒体预览仍然不碰：那些内容来自插件，重读磁盘只会把画面弄坏。
  */
-async function refreshEditorFromDisk(e) {
-  if (!e || e.dirty || e.remote || isPreviewOnly(e.path)) return false;
+async function refreshEditorFromDisk(e, force) {
+  if (!e || e.remote || isPreviewOnly(e.path)) return false;
+  if (!force && e.dirty) return false;
   const p = String(e.path || "");
-  if (!p || p.startsWith("ssh://")) return false;
+  if (!p) return false;
+  if (!force && p.startsWith("ssh://")) return false;
 
   let r;
   try {
-    r = await api("/api/fs/read", { path: p });
-  } catch (_) {
+    // editor:1 同上 —— 自动刷新也要拿全文，不能拿 512KB 就替换掉手上的内容
+    r = await api("/api/fs/read", { path: p, editor: 1 }, { timeout: 60000 });
+  } catch (err) {
+    if (force) throw err;
     return false;
   }
   const text = (r && typeof r.text === "string") ? r.text : "";
@@ -1983,6 +2151,7 @@ async function refreshEditorFromDisk(e) {
   e.text = text;
   e.eol = (r && r.eol) || e.eol || "lf";
   e.encoding = (r && r.encoding) || e.encoding || "utf-8";
+  e.truncated = !!(r && r.truncated);   // 换回来的也可能是个残文件（超大文件）
   if (r && r.mtime) e.mtime = String(r.mtime);   // 基线跟着更新，别再判一次"变了"
   e.tokens = null;      // 染色结果是按旧文本算的，作废，paintEditor 会重算
   e.hlText = "";
@@ -1998,6 +2167,40 @@ async function refreshEditorFromDisk(e) {
     renderHighlight();
   }
   return true;
+}
+
+/**
+ * 手动「重新加载」：丢掉手上的内容，以磁盘为准重读当前标签。
+ *
+ * 和自动轮询共用 refreshEditorFromDisk，区别只在 force：轮询要"宁可不动"，
+ * 手动点是用户明确要求以磁盘为准，所以 dirty 先确认、读盘失败要把原因说出来。
+ * 首屏分片（partial）还没拿到全文，直接走 edLoadFull —— 那会儿 text 只有前 200 行，
+ * 拿它和磁盘比对只会判成"变了"，然后写进半份内容。
+ */
+async function edReloadFromDisk() {
+  const e = ed();
+  if (!e) { toast("没有打开的文件"); return; }
+  // 预览态（md / xml）**要放行**：它们按 e.text 渲染，重读磁盘后下面的 paintEditor()
+  // 会重新调插件画一遍。原来这里拦 e.preview，理由是「预览内容来自插件」—— 那是把
+  // media 那类（前端自己拼预览 URL、重读文本会把画面弄坏）和 md/xml 混为一谈了；
+  // 而 md_preview 插件根本没有「自己的刷新」按钮，用户点重新加载只会收到一句
+  // 指向不存在按钮的提示，远程 md（不走自动轮询）就彻底没有更新手段。
+  // 真正不能重读的是媒体预览（isPreviewOnly）与设备文件（e.remote）。
+  if (e.remote || isPreviewOnly(e.path)) {
+    toast("「" + e.name + "」的内容由插件渲染，重新加载请用插件自己的刷新");
+    return;
+  }
+  if (e.partial) { await edLoadFull(e); return; }
+  if (e.dirty && !confirm("「" + e.name + "」有未保存的改动，重新加载会丢弃它们。继续？")) return;
+  try {
+    const changed = await refreshEditorFromDisk(e, true);
+    // 脏标记等读盘成功再清：失败时 e.text 没被改动，未保存的内容还在手上。
+    if (e.dirty) { e.dirty = false; renderEdTabs(); }
+    if (e === ed()) paintEditor();
+    setEdStatus(changed ? "已重新载入磁盘内容" : "磁盘内容没有变化");
+  } catch (err) {
+    setEdStatus("重新加载失败：" + ((err && err.message) || err), true);
+  }
 }
 
 /**
@@ -2087,7 +2290,7 @@ async function edLoadFull(e, after) {
   const seq = (e.fullSeq || 0) + 1;
   e.fullSeq = seq;
   try {
-    const r = await api("/api/fs/read", { path: e.path });
+    const r = await api("/api/fs/read", { path: e.path, editor: 1 }, { timeout: 60000 });
     // 这段时间里标签被关了，或者又发了一次：这份结果作废
     if (EDITORS.indexOf(e) < 0 || e.fullSeq !== seq) return;
     e.text = r.text;
@@ -2095,11 +2298,13 @@ async function edLoadFull(e, after) {
     e.encoding = r.encoding || e.encoding;
     if (r.mtime) e.mtime = String(r.mtime);
     e.partial = false;
+    e._fullFailed = false;         // 拿到全文了：jumpTo / efSearch 之后不必再等
+    e.truncated = !!r.truncated;   // 超过读盘上限：手上仍是残文件，锁只读
     e.tokens = null;      // 染色结果按首屏文本算的，偏移对不上全文
     e.hlText = "";
     if (e === ed()) {
       paintEditor();
-      setEdStatus(r.truncated ? "⚠ 文件被截断，保存会覆盖全文" : "");
+      setEdStatus(r.truncated ? "⚠ 文件超过 32MB，只读了前面一部分，已锁为只读" : "");
       // 首屏时内容不够高，scrollTop 会被浏览器夹住；全文到了才滚得动。
       // _caretWant 是 restoreCaret 记下的"上次看到第几行"，这里补做一次。
       if (e._caretWant) restoreCaret(e._caretWant);
@@ -2107,6 +2312,9 @@ async function edLoadFull(e, after) {
     if (typeof after === "function") after(e);
   } catch (err) {
     if (EDITORS.indexOf(e) < 0 || e.fullSeq !== seq) return;
+    // 记下失败：jumpTo / efSearch 看到它就不再重试，改按「手上这段」给结果，
+    // 否则它们会一次次排队等一个已经失败过的 promise。
+    e._fullFailed = true;
     // 失败不能装成成功：留在只读态 + 明确说明，否则用户以为文件就这么长，
     // 一按保存就把磁盘上的原文件截断了。
     if (e === ed()) setEdStatus("全文加载失败，当前只显示前 " + ED_FIRST_LINES + " 行", true);
@@ -2188,7 +2396,10 @@ async function openInEditor(path, name, line, col, wordLen) {
       const firstN = want > ED_FIRST_LINES
         ? Math.min(ED_FIRST_MAX, want + ED_FIRST_PAD)
         : ED_FIRST_LINES;
-      const r = await api("/api/fs/read", { path, first_lines: firstN });
+      // editor:1 = 走编辑器读盘上限（32MB，跟保存侧对齐），不是模型侧的 512KB。
+      // 32MB 全文要解码 + 过 JSON，15s 默认超时不够，放宽到 60s。
+      const r = await api("/api/fs/read", { path, first_lines: firstN, editor: 1 },
+        { timeout: 60000 });
       const partial = !!r.partial;      // 后端只给了前 N 行（小文件不会走到这）
       const ent = {
         path: r.path,
@@ -2204,6 +2415,9 @@ async function openInEditor(path, name, line, col, wordLen) {
         encoding: r.encoding || "utf-8",   // 原文件编码，保存时按它写回
         mtime: r.mtime || "", // 监视基线：变了就说明磁盘上被改过（AI 直接写盘）
         partial: partial,  // 手上只有前 N 行：文本域锁只读，等全文来了再解锁
+        // 后端的 truncated = 文件超过读盘上限、只给了前面一部分。这一份同样
+        // "不是全文"，保存必须拦住（见 paintEditor / doSave）。
+        truncated: !!r.truncated,
       };
       EDITORS.push(ent);
       activeEd = EDITORS.length - 1;
@@ -2220,7 +2434,7 @@ async function openInEditor(path, name, line, col, wordLen) {
       paintEditor();
       setEdStatus(partial
         ? "正在加载全文…（当前只显示前 " + firstN + " 行，稍后可编辑）"
-        : (r.truncated ? "⚠ 文件被截断，保存会覆盖全文" : ""));
+        : (r.truncated ? "⚠ 文件超过 32MB，只读了前面一部分，已锁为只读" : ""));
       expandPanel("editor");
       if (line) jumpTo(line, col, wordLen);
       saveEditorStateSoon();   // 多了一个标签，记进该工作区的 .ai/save.json
@@ -2230,7 +2444,8 @@ async function openInEditor(path, name, line, col, wordLen) {
       compWarm();
       // 首屏之后立刻补全文。**故意不 await**：await 的话 openInEditor 迟迟不返回，
       // 刷新页面恢复多个标签时又变回串行等读盘（那这一轮就白改了）。
-      if (partial) edLoadFull(ent);
+      // 存下 promise：之后 jumpTo / efSearch 要等全文时复用它，不重复发请求
+      if (partial) ent._fullP = edLoadFull(ent);
       return true;
     } catch (e) {
       const msg = String((e && e.message) || e);
@@ -2263,12 +2478,25 @@ async function doSave() {
   const e = ed();
   if (!e || !e.dirty) return;
 
+  // 【AI改】预览态不存盘：文本域里装的未必是这个文件的内容（预览分支不刷它），
+  // 照它写下去就是把别人的正文写进这个文件。预览态本来也不该有 dirty。
+  if (e.preview) return;
+
   // 首屏分片还没等到全文：手上这半份内容**不是**文件全文，写回去就是从中间截断。
   if (e.partial) {
     e.dirty = false;
     renderEdTabs();
     setEdStatus("正在加载全文，暂不能保存");
     toast("全文还没读完，等状态栏提示消失再保存 —— 现在写回去会把文件截断", true);
+    return;
+  }
+
+  // 文件超过读盘上限（32MB）：手上只有前面一部分，写回去就是把磁盘文件截断。
+  if (e.truncated) {
+    e.dirty = false;
+    renderEdTabs();
+    setEdStatus("文件过大已锁为只读（内容被截断过）");
+    toast("这个文件超过 32MB，打开时只读了前面一部分 —— 不能写回，会把原文件截断", true);
     return;
   }
 

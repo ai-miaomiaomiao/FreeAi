@@ -66,24 +66,88 @@ _SIDE_NOTE = {"only_left": "只在左侧存在（同步到右侧 = 新增）",
               "only_right": "只在右侧存在（同步到左侧 = 新增）",
               "modified": "两侧都有且内容不同"}
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "dir_sync",
+#         "description": (
+#             "对比两个目录并生成合并计划。left / right 各是本地绝对路径或 "
+#             "ssh:// 远程工作区路径，可以一个本地一个远程。"
+#             "四步用法：① action=scan 扫一遍 → 返回统计 + plan_id（差异清单存在"
+#             "计划文件里，不占上下文）；② action=plan 按 plan_id 分页看清单"
+#             "（only 可选 changed / only_left / only_right / modified / same / all）；"
+#             "③ action=diff 看单个文件的 unified diff，据此判断是整文件覆盖还是"
+#             "自己用 edit_file 改；④ action=apply 按**显式 paths 清单**落地。"
+#             "apply 默认 dry_run=true 只预演；真写要 dry_run=false。"
+#             "覆盖/删除前自动备份到工作区 .ai/temp/dirsync/backup/，备份失败整体中止。"
+#             "目标侧多出来的文件默认不删（delete_extra=false）。"
+#             "默认排除 .git .svn .repo .ai build out node_modules __pycache__ 等目录。"
+#             "注：两个任意目录之间没有共同 base，所以本工具不做三方合并 —— "
+#             "同一文件两边都改过时，用 diff 看完内容再 edit_file 改。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["scan", "plan", "diff", "apply", "status"],
+#                     "description": "scan 扫描生成计划；plan 看清单；diff 看单文件差异；"
+#                                    "apply 落地；status 看最近的计划与备份目录",
+#                 },
+#                 # ---- scan ----
+#                 "left": {"type": "string",
+#                          "description": "左侧目录（本地绝对路径或 ssh:// 远程路径）"},
+#                 "right": {"type": "string",
+#                           "description": "右侧目录（同上）。direction=left2right 时它是目标"},
+#                 "glob": {"type": "string",
+#                          "description": "只比匹配的文件，如 *.c 或 device/**/*.kt（fnmatch）"},
+#                 "exclude": {"type": "array", "items": {"type": "string"},
+#                             "description": "额外的排除目录名（精确匹配）。"
+#                                            "不传用默认清单；传空数组表示不排除任何目录"},
+#                 "use_hash": {"type": "boolean",
+#                              "description": "size 相同但 mtime 不同的文件，算 sha1 比内容"
+#                                             "（更准，但要逐个读文件，默认 false）"},
+#                 "max_files": {"type": "integer",
+#                               "description": "每侧最多扫多少个文件，默认 50000，超了标 truncated"},
+#                 # ---- plan / diff / apply ----
+#                 "plan_id": {"type": "string", "description": "scan 返回的计划 id"},
+#                 "only": {"type": "string",
+#                          "enum": ["changed", "only_left", "only_right", "modified",
+#                                   "same", "all"],
+#                          "description": "plan 只看哪一类，默认 changed（除一致之外的）"},
+#                 "limit": {"type": "integer", "description": "plan 最多列几条，默认 80"},
+#                 "offset": {"type": "integer", "description": "plan 从第几条开始（分页），默认 0"},
+#                 "path": {"type": "string",
+#                          "description": "diff 用：单个文件的**相对路径**（用 plan 清单里的写法）"},
+#                 "context_lines": {"type": "integer", "description": "diff 上下文行数，默认 3"},
+#                 "paths": {"type": "array", "items": {"type": "string"},
+#                           "description": "apply 用：要落地的文件相对路径清单（必填，空清单会被拒绝）"},
+#                 "direction": {"type": "string", "enum": ["left2right", "right2left"],
+#                               "description": "apply 的方向，默认 left2right（左覆盖右）"},
+#                 "dry_run": {"type": "boolean",
+#                             "description": "apply 只预演不写盘，**默认 true**；真写必须显式传 false"},
+#                 "delete_extra": {"type": "boolean",
+#                                  "description": "apply 时把目标侧独有（源侧没有）的文件也删掉，"
+#                                                 "默认 false"},
+#                 "backup": {"type": "boolean",
+#                            "description": "覆盖/删除前备份，默认 true。没工作区时无法备份，"
+#                                           "会被拒绝——除非显式传 false 承担风险"},
+#                 "max_bytes": {"type": "integer",
+#                               "description": "单个文件超过这个字节数就跳过（不读不写不备份），"
+#                                              "默认 32MB"},
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "dir_sync",
         "description": (
-            "对比两个目录并生成合并计划。left / right 各是本地绝对路径或 "
-            "ssh:// 远程工作区路径，可以一个本地一个远程。"
-            "四步用法：① action=scan 扫一遍 → 返回统计 + plan_id（差异清单存在"
-            "计划文件里，不占上下文）；② action=plan 按 plan_id 分页看清单"
-            "（only 可选 changed / only_left / only_right / modified / same / all）；"
-            "③ action=diff 看单个文件的 unified diff，据此判断是整文件覆盖还是"
-            "自己用 edit_file 改；④ action=apply 按**显式 paths 清单**落地。"
-            "apply 默认 dry_run=true 只预演；真写要 dry_run=false。"
-            "覆盖/删除前自动备份到工作区 .ai/temp/dirsync/backup/，备份失败整体中止。"
-            "目标侧多出来的文件默认不删（delete_extra=false）。"
-            "默认排除 .git .svn .repo .ai build out node_modules __pycache__ 等目录。"
-            "注：两个任意目录之间没有共同 base，所以本工具不做三方合并 —— "
-            "同一文件两边都改过时，用 diff 看完内容再 edit_file 改。"
+            "Compare two directories and produce a merge plan; one side may be local and the other a remote workspace. The order is fixed: scan once → plan pages through the result by plan_id → diff one file → apply with an explicit paths list, and the difference list never sits in context. apply rehearses by default, backs up before overwrite/delete and aborts everything if the backup fails. No three-way merge: when both sides changed the same file, read the diff and edit_file it."
         ),
         "parameters": {
             "type": "object",
@@ -91,52 +155,54 @@ SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["scan", "plan", "diff", "apply", "status"],
-                    "description": "scan 扫描生成计划；plan 看清单；diff 看单文件差异；"
-                                   "apply 落地；status 看最近的计划与备份目录",
+                    "description": "scan builds a plan; plan shows the list; diff shows one file's "
+                                   "difference; apply writes; status shows the latest plan and backup dir",
                 },
                 # ---- scan ----
                 "left": {"type": "string",
-                         "description": "左侧目录（本地绝对路径或 ssh:// 远程路径）"},
+                         "description": "Left directory (local absolute path or ssh:// remote path)"},
                 "right": {"type": "string",
-                          "description": "右侧目录（同上）。direction=left2right 时它是目标"},
+                          "description": "Right directory (same). With direction=left2right it is the target"},
                 "glob": {"type": "string",
-                         "description": "只比匹配的文件，如 *.c 或 device/**/*.kt（fnmatch）"},
+                         "description": "Compare only matching files, e.g. *.c or device/**/*.kt (fnmatch)"},
                 "exclude": {"type": "array", "items": {"type": "string"},
-                            "description": "额外的排除目录名（精确匹配）。"
-                                           "不传用默认清单；传空数组表示不排除任何目录"},
+                            "description": "Extra directory names to exclude (exact match); "
+                                           "an empty array = the default list, [\"\"] = exclude nothing"},
                 "use_hash": {"type": "boolean",
-                             "description": "size 相同但 mtime 不同的文件，算 sha1 比内容"
-                                            "（更准，但要逐个读文件，默认 false）"},
+                             "description": "For files of equal size but different mtime, compare sha1 "
+                                            "content (more accurate, reads every file; default false)"},
                 "max_files": {"type": "integer",
-                              "description": "每侧最多扫多少个文件，默认 50000，超了标 truncated"},
+                              "description": "Max files scanned per side, default 50000, flagged truncated "
+                                             "when exceeded"},
                 # ---- plan / diff / apply ----
-                "plan_id": {"type": "string", "description": "scan 返回的计划 id"},
+                "plan_id": {"type": "string", "description": "Plan id returned by scan"},
                 "only": {"type": "string",
-                         "enum": ["changed", "only_left", "only_right", "modified",
-                                  "same", "all"],
-                         "description": "plan 只看哪一类，默认 changed（除一致之外的）"},
-                "limit": {"type": "integer", "description": "plan 最多列几条，默认 80"},
-                "offset": {"type": "integer", "description": "plan 从第几条开始（分页），默认 0"},
+                         "enum": ["changed", "only_left", "only_right", "modified", "same", "all"],
+                         "description": "plan: which class to show, default changed (everything but identical)"},
+                "limit": {"type": "integer", "description": "plan: max entries listed, default 80"},
+                "offset": {"type": "integer", "description": "plan: start index for paging, default 0"},
                 "path": {"type": "string",
-                         "description": "diff 用：单个文件的**相对路径**（用 plan 清单里的写法）"},
-                "context_lines": {"type": "integer", "description": "diff 上下文行数，默认 3"},
+                         "description": "diff: one file's **relative path** (as written in the plan list)"},
+                "context_lines": {"type": "integer", "description": "diff context lines, default 3"},
                 "paths": {"type": "array", "items": {"type": "string"},
-                          "description": "apply 用：要落地的文件相对路径清单（必填，空清单会被拒绝）"},
+                          "description": "apply: relative paths to write (required; an empty list is refused)"},
                 "direction": {"type": "string", "enum": ["left2right", "right2left"],
-                              "description": "apply 的方向，默认 left2right（左覆盖右）"},
+                              "description": "apply direction, default left2right (left overwrites right)"},
                 "dry_run": {"type": "boolean",
-                            "description": "apply 只预演不写盘，**默认 true**；真写必须显式传 false"},
+                            "description": "apply rehearses without writing, **default true**; real writes "
+                                           "must pass false explicitly"},
                 "delete_extra": {"type": "boolean",
-                                 "description": "apply 时把目标侧独有（源侧没有）的文件也删掉，"
-                                                "默认 false"},
+                                 "description": "apply also deletes files only on the target side (absent "
+                                                "from the source), default false"},
                 "backup": {"type": "boolean",
-                           "description": "覆盖/删除前备份，默认 true。没工作区时无法备份，"
-                                          "会被拒绝——除非显式传 false 承担风险"},
+                           "description": "Back up before overwrite/delete, default true. Without a "
+                                          "workspace it cannot back up and is refused — unless you pass "
+                                          "false and take the risk"},
                 "max_bytes": {"type": "integer",
-                              "description": "单个文件超过这个字节数就跳过（不读不写不备份），"
-                                             "默认 32MB"},
+                              "description": "Skip files larger than this (not read, written or backed "
+                                             "up), default 32MB"},
             },
-            "required": ["action"],
+            "required": ["action", "left", "right", "glob", "exclude", "use_hash", "max_files", "plan_id", "only", "limit", "offset", "path", "context_lines", "paths", "direction", "dry_run", "delete_extra", "backup", "max_bytes"],
         },
     },
 }

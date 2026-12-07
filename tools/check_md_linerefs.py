@@ -82,7 +82,7 @@ class SrcFile(object):
         except OSError:
             self.lines = []
         # 按 read_file 的行号口径算：结尾换行不算多一行，否则整篇引用的
-        # 「最后一行」会被误判成越界（实测 debug.json 就差了这 1 行）
+        # 「最后一行」会被误判成越界（实测同一类 json 就差了这 1 行）
         self.total = len(self.lines)
         if self.lines and self.lines[-1] == "" and self.total > 1:
             self.total -= 1

@@ -51,11 +51,19 @@ Gradle 会去用系统的 Java，版本对不上就报一堆语焉不详的错�
   · `adb.js`（找 adb / 列设备）—— `_shared/adb.py` + `_shared/device.py` 的 parse_devices 已经覆盖
 """
 
+import platform_compat as _plat
 import json
 import os
+import posixpath
 import re
+from urllib.parse import urlsplit
 
 from .._shared import wsdata
+
+try:
+    import ssh_workspace as _sshws
+except Exception:          # noqa: BLE001 —— 单测 / 脱离服务跑时没有它，退回本地
+    _sshws = None
 
 # ---------------------------------------------------------------------------
 # 常量（与 package.json / 原版一致）
@@ -83,7 +91,7 @@ ROOT_DIR_NAME = "(root)"        # 根项目自己的任务挂在这个名字的�
 # 用的是 /home/android/sdk/jbr17/jbr（21 那份是 /home/android/sdk/jbr）
 POSIX_JDK_DIRS = ["/home/android/sdk", "/home/android/sdk/jbr17"]
 
-IS_WIN = os.name == "nt"
+IS_WIN = _plat.is_win()
 
 #: 一律不挂常驻 daemon（`--no-daemon`），tasks / run / 终端命令三处都加。
 #:
@@ -375,12 +383,183 @@ def java_bin_name(platform=None) -> str:
     return "java.exe" if ((platform == "win32") if platform else IS_WIN) else "java"
 
 
+# ---------------------------------------------------------------------------
+# 文件系统探针：本地 os / SSH 远程 SFTP
+#
+# 这个插件的主场景之一是 ssh:// 远程工作区（jv / D: 那两台）。那边的路径只有
+# 服务器认识 —— 本机 os.path.isdir / open 一律落空，于是面板报「没找到候选 JDK」
+# 「这个工程没有 gradlew」，而远端明明有 jbr21 和 gradlew.bat。
+#
+# 这里把「判存在 / 判目录 / 列目录 / 读小文本」四件事抽成探针，上层只认探针：
+# 本地与远程走同一份逻辑，判 JDK 的口径（只认本平台那把 java）、版本号解析、
+# 排序都不用抄两遍 —— 抄两遍就一定会有一处先改、另一处忘了改。
+# ---------------------------------------------------------------------------
+
+_REMOTE_PREFIX = "ssh://"
+
+
+def is_remote_path(path) -> bool:
+    """是不是 SSH 远程工作区路径（`ssh://user@host:port/root`）。"""
+    return str(path or "").strip().lower().startswith(_REMOTE_PREFIX)
+
+
+def plain_path(path) -> str:
+    """远程路径剥掉 ssh:// 前缀，得到 SFTP 认的写法。
+
+    `ssh://u@h:22/D:/work` → `/D:/work`；`D:\\work` → `/D:/work`；本地路径原样。
+    上层拿到的 JDK 路径是**远端写法**（Windows 远端要 `D:\\...`，得喂给 cmd 和
+    `-Dorg.gradle.java.home=`），翻译成 SFTP 写法是探针这一层的事。
+    """
+    s = str(path or "").strip()
+    if s.lower().startswith(_REMOTE_PREFIX):
+        try:
+            s = urlsplit(s).path or "/"
+        except ValueError:
+            return s
+    s = s.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:", s):
+        s = "/" + s
+    return s
+
+
+def join_path(base, *parts) -> str:
+    """按路径种类拼接（远程 Windows 远端用正斜杠，其余跟随 os.path.join）。"""
+    b = str(base or "")
+    if is_remote_path(b) or re.match(r"^[A-Za-z]:[\\/]", b):
+        return posixpath.join(b.replace("\\", "/"), *parts)
+    return os.path.join(b, *parts)
+
+
+def _remote_abs(root, value) -> str:
+    """远程工作区里把配置值解析成**远端写法**的绝对路径。"""
+    p = str(value or "").strip().replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", p) or p.startswith("/"):
+        full = p
+    else:
+        full = plain_path(root).rstrip("/") + "/" + p
+    full = posixpath.normpath(full)
+    if is_remote_path(root) and _sshws and _sshws.is_win_path(plain_path(root)):
+        m = re.match(r"^/?([A-Za-z]):(.*)$", full)
+        if m:
+            return "%s:\\%s" % (m.group(1), m.group(2).lstrip("/").replace("/", "\\"))
+    return full
+
+
+class LocalFS:
+    """本机文件系统探针。"""
+
+    remote = False
+    platform = None          # None = 跟随本机（is_jdk_home 里回落到 IS_WIN）
+
+    def isdir(self, path) -> bool:
+        return os.path.isdir(str(path))
+
+    def exists(self, path) -> bool:
+        return os.path.exists(str(path))
+
+    def listdir(self, path) -> list:
+        try:
+            return sorted(os.listdir(str(path)))
+        except OSError:
+            return []
+
+    def read_text(self, path) -> str:
+        try:
+            with open(str(path), "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def executable(self, path) -> bool:
+        if IS_WIN:
+            return True
+        try:
+            return os.access(str(path), os.X_OK)
+        except OSError:
+            return False
+
+
+class RemoteFS:
+    """SSH 远程工作区的探针：全部走 SFTP，不落本地。
+
+    `platform` 由远端路径形制决定（`/D:/...` 就是 Windows 远端）—— 这一条比
+    什么都重要：远端是 Windows 时那把 java 叫 `bin/java.exe`，拿本机（mac /
+    Linux）的 `bin/java` 去判，每个 JDK 都会被判成「不是本平台的 JDK」。
+    """
+
+    remote = True
+
+    def __init__(self, ws):
+        self.ws = str(ws or "")
+        # 判平台必须先剥掉 `ssh://user@host:port` 前缀 —— is_win_path 认的是
+        # `/D:/...` 这种形制，整串 `ssh://...` 传进去永远回 False（会把 Windows
+        # 远端误判成 posix，于是拿 `bin/java` 去判，每个 JDK 都「不是本平台的」）。
+        self.platform = "win32" if (
+            _sshws and _sshws.is_win_path(plain_path(self.ws))) else "posix"
+        self._cfg = None
+        self._cfg_done = False
+
+    def cfg(self):
+        if not self._cfg_done:
+            self._cfg_done = True
+            try:
+                self._cfg = _sshws.target(self.ws) if _sshws else None
+            except Exception:      # noqa: BLE001 —— 连不上就退回「全都不存在」
+                self._cfg = None
+        return self._cfg
+
+    def kind(self, path) -> str:
+        cfg = self.cfg()
+        if not cfg:
+            return ""
+        try:
+            return _sshws.kind(cfg, plain_path(path)) or ""
+        except Exception:          # noqa: BLE001
+            return ""
+
+    def isdir(self, path) -> bool:
+        return self.kind(path) == "dir"
+
+    def exists(self, path) -> bool:
+        return self.kind(path) != ""
+
+    def listdir(self, path) -> list:
+        cfg = self.cfg()
+        if not cfg:
+            return []
+        try:
+            entries = _sshws.list_dir(cfg, plain_path(path))
+        except Exception:          # noqa: BLE001
+            return []
+        return sorted(str(e.get("name") or "") for e in (entries or []))
+
+    def read_text(self, path) -> str:
+        cfg = self.cfg()
+        if not cfg:
+            return ""
+        try:
+            raw = _sshws.read_bytes(cfg, plain_path(path), limit=64 * 1024)
+        except Exception:          # noqa: BLE001
+            return ""
+        return raw.decode("utf-8", "replace") if raw else ""
+
+    def executable(self, path) -> bool:
+        return True     # 远程判不了 +x，也不该判：Windows 远端没有这个概念
+
+
+def make_fs(root):
+    """按路径选探针：`ssh://` 走远程，其余走本机。"""
+    if is_remote_path(root):
+        return RemoteFS(root)
+    return LocalFS()
+
+
 def java_bin_rel_text(platform=None) -> str:
     """提示文字里那把 java 的写法（`bin/java` / `bin/java.exe`）。"""
     return "bin/" + java_bin_name(platform)
 
 
-def is_jdk_home(directory, platform=None) -> bool:
+def is_jdk_home(directory, platform=None, fs=None) -> bool:
     """目录能不能当 JDK 用 —— 口径跟 Gradle 校验一致：只看**本平台**那把 java
     可执行文件在不在。
 
@@ -390,16 +569,12 @@ def is_jdk_home(directory, platform=None) -> bool:
     """
     if not directory:
         return False
-    exe = os.path.join(str(directory), "bin", java_bin_name(platform))
-    if not os.path.exists(exe):
+    fs = fs or LocalFS()
+    exe = join_path(directory, "bin", java_bin_name(platform or fs.platform))
+    if not fs.exists(exe):
         return False
     # 顺带查可执行位：丢了 +x 的 JDK，Gradle 一样说过期
-    if not IS_WIN:
-        try:
-            return os.access(exe, os.X_OK)
-        except OSError:
-            return False
-    return True
+    return fs.executable(exe)
 
 
 _RELEASE_VERSION_RE = re.compile(r'JAVA_VERSION="?(\d+)')
@@ -416,101 +591,115 @@ def jdk_version_of(name, release_text="") -> str:
 
 
 def rel_path_of(root, abs_path) -> str:
-    """相对项目根显示（在项目外就显示绝对路径），分隔符统一成正斜杠。"""
+    """相对项目根显示（在项目外就显示绝对路径），分隔符统一成正斜杠。
+
+    远程工作区走纯字符串比较：`os.path.relpath` 拿本机规则去算 `D:\\...`，
+    结果会是 `../../../D:/workspace/jv/...` 这种谁也不认识的东西。
+    """
+    abs_s = str(abs_path or "")
+    if is_remote_path(root):
+        base = plain_path(root).rstrip("/")
+        p = plain_path(abs_s)
+        if p == base:
+            return "."
+        if p.startswith(base + "/"):
+            return p[len(base) + 1:]
+        return abs_s
     try:
-        r = os.path.relpath(str(abs_path), str(root or "."))
+        r = os.path.relpath(abs_s, str(root or "."))
     except (ValueError, OSError):
-        return str(abs_path)
+        return abs_s
     if r.startswith(".."):
-        return str(abs_path)
+        return abs_s
     return r.replace("\\", "/")
 
 
-def resolve_java_home(root, raw, platform=None) -> dict:
+def resolve_java_home(root, raw, platform=None, fs=None) -> dict:
     """配置里的 JDK 路径 → `{raw, set, path, rel, dirExists, exists, version}`。
 
       · 相对路径按**项目根**解析，默认 `buildSrc/base/gradle/jbr17`
       · 空串 = 不指定（让 Gradle 用 JAVA_HOME / PATH）→ `set=False`，调用方别拼参数
       · 不可用不报错，只标 `exists=False`（界面标出来，免得一运行就糊一堆 Gradle 报错）
       · `dirExists` 用来区分「目录都没有」和「目录在但不是本平台的 JDK」——后者最容易懵
+      · `fs` 缺省按 `root` 选探针（`ssh://` 走远程）。远程时 `path` 是**远端写法**
+        （Windows 远端给 `D:\\...`），因为下游要把它原样喂给 cmd 和 -D 参数
     """
+    fs = fs or make_fs(root)
     value = str("" if raw is None else raw).strip()
     if not value:
         return {"raw": "", "set": False, "path": "", "rel": "",
                 "dirExists": False, "exists": False, "version": ""}
 
-    abs_path = os.path.normpath(value) if os.path.isabs(value) \
-        else os.path.abspath(os.path.join(str(root or "."), value))
-    release = ""
-    try:
-        with open(os.path.join(abs_path, "release"), "r", encoding="utf-8",
-                  errors="replace") as f:
-            release = f.read()
-    except OSError:
-        release = ""
+    if fs.remote:
+        abs_path = _remote_abs(root, value)
+    else:
+        abs_path = os.path.normpath(value) if os.path.isabs(value) \
+            else os.path.abspath(os.path.join(str(root or "."), value))
+    release = fs.read_text(join_path(abs_path, "release"))
+    name = posixpath.basename(abs_path.replace("\\", "/"))
 
     return {
         "raw": value,
         "set": True,
         "path": abs_path,
         "rel": rel_path_of(root, abs_path),
-        "dirExists": os.path.isdir(abs_path),
-        "exists": is_jdk_home(abs_path, platform),
-        "version": jdk_version_of(os.path.basename(abs_path), release),
+        "dirExists": fs.isdir(abs_path),
+        "exists": is_jdk_home(abs_path, platform, fs),
+        "version": jdk_version_of(name, release),
     }
 
 
-def jdk_search_dirs(root, raw="", platform=None) -> list:
+def jdk_search_dirs(root, raw="", platform=None, fs=None) -> list:
     """候选 JDK 的搜索目录：默认位置 `buildSrc/base/gradle`（jbr17 / jbr21 就放那儿）
     加上当前配置值的所在目录（用户指到别处时也能列出邻居）＋ Linux 上的 SDK 目录。
     """
-    win = (platform == "win32") if platform else IS_WIN
+    fs = fs or make_fs(root)
+    win = (platform == "win32") if platform else (
+        (fs.platform == "win32") if fs.remote else IS_WIN)
     out = []
 
     def push(p):
-        if p and p not in out and os.path.isdir(p):
+        p = str(p or "")
+        if fs.remote:
+            p = p.replace("\\", "/")
+        if p and p not in out and fs.isdir(p):
             out.append(p)
 
-    push(os.path.abspath(os.path.join(str(root or "."),
-                                      os.path.dirname(DEFAULT_JAVA_HOME))))
+    def _abs(value):
+        if fs.remote:
+            return _remote_abs(root, value).replace("\\", "/")
+        return os.path.normpath(value) if os.path.isabs(value) \
+            else os.path.abspath(os.path.join(str(root or "."), value))
+
+    push(posixpath.dirname(_abs(DEFAULT_JAVA_HOME)) if fs.remote
+         else os.path.dirname(_abs(DEFAULT_JAVA_HOME)))
     if not win:
         for d in POSIX_JDK_DIRS:
             push(d)
     value = str(raw or "").strip()
     if value:
-        abs_path = os.path.normpath(value) if os.path.isabs(value) \
-            else os.path.abspath(os.path.join(str(root or "."), value))
-        push(os.path.dirname(abs_path))
+        push(posixpath.dirname(_abs(value)) if fs.remote
+             else os.path.dirname(_abs(value)))
     return out
 
 
-def detect_jdks(root, search_dirs, platform=None) -> list:
+def detect_jdks(root, search_dirs, platform=None, fs=None) -> list:
     """扫搜索结果目录，列出里面的 JDK：`[{name, abs, rel, version}]`，按版本号排序。"""
-    win = (platform == "win32") if platform else IS_WIN
+    fs = fs or make_fs(root)
     out = []
     seen = set()
     for directory in (search_dirs or []):
-        try:
-            names = sorted(os.listdir(directory))
-        except OSError:
-            continue
-        for name in names:
-            abs_path = os.path.join(directory, name)
-            if not os.path.isdir(abs_path):
+        for name in fs.listdir(directory):
+            abs_path = join_path(directory, name)
+            if not fs.isdir(abs_path):
                 continue
-            if not is_jdk_home(abs_path, platform):
+            if not is_jdk_home(abs_path, platform, fs):
                 continue
             rel = rel_path_of(root, abs_path)
             if rel in seen:
                 continue
             seen.add(rel)
-            release = ""
-            try:
-                with open(os.path.join(abs_path, "release"), "r", encoding="utf-8",
-                          errors="replace") as f:
-                    release = f.read()
-            except OSError:
-                release = ""
+            release = fs.read_text(join_path(abs_path, "release"))
             out.append({"name": name, "abs": abs_path, "rel": rel,
                         "version": jdk_version_of(name, release)})
 
@@ -1366,7 +1555,22 @@ def format_diagnosis(d) -> str:
 
 
 def data_dir_of(root) -> str:
-    return os.path.join(str(root or "."), DATA_DIR)
+    """插件数据目录。
+
+    远程工作区（`ssh://`）的 `<root>/.ai/...` 本机写不了 —— 落到
+    `ssh_workspace.local_dir_for(ws)` 那份本地镜像里。这样「界面选过 jbr21」
+    刷新后还在，也不会在本地长出一串 `ssh:/user@...` 的怪路径。
+    """
+    s = str(root or ".")
+    if is_remote_path(s):
+        d = ""
+        try:
+            d = _sshws.local_dir_for(s) if _sshws else ""
+        except Exception:      # noqa: BLE001
+            d = ""
+        if d:
+            return os.path.join(d, DATA_DIR)
+    return os.path.join(s, DATA_DIR)
 
 
 def tasks_file_of(root) -> str:

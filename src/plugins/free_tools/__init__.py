@@ -14,6 +14,9 @@
   再 `run_command` 跑 `python <那个文件>`。`.ai` 在搜索/提交的跳过表里，
   不会污染仓库；run_command 对 python 命令是 ok 档，不弹卡，一步到位。
 
+  这里说的是**纯 Python 计算**。编译 / adb / win 这类命令脚本不在本插件的讨论
+  范围里，它们一律写到 `<工作区>/.ai/auto/` 用 `run_script` 跑（见该工具 description）。
+
 以前这里反着写（"free = 临时脚本的最后手段"），结果是所有一次性脚本都被
 驱赶到 free/src 里堆着，全是没人会再跑的残渣 —— 索引越长越没用。
 
@@ -51,6 +54,11 @@
 - 每次 `run` 往 `<工作区>/.ai/temp/free_tools/runs.jsonl` 追一行留痕
   （时间 / 脚本 / 参数 / 退出码 / 耗时 / stdout 前 200 字）。这一条是
   "脚本落盘留痕"那条路线的兑现处：没有它，跑过的东西等于没来过。
+- 累计次数另记一份 `<web根>/.ai/temp/free_tools/stats.json`（每脚本一条
+  `{count, lastAt}`）：`runs.jsonl` 只留最近 200 行、且按工作区各一份，
+  窗口外的次数会跑丢，而「哪个脚本常用」要的是全机全量。记忆尾部那行
+  「常用 free 脚本」读的就是这份 —— 脚本库和执行都在本机，次数不按工作区
+  拆（拆了 ssh:// 会话拼出的路径不是本地路径，读写都静默落空）。
 
 ## 这不是沙箱（诚实版）
 
@@ -117,17 +125,81 @@ class _Bad(Exception):
     """参数不合法（直接回给模型，不是内部错误）。"""
 
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "free",
+#         "description": (
+#             "**动手写 Python 之前先 `action=\"list\"` 扫一眼有没有现成的** —— "
+#             "清单很短，比现写一段 `python -c` 便宜。"
+#             "跑 `free/src` 下**已登记的可复用** Python 脚本。判断标准只有一条："
+#             "这段 Python **以后还会再跑吗**？会 → 用本工具：先 action=\"list\" "
+#             "看有没有现成的，不够用就 read_file + edit_file 就地改再 run（别新建"
+#             "近似的）；不会（临时算个数 / 扫一遍）→ **不要进 free**，写 "
+#             "`.ai/temp/tmp_py/xxx.py` 再用 run_command 跑（仅限纯 Python 计算；"
+#             "编译 / adb / win 这类脚本一律写 `.ai/auto/` 用 run_script）。"
+#             "每次运行都留痕，action=\"log\" 可回看。速查见 md/free速查.md。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["list", "run", "log"],
+#                     "description": (
+#                         "**必传**。list=看有哪些脚本（含用途与参数）；"
+#                         "run=运行一个脚本；log=回看最近几次执行留痕。"
+#                     ),
+#                 },
+#                 "path": {
+#                     "type": "string",
+#                     "description": (
+#                         "action=run 时**必传**：脚本路径，用 list 返回的那种写法"
+#                         "（相对 web/ 的 `free/src/xxx.py` 或干脆只写 `xxx.py` 都认）。"
+#                         "必须落在 free/src 之内。"
+#                         "action=log 时可给：只回这个脚本的记录（不给=全部）。"
+#                     ),
+#                 },
+#                 "args": {
+#                     "type": "array",
+#                     "items": {"type": "string"},
+#                     "description": (
+#                         "action=run 时传给脚本的 argv（按顺序，一个元素一个参数）。"
+#                         "脚本里用 sys.argv 取。不给=不传。"
+#                         "**字符串会被当成一个参数**，要拆成多个请用数组。"
+#                     ),
+#                 },
+#                 "timeout": {
+#                     "type": "integer",
+#                     "description": (
+#                         "action=run 时最长跑多少秒，默认 300，上限 600。"
+#                         "超过就杀掉整棵进程树并判失败。"
+#                     ),
+#                 },
+#                 "cwd": {
+#                     "type": "string",
+#                     "description": (
+#                         "action=run 时的工作目录，默认=脚本所在目录。"
+#                         "给了就必须也在 free/src 之内。"
+#                     ),
+#                 },
+#                 "count": {
+#                     "type": "integer",
+#                     "description": "action=log 时回最近几次，默认 10。",
+#                 },
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "free",
         "description": (
-            "跑 `free/src` 下**已登记的可复用** Python 脚本。判断标准只有一条："
-            "这段 Python **以后还会再跑吗**？会 → 用本工具：先 action=\"list\" "
-            "看有没有现成的，不够用就 read_file + edit_file 就地改再 run（别新建"
-            "近似的）；不会（临时算个数 / 扫一遍）→ **不要进 free**，写 "
-            "`.ai/temp/tmp_py/xxx.py` 再用 run_command 跑。"
-            "每次运行都留痕，action=\"log\" 可回看。速查见 md/free速查.md。"
+            "Runs **registered, reusable** Python scripts under `free/src`. The only test: **will this Python run again later**? Yes → use this tool (`action=\"list\"` first, and if nothing fits, edit an existing script in place instead of creating a near-duplicate); No (a one-off calculation / single sweep) → **don't put it in free**, write `.ai/temp/tmp_py/xxx.py` and run it with run_command; build / adb / win scripts always go to `.ai/auto/` and run_script. Every run is logged. Quick reference: md/free速查.md."
         ),
         "parameters": {
             "type": "object",
@@ -136,48 +208,47 @@ SCHEMA = {
                     "type": "string",
                     "enum": ["list", "run", "log"],
                     "description": (
-                        "**必传**。list=看有哪些脚本（含用途与参数）；"
-                        "run=运行一个脚本；log=回看最近几次执行留痕。"
+                        "list = which scripts exist (with purpose and params); "
+                        "run = run one script; log = replay the last few runs."
                     ),
                 },
                 "path": {
                     "type": "string",
                     "description": (
-                        "action=run 时**必传**：脚本路径，用 list 返回的那种写法"
-                        "（相对 web/ 的 `free/src/xxx.py` 或干脆只写 `xxx.py` 都认）。"
-                        "必须落在 free/src 之内。"
-                        "action=log 时可给：只回这个脚本的记录（不给=全部）。"
+                        "**Required for action=run**: script path, in the form list returns (either "
+                        "`free/src/xxx.py` relative to web/ or just `xxx.py`). Must stay inside free/src. "
+                        "For action=log it may be given: replay only that script's runs (**pass an empty string** = all)."
                     ),
                 },
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "action=run 时传给脚本的 argv（按顺序，一个元素一个参数）。"
-                        "脚本里用 sys.argv 取。不给=不传。"
-                        "**字符串会被当成一个参数**，要拆成多个请用数组。"
+                        "argv passed to the script for action=run (in order, one element per param), read "
+                        "from sys.argv there. **Pass an empty array** = pass nothing. "
+                        "**A string is taken as one param**; to split into several use the array."
                     ),
                 },
                 "timeout": {
                     "type": "integer",
                     "description": (
-                        "action=run 时最长跑多少秒，默认 300，上限 600。"
-                        "超过就杀掉整棵进程树并判失败。"
+                        "Longest run time in seconds for action=run, default 300, cap 600. Beyond it the "
+                        "whole process tree is killed and the run fails."
                     ),
                 },
                 "cwd": {
                     "type": "string",
                     "description": (
-                        "action=run 时的工作目录，默认=脚本所在目录。"
-                        "给了就必须也在 free/src 之内。"
+                        "Working directory for action=run, default = the script's own directory. When "
+                        "given it must also stay inside free/src."
                     ),
                 },
                 "count": {
                     "type": "integer",
-                    "description": "action=log 时回最近几次，默认 10。",
+                    "description": "action=log: how many recent runs, default 10.",
                 },
             },
-            "required": ["action"],
+            "required": ["action", "path", "args", "timeout", "cwd", "count"],
         },
     },
 }
@@ -284,6 +355,47 @@ def _log_file(ctx: dict) -> str:
     """`<工作区>/.ai/temp/free_tools/runs.jsonl`；没有工作区就空串（不落盘）。"""
     d = wsdata.data_dir(ctx.get("workspace"), "free_tools")
     return os.path.join(d, "runs.jsonl") if d else ""
+
+
+def _stats_file() -> str:
+    """`<web根>/.ai/temp/free_tools/stats.json` —— 累计次数，**本机唯一一份**。
+
+    与 `runs.jsonl` 分工：那边是**明细**（`LOG_KEEP=200`，超了截断成最近
+    一半）且按工作区各存一份（执行明细属于那次会话），这边是**累计**（每脚本
+    一条 `{count, lastAt}`，不受窗口影响）。「哪个脚本常用」只能读这份。
+
+    **不按工作区**：`free/src` 是本机资产库（`ROOT` 见上，与 workspace 无关）、
+    执行也是本机子进程 —— 同一批脚本被不同工作区反复用，次数理应合在一起。
+    按工作区拆的话，ssh:// 工作区会拼出 `ssh://….ai/temp/free_tools` 这种非法
+    本地路径，`_stats_bump` 静默失败，远程会话下每个脚本永远「未跑过」。
+    """
+    return os.path.join(ROOT, ".ai", "temp", "free_tools", "stats.json")
+
+
+def _stats_bump(script: str) -> None:
+    """给某个脚本的累计次数 +1。**失败静默**：统计是附带产物。"""
+    if not script:
+        return
+    path = _stats_file()
+    try:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            data = {}
+        old = data.get(script)
+        old = old if isinstance(old, dict) else {}
+        data[script] = {"count": int(old.get("count") or 0) + 1,
+                        "lastAt": time.time()}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def _log_append(ctx: dict, entry: dict) -> None:
@@ -401,8 +513,9 @@ def _do_list(args, ctx):
                 "顶部一行 docstring 说明用途，需要参数就加 "
                 "`__params__ = {\"名字\": \"说明\"}`，再到 `%s` 的表格里登记一行，"
                 "然后 action=\"run\" 跑它。\n"
-                "一次性脚本别进来：写到 `<工作区>/.ai/temp/tmp_py/xxx.py`，"
-                "用 run_command 跑（不弹卡、不污染仓库）。\n"
+                "一次性脚本别进来：纯 Python 计算写到 "
+                "`<工作区>/.ai/temp/tmp_py/xxx.py` 用 run_command 跑（不弹卡、不污染仓库）；"
+                "编译 / adb / win 这类写到 `<工作区>/.ai/auto/` 用 run_script 跑。\n"
                 "（约定见 md/free插件-脚本自由能力.md）"
             ) % (_rel(os.path.join(SRC, "your_script.py")),
                  _rel(LIST_MD)),
@@ -517,6 +630,7 @@ def _do_run(args, ctx):
         "timed_out": bool(proc.timed_out),
         "out": _tail(out)[:200],
     })
+    _stats_bump(_rel(full))
 
     if proc.stopped:
         return {"ok": False,

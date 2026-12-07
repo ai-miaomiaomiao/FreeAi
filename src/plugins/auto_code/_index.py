@@ -51,6 +51,20 @@ MAX_WORDS = 200000                # 词表上限，超了只累加已有词，�
 CACHE_TTL = 120.0                 # 多久之后回头核一次磁盘（过期后是后台核，不卡请求）
 FUZZY_MAX_WORDS = 80000           # 词表超过这个数就只做前缀匹配（模糊匹配要全表扫）
 
+#: 首次补全时在当前线程里等索引建完的上限（秒）。
+#:
+#: 建索引（_build）只能放后台：3000 文件 / 4 万词要 3~35 秒，原来是同步跑在
+#: 请求线程里的，那几十秒整个服务会一起卡死 —— 主线程 accept 抢不到 GIL，
+#: 所有轮询（board/state、fs/stat、探活）全超时，看门狗连不上就把进程判死
+#: 强杀。纯异步又不行：第一次补全必然返回空，用户会以为补全坏了。
+#: 折中是等这么一会儿，等不到就先给空词表（见 get_index）。
+BUILD_WAIT = 2.0
+
+#: 扫盘时每处理这么多个文件就让出一次 GIL，睡 _YIELD_SEC 秒。
+#: 3000 个文件总共只多花 ~150ms，换来的是其它请求在这段时间里有执行机会。
+_YIELD_EVERY = 40
+_YIELD_SEC = 0.002
+
 # 至少三个字符：单字符/两字符（i、id、a）补全价值太低，纯噪音
 _WORD_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 
@@ -398,7 +412,11 @@ def _build(root: str, sig: dict) -> dict:
     calls: dict = {}          # word -> 后面紧跟括号的次数（跨文件累加）
     files = 0
 
-    for path in sorted(sig):
+    for i, path in enumerate(sorted(sig), 1):
+        # 让出 GIL 的位置放循环开头：下面的 continue 分支不会把它跳过。
+        # 理由见 _YIELD_EVERY / get_index 的注释。
+        if not i % _YIELD_EVERY:
+            time.sleep(_YIELD_SEC)
         counts, defs, fcalls = _scan_file(path)
         if not counts:
             continue
@@ -453,46 +471,89 @@ def _build(root: str, sig: dict) -> dict:
     }
 
 
-#: 工作区 -> 是否正在后台刷新（同一个工作区别起一串线程）
+#: 工作区 -> 正在后台构建的那个 Event（同一个工作区别起一串线程）
 _refresh: dict = {}
 
 
-def _refresh_in_background(root: str) -> None:
-    """TTL 过期后的后台核对：签名没变就续期，变了就重建。
+def is_building(root: str) -> bool:
+    """这个工作区的索引是不是正在后台重建（界面拿它显示「更新中」）。"""
+    root = os.path.abspath(root or os.getcwd())
+    with _lock:
+        return _refresh.get(root) is not None
 
-    为什么要放后台：3000 文件 / 4 万词的工程重建一次要 3~4 秒。原来这 3~4 秒
-    是**同步**卡在某次补全请求里的 —— 用户正打着字突然卡一下，体感就是
-    "补全很慢"。现在先用旧索引回应，重建完下一键自然就是新的。
+
+def _kick_build(root: str, force: bool = False) -> threading.Event:
+    """把一个后台构建排上队，返回「建完了」的 Event。**不阻塞调用方**。
+
+    force=False 时先核签名：磁盘没动就只续期，不重扫。
+    同一工作区已有构建在跑时直接复用它，不新起线程 —— 两个工作区并发扫盘
+    会把 CPU 打满，串行反而给主线程留出 accept 的空间。
+
+    为什么要放后台：3000 文件 / 4 万词的工程重建一次要 3~35 秒。原来这几十秒
+    是**同步**卡在补全请求里的，代价不只是「补全慢」——主线程抢不到 GIL，
+    全站的轮询一起超时，看门狗连不上就把整个进程判死强杀。
     """
     with _lock:
-        if _refresh.get(root):
-            return
-        _refresh[root] = True
+        ev = _refresh.get(root)
+        # force（用户点了重建）允许顶掉在跑的那个：普通线程可能正准备短路续期，
+        # 它一短路就等于把这次强制重建吞了。真正的扫盘仍由 _build_lock 串行。
+        if ev is not None and not force:
+            return ev
+        ev = threading.Event()
+        _refresh[root] = ev
 
     def work():
         try:
-            sig = _signature(root)
-            with _lock:
-                cur = _cache.get(root)
-                if cur and cur["signature"] == sig:
-                    cur["built_at"] = time.time()      # 磁盘没动，续期
-                    return
-            started = time.time()
-            fresh = _build(root, sig)
-            fresh["build_ms"] = int((time.time() - started) * 1000)
-            with _lock:
-                _cache[root] = fresh
+            with _build_lock:
+                sig = _signature(root)
+                with _lock:
+                    cur = _cache.get(root)
+                    if not force and cur and cur["signature"] == sig:
+                        cur["built_at"] = time.time()      # 磁盘没动，续期
+                        return
+                started = time.time()
+                fresh = _build(root, sig)
+                fresh["build_ms"] = int((time.time() - started) * 1000)
+                with _lock:
+                    _cache[root] = fresh
         except Exception:
-            pass                    # 刷新失败就继续用旧的，下次再试
+            pass                    # 重建失败就继续用旧的，下次再试
         finally:
             with _lock:
-                _refresh.pop(root, None)
+                # 只清自己那个：force 顶掉旧 Event 后，旧线程不能把新的删掉
+                if _refresh.get(root) is ev:
+                    _refresh.pop(root, None)
+            ev.set()
 
     threading.Thread(target=work, daemon=True).start()
+    return ev
 
 
-def get_index(root: str, force: bool = False, ttl: float = CACHE_TTL) -> dict:
-    """取这个工作区的关键词索引。"""
+def _empty(root: str) -> dict:
+    """还没建好索引时给出去的占位：形状和真索引一样，词表是空的。
+
+    **不能**写进 _cache —— 一旦落缓存，下次就会被当成「建好了」直接返回，
+    这个工作区的补全就永远是空的。
+    """
+    return {
+        "root": root,
+        "words": {}, "files": 0, "ordered": [], "lowers": [], "top": [],
+        "calls": {}, "acronyms": None, "signature": {},
+        "built_at": 0, "build_ms": 0, "building": True,
+    }
+
+
+def get_index(root: str, force: bool = False, ttl: float = CACHE_TTL,
+              wait: float = 0.0) -> dict:
+    """取这个工作区的关键词索引。**这个函数一次磁盘扫描都不做。**
+
+    扫盘一律交给后台线程（_kick_build），请求线程只读缓存。wait > 0 时才在
+    当前线程里等索引建完（最多等这么多秒），等不到就先返回占位索引 ——
+    调用方照常出结果，只是候选少。
+
+    改之前它会在 cache miss 时同步 _signature + _build，08:38 和 16:41 两次
+    整个服务卡死被看门狗强杀，栈顶都是这条路径（见 .ai/hang-20261119-083825.log）。
+    """
     root = os.path.abspath(root or os.getcwd())
     now = time.time()
 
@@ -501,33 +562,20 @@ def get_index(root: str, force: bool = False, ttl: float = CACHE_TTL) -> dict:
     if idx and not force:
         if now - idx["built_at"] < ttl:
             return idx
-        # 过期：先把旧索引给出去，后台去核（见 _refresh_in_background）
-        _refresh_in_background(root)
+        # 过期：先把旧索引给出去，后台去核（签名没变就只续期）
+        _kick_build(root)
         return idx
 
-    sig = _signature(root)
-
-    with _lock:
-        idx = _cache.get(root)
-        if idx and not force and idx["signature"] == sig:
-            idx["built_at"] = now          # 磁盘没动，续期即可
-            return idx
-
-    with _build_lock:
-        # 等锁的这段时间别的请求可能已经建好了
+    ev = _kick_build(root, force=force)
+    if wait and wait > 0:
+        ev.wait(wait)
         with _lock:
             idx = _cache.get(root)
-            if idx and not force and idx["signature"] == sig:
-                idx["built_at"] = now
-                return idx
-
-        started = time.time()
-        fresh = _build(root, sig)
-        fresh["build_ms"] = int((time.time() - started) * 1000)
-
-        with _lock:
-            _cache[root] = fresh
-        return fresh
+        if idx is not None:
+            return idx
+    with _lock:
+        idx = _cache.get(root)
+    return idx if idx is not None else _empty(root)
 
 
 def _acronym(word: str) -> str:
@@ -615,7 +663,10 @@ def lookup(idx: dict, prefix: str, limit: int = 30,
         「刚好在同一个文件里」就把一个驼峰命中顶到前缀命中前面。
     """
     words = idx["words"]
-    if not words:
+    # 空词表 + 没敲字母 = 真的没东西可给。但**有前缀时不能直接 return**：
+    # 索引还在后台建（首次补全等了 2 秒没建成，见 get_index），这时候连
+    # if / for 这些静态关键字都不给，用户看到的就是「补全彻底坏了」。
+    if not words and not (prefix or "").strip():
         return []
     # 调用点统计（见 _scan_file / _build）。老索引里可能没有这个 key
     # （插件刚升级、索引还是旧的），拿不到就当空 —— 前端会退回按 kind 判。

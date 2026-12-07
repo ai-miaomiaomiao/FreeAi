@@ -6,7 +6,7 @@
     ai "你好"                      新建会话问一句
     ai -s "接着聊"                 复用该工作区的活动会话（-s 不带值）
     ai -s --sid s3 "接着聊"        复用指定会话（只带 id 用 --sid）
-    ai -m debug "这个崩溃怎么回事"    指定智能体（模式）
+    ai -m yolo "这个崩溃怎么回事"     指定智能体（模式）
     ai -w D:\\work\\demo "看看"       指定工作区
     ai --list-sessions / --list-modes
 
@@ -538,7 +538,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ai \"你好\"\n"
             "  ai -s \"接着上面那个问题\"        # 复用活动会话\n"
             "  ai -s --sid s3 \"接着说\"         # 复用指定会话\n"
-            "  ai -m debug \"这段崩溃日志怎么回事\"\n"
+            "  ai -m yolo \"这段崩溃日志怎么回事\"\n"
             "  ai -w D:\\work\\demo \"看下这个工程\"\n"
             "  ai -v -q \"解释这段代码\" > out.md\n"
             "  ai --list-modes / --list-sessions\n\n"
@@ -626,7 +626,7 @@ def main(argv=None) -> int:
             return 2
 
         # 模式先校验：非法 id 会被服务端静默兜回默认（agent_modes.get），
-        # 拼错时用户会以为「指定了 debug 却按 standard 跑」，所以这里拦住。
+        # 拼错时用户会以为「指定了永久却按 standard 跑」，所以这里拦住。
         mode = (args.mode or "").strip()
         if mode:
             ids, names, _default = client.modes()

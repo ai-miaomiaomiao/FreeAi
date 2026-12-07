@@ -39,12 +39,14 @@ ffmpeg 自己的语义（裸 PCM 必须 `-f s16le -ar 8000 -ac 1`、`-ar` 放 `-
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import json
 import os
 import shlex
 import shutil
-import subprocess
+
+from .._shared.proc import NO_WINDOW, run_stoppable
 
 NAME = "ffmpeg_tools"
 DESCRIPTION = "音视频处理（调用工程自带的 ffmpeg，参数原样透传）"
@@ -78,15 +80,48 @@ class _Bad(Exception):
     """参数不合法（直接回给模型，不是内部错误）。"""
 
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "ffmpeg",
+#         "description": (
+#             "调用工程自带的 ffmpeg。`args` 原样透传：把整条命令行去掉 `ffmpeg` "
+#             "本身，按顺序写进去，插件不改写、不加白名单。裸流必须自己给 "
+#             "-f/-ar/-ac 且写在 -i 之前，否则报 Invalid data found。"
+#             "也能转图片格式 / 缩放 / 抽帧。速查见 md/ffmpeg速查.md。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "args": {
+#                     "type": "array",
+#                     "items": {"type": "string"},
+#                     "description": (
+#                         "**必传**。ffmpeg 的参数，按命令行顺序原样给（不含 "
+#                         "`ffmpeg` 本身）。如 "
+#                         "[\"-i\",\"a.wav\",\"-c:a\",\"libopus\",\"b.opus\"]、"
+#                         "[\"-i\",\"in.pcm\",\"-f\",\"s16le\",\"-ar\",\"8000\","
+#                         "\"-ac\",\"1\",\"-af\",\"astats,ebur128\","
+#                         "\"-f\",\"null\",\"-\"]。"
+#                     ),
+#                 },
+#             },
+#             "required": ["args"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "ffmpeg",
         "description": (
-            "调用工程自带的 ffmpeg。`args` 原样透传：把整条命令行去掉 `ffmpeg` "
-            "本身，按顺序写进去，插件不改写、不加白名单。裸流必须自己给 "
-            "-f/-ar/-ac 且写在 -i 之前，否则报 Invalid data found。"
-            "也能转图片格式 / 缩放 / 抽帧。速查见 md/ffmpeg速查.md。"
+            "Call the project's bundled ffmpeg. `args` passes through verbatim: the whole command line "
+            "minus `ffmpeg` itself, in order; the plugin rewrites nothing and applies no whitelist. A raw "
+            "stream must give -f/-ar/-ac itself and they must come before -i, otherwise it reports "
+            "Invalid data found. It also converts image formats / scales / extracts frames. Quick "
+            "reference: md/ffmpeg速查.md."
         ),
         "parameters": {
             "type": "object",
@@ -95,12 +130,12 @@ SCHEMA = {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "**必传**。ffmpeg 的参数，按命令行顺序原样给（不含 "
-                        "`ffmpeg` 本身）。如 "
-                        "[\"-i\",\"a.wav\",\"-c:a\",\"libopus\",\"b.opus\"]、"
+                        "ffmpeg arguments in command-line order, verbatim (without "
+                        "`ffmpeg` itself). E.g. "
+                        "[\"-i\",\"a.wav\",\"-c:a\",\"libopus\",\"b.opus\"], "
                         "[\"-i\",\"in.pcm\",\"-f\",\"s16le\",\"-ar\",\"8000\","
                         "\"-ac\",\"1\",\"-af\",\"astats,ebur128\","
-                        "\"-f\",\"null\",\"-\"]。"
+                        "\"-f\",\"null\",\"-\"]."
                     ),
                 },
             },
@@ -135,7 +170,7 @@ def _runnable(path: str) -> bool:
     """这个文件能不能真的执行（Windows 只看扩展名；POSIX 看可执行位）。"""
     if not path or not os.path.isfile(path):
         return False
-    if os.name == "nt":
+    if _plat.is_win():
         return path.lower().endswith(WIN_EXE)
     return os.access(path, os.X_OK)
 
@@ -234,29 +269,78 @@ def _argv(raw) -> list:
     return out
 
 
-def _exec(cmd, timeout) -> tuple:
+def _exec(cmd, timeout, should_cancel=None) -> tuple:
     """跑一条命令，返回 `(rc, stdout, stderr)`。
 
     `-nostdin` 由调用方加：服务进程的 stdin 不是终端，ffmpeg 等输入会挂住
     直到超时（以前在别的工具上踩过）。
+
+    `should_cancel` 由调用方从 ctx 取：转大文件本来就要几分钟，以前是
+    `subprocess.run` 干等，那几分钟里用户点停止完全没反应，这一轮的
+    `_INFLIGHT` 也不释放（详见 `_shared/proc.py` 的文件头）。
     """
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=timeout,
-                              creationflags=(0x08000000 if os.name == "nt" else 0))
+        proc = run_stoppable(cmd, timeout=timeout, creationflags=NO_WINDOW,
+                             should_cancel=should_cancel)
     except FileNotFoundError:
         raise _Bad("找不到可执行文件：%s" % cmd[0])
-    except subprocess.TimeoutExpired:
-        raise _Bad("命令超过 %s 秒被中止（ffmpeg 的转码参数写错了会一直等输入，"
-                   "先检查 -i / 输出路径）" % timeout)
+    if proc.stopped:
+        raise _Bad("用户点了停止，ffmpeg 已中断。这不是参数错误 —— "
+                   "别改命令重试，需要结果就再跑一次。")
+    if proc.timed_out:
+        # 超时那一刻的 stdout/stderr 往往已经说明了卡在哪一步（读到第几帧、
+        # 哪个流在等），一个字不给的话模型只会原样再跑一次、再等 900 秒。
+        parts = []
+        for label, v in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if not v:
+                continue
+            t = (v.decode("utf-8", "replace")
+                 if isinstance(v, (bytes, bytearray)) else str(v)).strip()
+            if t:
+                parts.append("%s：%s" % (label, _head_tail(t, 1000)))
+        msg = ("命令超过 %s 秒被中止（ffmpeg 的转码参数写错了会一直等输入，"
+               "先检查 -i / 输出路径）" % timeout)
+        if parts:
+            msg += "\n超时前的输出：\n" + "\n".join(parts)
+        raise _Bad(msg)
     out = (proc.stdout or b"").decode("utf-8", "replace")
     err = (proc.stderr or b"").decode("utf-8", "replace")
     return proc.returncode, out, err
 
 
-def _tail(text: str, n: int = ERR_TAIL) -> str:
-    s = str(text or "").strip()
-    return s if len(s) <= n else "…（前略）\n" + s[-n:]
+def _strip_banner(text: str) -> str:
+    """去掉 ffmpeg 每次启动都打的版本横幅。
+
+    横幅 1200+ 字符（`configuration:` 那一行就上千），会先把「开头」额度占满，
+    真正的错误行被挤进省略段 —— 那比原来只给尾部更糟。所以取开头之前先剥它。
+    """
+    lines = text.splitlines()
+    if not lines or not lines[0].lstrip().startswith("ffmpeg version"):
+        return text
+    for i, l in enumerate(lines):
+        if l.lstrip().startswith("configuration:"):
+            rest = lines[i + 1:]
+            # 紧跟的是一组 `  libavutil      60. 8.100 / 60. 8.100` 版本行
+            while rest and rest[0].startswith("  lib"):
+                rest = rest[1:]
+            return "\n".join(rest).strip()
+    return text
+
+
+def _head_tail(text: str, n: int = ERR_TAIL) -> str:
+    """长输出取「开头 + 结尾」，中间省略。
+
+    ffmpeg 的报错**关键行在开头**（`Invalid data found when processing input` /
+    `Unknown encoder 'x'` / `No such file or directory`），尾部只有 `Conversion
+    failed!` 之类的收尾。以前只留尾部，模型看得到"失败了"却看不到"为什么失败"，
+    它唯一能做的就是原样再跑一次 —— 两次之后被重复调用保护拦下。
+    """
+    s = _strip_banner(str(text or "")).strip()
+    if len(s) <= n:
+        return s
+    head = n * 3 // 8                     # 4000 → 1500
+    tail = n - head                       # 4000 → 2500
+    return "%s\n…（中间略 %d 字符）…\n%s" % (s[:head], len(s) - n, s[-tail:])
 
 
 def _rc(code) -> str:
@@ -279,21 +363,25 @@ def _rc(code) -> str:
 # ---------------------------------------------------------------------------
 
 def run(args: dict, ctx: dict) -> dict:
-    """工具入口。`ctx` 不再用来判路径范围（见文件头的边界一节），只为签名统一。"""
+    """工具入口。
+
+    `ctx` 只取一件事：`should_cancel`（用户点停止时转码要能立刻断）。
+    路径范围不归它管 —— 见文件头「边界」一节的取舍。
+    """
     args = args or {}
     try:
         argv = _argv(args.get("args"))
         cfg = resolve_bin("ffmpeg", _cfg("ffmpeg_path"), _cfg("ffmpeg_dir"))
         cmd = [cfg["bin"], "-nostdin"] + argv
-        rc, out, err = _exec(cmd, DEF_TIMEOUT)
+        rc, out, err = _exec(cmd, DEF_TIMEOUT, ctx.get("should_cancel"))
         ok = (rc == 0)
         lines = ["工具：%s（来自 %s）" % (cfg["bin"], cfg["source"]),
                  "命令：%s" % " ".join(cmd),
                  "退出码：%s" % _rc(rc)]
         if (out or "").strip():
-            lines += ["", "stdout：", _tail(out)]
+            lines += ["", "stdout：", _head_tail(out)]
         if (err or "").strip():
-            lines += ["", "stderr（尾部）：", _tail(err)]
+            lines += ["", "stderr（开头 + 结尾）：", _head_tail(err)]
         if not ok and not (err or "").strip():
             lines.append("提示：ffmpeg 没输出就失败了，多半是参数顺序不对 —— "
                          "输入侧的 -f / -ar / -ac 必须写在 -i 之前。")

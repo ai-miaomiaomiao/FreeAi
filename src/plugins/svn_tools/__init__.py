@@ -12,6 +12,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import os
 import re
@@ -19,6 +20,9 @@ import subprocess
 import threading
 import time
 
+from .._shared import snap as _snapmod   # 只借它的淘汰策略，按工作区保活
+from .._shared import tri
+from .._shared import wspath     # 相对路径的基准是工作区根，不是进程 cwd
 from . import _svn                # SVN 纯逻辑层
 
 NAME = "svn_tools"
@@ -47,17 +51,76 @@ VIEWS = [
 # 前端资源（放 svn_tools/web/ 下）
 WEB = {"js": ["svn.js"]}
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "svn",
+#         "description": (
+#             "执行 SVN 操作。"
+#             "status 看本地改动（含未纳入版本的、属性变更）；diff 看具体差异；"
+#             "info 看工作副本对应的远程地址；log 看提交历史；cat 看某版本的原始内容；"
+#             "add 纳入新文件；revert 撤销本地改动；commit 提交；"
+#             "update 更新；ignore 写 svn:ignore；cleanup 清理（解锁/断事务）；"
+#             "delete 从版本控制删除（可保留本地文件）。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["status", "diff", "info", "log", "cat", "add",
+#                              "revert", "commit", "update", "switch", "ignore",
+#                              "cleanup", "delete", "expand",
+#                              "clean_scan", "clean_remove", "revert_all"],
+#                     "description": "要做的操作",
+#                 },
+#                 "to": {
+#                     "type": "string",
+#                     "description": "switch 的目标 URL（支持 ^/branches/xxx 这种"
+#                                    "仓库内相对写法）；其它 action 忽略",
+#                 },
+#                 "path": {"type": "string",
+#                          "description": "目标路径，默认当前工作区"},
+#                 "targets": {
+#                     "type": "array", "items": {"type": "string"},
+#                     "description": "add/revert/commit/update/delete 针对的具体路径，"
+#                                    "不填则整个 path",
+#                 },
+#                 "message": {"type": "string", "description": "commit 的提交说明"},
+#                 "allow_empty_message": {
+#                     "type": "boolean",
+#                     "description": "commit 允许空提交说明（默认不允许；开了会加 --force-log）",
+#                 },
+#                 "name": {"type": "string",
+#                          "description": "ignore 要忽略的名字（不是完整路径）"},
+#                 "detach": {"type": "boolean",
+#                            "description": "ignore 时顺便把它从版本控制里摘掉"
+#                                           "（已经纳入版本的光加忽略没用）"},
+#                 "keep_local": {"type": "boolean",
+#                                "description": "delete 时保留本地文件，只摘除版本控制"},
+#                 "limit": {"type": "integer", "description": "log 取几条，默认 10"},
+#                 "include_ignored": {"type": "boolean",
+#                                     "description": "status 是否包含被忽略的文件"},
+#                 "hide_unversioned": {"type": "boolean",
+#                                      "description": "status 不显示未纳入版本的文件"},
+#                 "exclude_dirs": {
+#                     "type": "array", "items": {"type": "string"},
+#                     "description": "探测工作副本 / 展开目录时跳过这些目录名"
+#                                    "（如 build、node_modules）",
+#                 },
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "svn",
         "description": (
-            "执行 SVN 操作。"
-            "status 看本地改动（含未纳入版本的、属性变更）；diff 看具体差异；"
-            "info 看工作副本对应的远程地址；log 看提交历史；cat 看某版本的原始内容；"
-            "add 纳入新文件；revert 撤销本地改动；commit 提交；"
-            "update 更新；ignore 写 svn:ignore；cleanup 清理（解锁/断事务）；"
-            "delete 从版本控制删除（可保留本地文件）。"
+            "Run SVN operations. The action param says what each one does — status includes unversioned files and property changes."
         ),
         "parameters": {
             "type": "object",
@@ -68,44 +131,44 @@ SCHEMA = {
                              "revert", "commit", "update", "switch", "ignore",
                              "cleanup", "delete", "expand",
                              "clean_scan", "clean_remove", "revert_all"],
-                    "description": "要做的操作",
+                    "description": "status = status incl. unversioned; diff = uncommitted diff; info / log / cat = read; add = schedule for add; revert = undo local changes; revert_all = undo everything; commit / update / switch = server ops; ignore = set svn:ignore; cleanup = clear the lock; delete = remove a path; expand = expand external keywords; clean_scan / clean_remove = list / delete unversioned files.",
                 },
                 "to": {
                     "type": "string",
-                    "description": "switch 的目标 URL（支持 ^/branches/xxx 这种"
-                                   "仓库内相对写法）；其它 action 忽略",
+                    "description": "switch target URL (supports repo-relative forms like ^/branches/xxx); "
+                                   "ignored by other actions",
                 },
                 "path": {"type": "string",
-                         "description": "目标路径，默认当前工作区"},
+                         "description": "Target path, default the current workspace"},
                 "targets": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "add/revert/commit/update/delete 针对的具体路径，"
-                                   "不填则整个 path",
+                    "description": "Specific paths for add/revert/commit/update/delete; **pass an empty array** = the whole path",
                 },
-                "message": {"type": "string", "description": "commit 的提交说明"},
+                "message": {"type": "string", "description": "Commit message for commit"},
                 "allow_empty_message": {
                     "type": "boolean",
-                    "description": "commit 允许空提交说明（默认不允许；开了会加 --force-log）",
+                    "description": "commit: allow an empty message (not allowed by default; enabling adds "
+                                   "--force-log)",
                 },
                 "name": {"type": "string",
-                         "description": "ignore 要忽略的名字（不是完整路径）"},
+                         "description": "ignore: the name to ignore (not a full path)"},
                 "detach": {"type": "boolean",
-                           "description": "ignore 时顺便把它从版本控制里摘掉"
-                                          "（已经纳入版本的光加忽略没用）"},
+                           "description": "ignore also removes it from version control (ignoring an "
+                                          "already versioned file does nothing)"},
                 "keep_local": {"type": "boolean",
-                               "description": "delete 时保留本地文件，只摘除版本控制"},
-                "limit": {"type": "integer", "description": "log 取几条，默认 10"},
-                "include_ignored": {"type": "boolean",
-                                    "description": "status 是否包含被忽略的文件"},
+                               "description": "delete: keep the local file, only drop version control"},
+                "limit": {"type": "integer", "description": "log: how many entries, default 10"},
+                "include_ignored": {"type": "string",
+                                    "description": "status/clean: \"\" = the action's default (status off, clean on), \"true\" / \"false\" override it"},
                 "hide_unversioned": {"type": "boolean",
-                                     "description": "status 不显示未纳入版本的文件"},
+                                     "description": "status: hide unversioned files"},
                 "exclude_dirs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "探测工作副本 / 展开目录时跳过这些目录名"
-                                   "（如 build、node_modules）",
+                    "description": "Directory names to skip when probing working copies / expanding "
+                                   "directories (e.g. build, node_modules)",
                 },
             },
-            "required": ["action"],
+            "required": ["action", "to", "path", "targets", "message", "allow_empty_message", "name", "detach", "keep_local", "limit", "include_ignored", "hide_unversioned", "exclude_dirs"],
         },
     },
 }
@@ -152,6 +215,10 @@ EXPOSE = {
     "clean_remove": "给界面用：删除未纳入版本 / 已忽略的条目（默认进回收站）。"
                     "入参 {paths, recycle}，paths 会与重新扫描的结果取交集",
     "revert_all": "给界面用：撤销全部仓库的本地改动（需 all_workspaces=true 确认）",
+    # 同上：`dirty` 只注册了动作（`_ACTIONS`）没进 EXPOSE，界面每 2.5 秒
+    # 打一次 `/api/plugin/svn_tools/dirty` 全被路由判成「没有暴露函数」→ 400。
+    "dirty": "给界面用：AI 刚改过的路径（短轮询取增量）。入参 {cursor}，"
+             "返回 {cursor, paths}",
 }
 
 TIMEOUT = 120
@@ -164,13 +231,16 @@ MAX_DIFF_LINES = 6000
 
 #: 「副本里的副本」往下探几层。
 #
-#: 这个**只在第一次探测时付代价**：探测结果持久化在
-#: `<工作区>/.ai/temp/svn_tools/working_copies.json`，之后刷新直接读文件，
-#: 用户点「重新扫描工作副本」才重探。所以这里可以放心设深（6 层在 gu 那种
-#: 56 副本 + AOSP 大树上要 ~5 秒，但一辈子只跑一次）。
+#: 探测结果持久化在 `<工作区>/.ai/temp/svn_tools/working_copies.json`，之后刷新
+#: 直接读文件。**但别按「一辈子只跑一次」来定这个值** —— 清单被覆盖（子路径查询、
+#: 手动重扫、工作区新增副本）后就要整棵重探，那时的代价用户直接看见：切工作区
+#: 转十几秒。实测 `D:\workspace\demo`（55~57 个副本）：
+#:   0 层 0.01s　1 层 0.02s　2 层 0.06s　6 层 **6.75s**
+#: 多探 4 层只多找到 1 个嵌套副本，不值得。
 #:
-#: 关掉（0）的话，嵌套工作副本里的改动在面板 / 更新 / 清理里全都看不见。
-NESTED_DEPTH = 6
+#: 更深的嵌套副本由 `_status_compute` 的 `nested_wc_roots` 在遇到时补探兜底，
+#: 这里不追。关掉（0）的话，嵌套工作副本里的改动在面板 / 更新 / 清理里全都看不见。
+NESTED_DEPTH = 2
 
 #: 持久化缓存文件名（放 `<工作区>/.ai/temp/svn_tools/` 下）
 _WC_CACHE_NAME = "working_copies.json"
@@ -186,9 +256,26 @@ def _wc_cache_file(target: str, ctx: dict) -> str:
     `target` 是请求里的 path，而 AOSP 这种"一个目录挂几十个独立副本"的布局下，
     右键 / 局部刷新带的经常是**子副本根**（gu/500_LinkCommon、gu/202_AudioService）。
     于是每个模块里都冒出一个 `.ai/temp/svn_tools/`，看着像到处放毒。
+
+    **子路径查询不落盘**：这份清单的语义是「这个工作区有哪些副本」，而
+    `_svn.find_working_copies` 的持久化 key 里带着 target（`d3|n6|目录|排除`）。
+    所以拿子路径查一次 status，就会把工作区根那份覆盖成「key=子路径、roots=[]」，
+    下次切回工作区根 key 对不上 → 整棵重扫 → 用户看到的「切工作区转十几秒」。
+    证据：`jv/.ai/temp/svn_tools/working_copies.json` 里躺过
+    `key='d3|n6|d:/workspace/jv/.../bluetooth/devicestatus.java'`、`roots=[]`。
+    子路径的清单交回进程内 `_WC_CACHE` 管，够用且不会互相污染。
     """
     ai = str((ctx or {}).get("ai_dir") or "").strip()
+    # 远程工作区不落盘：副本清单在**那台机器**上，本机写一份只会让两边对不上
+    # （而且 `ai_dir` 是 ssh:// 时 `os.makedirs` 本来也失败）。
+    if _svn.is_remote(target) or _svn.is_remote(ai):
+        return ""
     if not ai:
+        return ""
+    # 只有「查的就是工作区根」才读写那份持久清单
+    root = os.path.dirname(ai.rstrip("/\\"))
+    if target and os.path.normcase(os.path.normpath(target)) != \
+            os.path.normcase(os.path.normpath(root)):
         return ""
     d = os.path.join(ai, "temp", "svn_tools")
     try:
@@ -213,16 +300,24 @@ def _svn_exe() -> str:
     统一从这里取，别各写各的。
     """
     found = _svn.resolve_svn(os.environ.get("SVN_PATH") or "")
-    return found or ("svn.exe" if os.name == "nt" else "svn")
+    return found or _plat.exe("svn")
 
 
 def _run_svn(args: list, cwd: str, timeout: int = TIMEOUT) -> tuple:
-    """跑一条 svn 命令，返回 (ok, stdout, stderr)。"""
+    """跑一条 svn 命令，返回 (ok, stdout, stderr)。
+
+    `cwd` 是 `ssh://…` 时整条命令发到**那台机器**上跑（`args` 里的 ssh:// 参数
+    由 `_svn` 翻成远程本机路径）。以前这里一律 `subprocess.run`，远程工作区下
+    等于拿本机 svn 去处理另一台机器上的路径 —— 界面上就是"扫的是本机副本"。
+    """
+    if _svn.is_remote(cwd):
+        r = _svn.run_svn("svn", args, cwd=cwd, timeout=timeout)
+        err = r.get("stderr") or r.get("error") or ""
+        return r.get("code") == 0, r.get("stdout") or "", err
     try:
         p = subprocess.run([_svn_exe(), *args], cwd=cwd, capture_output=True,
                            timeout=timeout,
-                           creationflags=(subprocess.CREATE_NO_WINDOW
-                                          if os.name == "nt" else 0))
+                           creationflags=(_plat.no_window()))
     except FileNotFoundError:
         return False, "", ("找不到 svn 命令（已试 PATH、TortoiseSVN / SlikSvn "
                            "的默认安装目录）；可用环境变量 SVN_PATH 指定完整路径")
@@ -247,10 +342,31 @@ def _cleanup_tmp(path: str) -> None:
     """删掉 `--targets` 用的临时文件（异常路径上也要删）。"""
     if not path:
         return
+    if _svn.is_remote(path):
+        # 远程那份临时文件写在**那台机器**上（见 `_svn._remote_append_targets`）
+        _svn.remove_remote(path)
+        return
     try:
         os.remove(path)
     except OSError:
         pass
+
+
+def _cwd_of(p: str) -> str:
+    """给 svn 用的 cwd：目录就是自己，文件就是父目录。
+
+    **远程（`ssh://`）必须走这个函数** —— `os.path.isdir` / `os.path.dirname`
+    会把 ssh:// 当普通相对路径来切（`ssh://u@h/D:/ws` → `ssh://u@h/D:`），
+    拼错的路径交给 svn 只能换回一句「不在工作副本里」。远程 svn 的目标都是
+    绝对路径，cwd 只影响相对参数，原样返回最稳。
+    """
+    p = str(p or "")
+    if _svn.is_remote(p):
+        return p
+    try:
+        return p if os.path.isdir(p) else os.path.dirname(p)
+    except OSError:
+        return os.path.dirname(p) or "."
 
 
 def _target(args: dict, ctx: dict) -> str:
@@ -262,7 +378,7 @@ def _target(args: dict, ctx: dict) -> str:
     """
     p = str(args.get("path") or "").strip()
     if p:
-        return os.path.abspath(os.path.expanduser(p))
+        return wspath.abs_path(p, args, ctx)
     for src in (args.get("workspace"), (ctx or {}).get("workspace")):
         ws = str(src or "").strip()
         if ws:
@@ -345,7 +461,7 @@ def _snap_key(target: str, args: dict, ctx: dict) -> str:
         str((ctx or {}).get("ai_dir") or ""),
         _svn.lower(os.path.normpath(target)),
         "1" if args.get("hide_unversioned") else "0",
-        "1" if args.get("include_ignored") else "0",
+        "1" if tri(args.get("include_ignored"), False) else "0",
         exk,
     ])
 
@@ -353,10 +469,11 @@ def _snap_key(target: str, args: dict, ctx: dict) -> str:
 def _snap_put(key: str, result: dict, ms: float, error: str = "") -> None:
     with _SNAP_LOCK:
         # 条目上限：一个会话里换工作区 / 改显示选项会攒出不少 key，
-        # 每个又快照一棵树。超过就摘最旧的，避免常驻内存一直涨。
+        # 每个又快照一棵树。超过就摘 —— 但**按工作区分桶摘**（`snap.evict_key`）：
+        # 一律摘全局最旧的话，切走的那个工作区会被新工作区挤掉，切回来又是一次
+        # 同步重扫（57 个副本 2.4 秒），这正是"来回切很慢"的来源。
         if len(_SNAP) >= 24 and key not in _SNAP:
-            oldest = min(_SNAP.items(), key=lambda kv: kv[1].get("at") or 0)[0]
-            _SNAP.pop(oldest, None)
+            _snapmod.evict_key(_SNAP)
         _SNAP[key] = {"at": time.time(), "ms": ms,
                       "result": result, "error": error}
 
@@ -467,9 +584,20 @@ def _status_compute(args: dict, ctx: dict) -> dict:
             roots.append(w)
 
     if not roots:
+        where = ("远程工作区 %s" % target) if _svn.is_remote(target) else target
+        if _svn.is_remote(target):
+            # 连不上 / 那台机器上没有 svn 时，上面两句探测同样"什么都没找到" ——
+            # 和"真的没有副本"在文字上一模一样，必须单独说清楚，别让人去 checkout。
+            probe = _svn.run_svn("svn", ["--version", "--quiet"], cwd=target,
+                                 timeout=30)
+            if (probe.get("code") or 0) != 0:
+                return {"ok": False, "summary": "远程 svn 不可用",
+                        "content": "在远程工作区 %s 上跑不了 svn：\n%s"
+                                   % (target, (probe.get("stderr")
+                                               or probe.get("error") or "").strip()[:800])}
         return {"ok": False, "summary": "这里不是 SVN 工作副本",
                 "content": "%s 及其上下都没有 .svn 目录。\n先 svn checkout，"
-                           "或者换一个路径。" % target}
+                           "或者换一个路径。" % where}
 
     # ③ 扫描范围。
     #
@@ -504,8 +632,12 @@ def _status_compute(args: dict, ctx: dict) -> dict:
         if up_root:
             r = _svn.status(exe, [up_root], timeout=180)
         if r["code"] != 0:
-            return {"ok": False, "summary": "svn status 失败",
-                    "content": (r.get("stderr") or r.get("stdout") or "").strip()[:2000]}
+            where = ("远程 svn status 失败" if _svn.is_remote(target)
+                     else "svn status 失败")
+            return {"ok": False, "summary": where,
+                    "content": ((r.get("stderr") or r.get("stdout")
+                                 or r.get("error") or "").strip()[:2000]
+                                or "目标：%s" % target)}
 
     # ③′ 补探：清单里漏掉的嵌套副本。
     #
@@ -536,7 +668,7 @@ def _status_compute(args: dict, ctx: dict) -> dict:
     ents = _svn.normalize_entries(
         r["entries"], roots,
         show_unversioned=not args.get("hide_unversioned"),
-        show_ignored=bool(args.get("include_ignored")))
+        show_ignored=tri(args.get("include_ignored"), False))
 
     # 结果可能**不全**，而"不全"和"干净"在文字上几乎一样 —— 必须点名。
     # 两处来源：①并发分组里有一组 svn 挂了（条目少一片）；②副本清单是缓存，
@@ -684,12 +816,33 @@ def do_warm(args: dict, ctx: dict) -> dict:
             "data": {"started": bool(started)}}
 
 
+def do_dirty(args: dict, ctx: dict) -> dict:
+    """界面专用：AI 刚改过哪些文件（给短轮询取增量）。
+
+    不进 SCHEMA：模型没有「过两秒再来问」的语义，给它这个动作只会浪费一轮。
+    前端拿到路径后走 `maybeRefreshSvn(false, path)` —— 只重扫那棵子树；
+    路径是 `agent_fsdirty.ANY` 时（跑命令 / 跑脚本，落点看不出来）退回全量。
+    """
+    try:
+        import agent_fsdirty
+    except Exception:                      # noqa: BLE001
+        return {"ok": True, "summary": "脏表不可用", "content": "",
+                "data": {"cursor": 0, "paths": []}}
+    try:
+        cur = int((args or {}).get("cursor") or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    cur, paths = agent_fsdirty.since(cur)
+    return {"ok": True, "summary": "%d 个路径" % len(paths), "content": "",
+            "data": {"cursor": cur, "paths": paths}}
+
+
 # ---------------------------------------------------------------------------
 # diff / info / log / cat
 # ---------------------------------------------------------------------------
 def do_diff(args: dict, ctx: dict) -> dict:
     target = _target(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
+    cwd = _cwd_of(target)
     ok, out, err = _run_svn(["diff", target], cwd)
     if not out.strip():
         return {"ok": True, "summary": "没有差异",
@@ -704,6 +857,35 @@ def do_diff(args: dict, ctx: dict) -> dict:
     }
 
 
+def _wc_roots_of(target: str, args: dict, ctx: dict) -> list:
+    """`target` 下面挂着哪些独立工作副本（只找一层深，够定位就行）。"""
+    return [w["root"] for w in _svn.find_working_copies(
+        [target], depth=3, exclude_dirs=args.get("exclude_dirs"),
+        cache_file=_wc_cache_file(target, ctx))]
+
+
+def _not_a_wc_hint(target: str, args: dict, ctx: dict) -> dict:
+    """「这个路径自己不是工作副本」时的说明 —— 换掉 svn 那句 E155007。
+
+    jv / gu 这种布局（工作区根 + 一层几十个各自 checkout 的模块）下，`svn log`
+    / `svn info` 打在工作区根上只会回 `E155007: ... is not a working copy`。
+    原样丢给用户，看起来就像"插件坏了"；其实是指错了层级。
+    """
+    where = ("远程工作区 %s" % target) if _svn.is_remote(target) else target
+    roots = _wc_roots_of(target, args, ctx)
+    if not roots:
+        return {"ok": False, "summary": "这里不是 SVN 工作副本",
+                "content": "%s 及其下层都没有 .svn 目录。" % where}
+    shown = roots[:8]
+    more = "" if len(roots) <= len(shown) else "\n  … 共 %d 个" % len(roots)
+    return {"ok": False,
+            "summary": "%s 不是工作副本（下层有 %d 个）" % (target, len(roots)),
+            "content": ("%s 自己不是工作副本，但它下面挂着 %d 个各自 checkout 的"
+                        "副本（jv / gu 这类布局）。\n请指定其中一个（或里面的文件）"
+                        "再试：\n  %s%s"
+                        % (where, len(roots), "\n  ".join(shown), more))}
+
+
 def do_info(args: dict, ctx: dict) -> dict:
     r"""工作副本信息：URL / 仓库根 / 相对路径 / 版本号。
 
@@ -712,9 +894,11 @@ def do_info(args: dict, ctx: dict) -> dict:
     （每个工作副本各指一个 URL，所以必须单独问，不能从某个副本推全局）。
     """
     target = _target(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
+    cwd = _cwd_of(target)
     ok, out, err = _run_svn(["info", "--xml", target], cwd)
     if not ok:
+        if re.search(r"E155007|is not a working copy", (err or "") + (out or ""), re.I):
+            return _not_a_wc_hint(target, args, ctx)
         return {"ok": False, "summary": "svn info 失败",
                 "content": (err or out).strip()[:2000]}
 
@@ -737,13 +921,15 @@ def do_info(args: dict, ctx: dict) -> dict:
 
 def do_log(args: dict, ctx: dict) -> dict:
     target = _target(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
+    cwd = _cwd_of(target)
     try:
         n = max(1, min(int(args.get("limit") or 10), 100))
     except (TypeError, ValueError):
         n = 10
     ok, out, err = _run_svn(["log", "-l", str(n), target], cwd)
     if not ok:
+        if re.search(r"E155007|is not a working copy", (err or "") + (out or ""), re.I):
+            return _not_a_wc_hint(target, args, ctx)
         return {"ok": False, "summary": "svn log 失败", "content": err.strip() or out}
     return {"ok": True, "summary": f"最近 {n} 条提交",
             "content": out.strip()[:MAX_TEXT], "data": {"log": out.strip()}}
@@ -757,7 +943,7 @@ def do_cat(args: dict, ctx: dict) -> dict:
     把它当错误抛出去，界面反而要多写一段例外逻辑。
     """
     target = _target(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
+    cwd = _cwd_of(target)
     ok, out, err = _run_svn(["cat", target], cwd)
     if not ok:
         text = (err + out).strip()
@@ -781,8 +967,8 @@ def do_expand(args: dict, ctx: dict) -> dict:
 
     `hidden` 必须回给界面 —— 静默截断会让人以为目录是空的。
     """
-    path = os.path.abspath(str(args.get("path") or ""))
-    if not path or not os.path.isdir(path):
+    path = wspath.abs_path(args.get("path"), args, ctx)
+    if not path or not _svn.is_dir(path):
         return {"ok": False, "summary": "目录不存在", "content": path}
     try:
         limit = max(1, min(int(args.get("limit") or 200), 2000))
@@ -811,7 +997,7 @@ def do_expand(args: dict, ctx: dict) -> dict:
 def _targets(args: dict, ctx: dict) -> list:
     ts = args.get("targets")
     if isinstance(ts, list) and ts:
-        return [os.path.abspath(os.path.expanduser(str(t))) for t in ts]
+        return [wspath.abs_path(t, args, ctx) for t in ts]
     return [_target(args, ctx)]
 
 
@@ -829,8 +1015,8 @@ def do_add(args: dict, ctx: dict) -> dict:
     以前一律 `--parents`，于是"add 一个目录"在带 ignore 规则的仓库里会少东西。
     """
     items = _targets(args, ctx)
-    cwd = items[0] if os.path.isdir(items[0]) else os.path.dirname(items[0])
-    dirs = [p for p in items if os.path.isdir(p)]
+    cwd = _cwd_of(items[0])
+    dirs = [p for p in items if _svn.is_dir(p)]
     files = [p for p in items if p not in dirs]
 
     ok_all = True
@@ -876,7 +1062,7 @@ def _svn_lines_with(text: str, keys: tuple) -> list:
 
 def do_revert(args: dict, ctx: dict) -> dict:
     items = _targets(args, ctx)
-    cwd = items[0] if os.path.isdir(items[0]) else os.path.dirname(items[0])
+    cwd = _cwd_of(items[0])
     ok, out, err = _run_svn(["revert", "-R", *items], cwd)
     if not ok:
         return {"ok": False, "summary": "svn revert 失败", "content": (err or out).strip()}
@@ -967,9 +1153,9 @@ def plan_commit(items: list) -> dict:
     #    子树点「提交」会得到一个空的 add 列表 —— 提交"成功"，实际一个文件
     #    都没进去。这是用户报的那个现象的另一半。
     for r in roots:
-        if not os.path.exists(r):
+        if not _svn.is_remote(r) and not os.path.exists(r):
             continue
-        cwd_r = r if os.path.isdir(r) else os.path.dirname(r)
+        cwd_r = _cwd_of(r)
         ok_r, _, _ = _run_svn(["info", r], cwd_r)
         if not ok_r:
             add.append(r)
@@ -1025,7 +1211,7 @@ def do_commit(args: dict, ctx: dict) -> dict:
                            "（界面里把「提交说明必填」关掉可以空着提交）"}
 
     items = _targets(args, ctx)
-    cwd = items[0] if os.path.isdir(items[0]) else os.path.dirname(items[0])
+    cwd = _cwd_of(items[0])
 
     # 提交前先把它会落到哪个远端说清楚（原插件的做法）。
     # 跟 do_info 走同一套解析（--xml + parse_info_xml），别再各自爬文本。
@@ -1056,7 +1242,7 @@ def do_commit(args: dict, ctx: dict) -> dict:
         # 逐条跑在"刚拉进一个模块"时是几百个进程；而且没走 --targets，
         # 路径一多就顶爆 Windows 的命令行上限。
         adds = plan.get("add") or []
-        add_dirs = [p for p in adds if os.path.isdir(p)]
+        add_dirs = [p for p in adds if _svn.is_dir(p)]
         add_files = [p for p in adds if p not in add_dirs]
         # 目录要多带 `--parents`（与 `do_add` 同口径）：未纳管的子树
         # （比如 `audio-ai/src`）若只给 `--force`，svn 直接报
@@ -1163,7 +1349,7 @@ def do_commit(args: dict, ctx: dict) -> dict:
 DIFF_FULL_CONTEXT = "999999"
 
 
-def _diff_args(target: str) -> list:
+def _diff_args(target: str, ignore_eol: bool = False) -> list:
     r"""`svn diff` 的参数：单文件给全文上下文，目录仍用默认。
 
     **`diff_text`（渲染界面）和 `revert_hunk`（按序号还原某一块）必须共用这一份**：
@@ -1175,9 +1361,17 @@ def _diff_args(target: str) -> list:
 
     `--internal-diff` 是防御性的：用户 svn 配置里若挂了外部 diff 工具，
     它多半不认 `-U`，参数会被静默吞掉，结果又退回 3 行上下文。
+
+    `ignore_eol` 走 diff 的 `-x` 扩展（等价 `svn diff -x --ignore-eol-style`）：
+    纯行尾差异（LF↔CRLF）的块直接不出现 —— 整篇换行符被换过时，界面看上去
+    就是「没有差异」，比自己在前端折叠要诚实（不做假块，也不改块序号）。
+    也正因为忽略会改变块的切法，调用方必须把它原样传下去。
     """
-    if os.path.isfile(target):
-        return ["diff", "--internal-diff", "-x", "-U " + DIFF_FULL_CONTEXT, target]
+    ext = "-U " + DIFF_FULL_CONTEXT
+    if ignore_eol:
+        ext += " --ignore-eol-style"
+    if _svn.is_remote(target) or os.path.isfile(target):
+        return ["diff", "--internal-diff", "-x", ext, target]
     return ["diff", target]
 
 
@@ -1205,8 +1399,22 @@ def _parse_unified(out: str, fallback_file: str = "") -> list:
             if cur is not None:
                 cur["binary"] = True
             continue
-        if line.startswith("===") or line.startswith("---") or line.startswith("+++") \
-                or line.startswith("\\ No newline"):
+        if line.startswith("\\ No newline"):
+            # 这行本身要丢掉，但**它挨着哪一侧**是有信息量的：跟在 `-` 后面说明
+            # 仓库版本末尾没有换行，跟在 `+` 后面说明本地版本没有。
+            #
+            # 为什么必须记下来：还原时若只看「当前文件末尾有没有换行」，用户往一个
+            # 无末尾换行的文件尾部追加内容之后，当前文件就变成有换行了，这条信息
+            # 被盖掉，还原出来会多一个 \n —— 文件于是永远回不到仓库版本，
+            # status 一直是 M，用户点几次都没用（实测就这么卡住过）。
+            if hunk is not None and hunk["lines"]:
+                last = hunk["lines"][-1]["t"]
+                if last == "-":
+                    hunk["delNoEol"] = True
+                elif last == "+":
+                    hunk["addNoEol"] = True
+            continue
+        if line.startswith("===") or line.startswith("---") or line.startswith("+++"):
             continue
         if line.startswith("@@"):
             hunk = {"header": line.strip(), "lines": []}
@@ -1310,23 +1518,22 @@ def _hunk_blocks(hunk: dict) -> list:
 def _read_text_file(path: str) -> tuple:
     """读文件并猜编码（UTF-8 优先，退回 GBK）。返回 (文本, 编码)。
 
-    BOM 单独判：不能无脑先试 `utf-8-sig` 再拿同一个编码写回去 —— 没有 BOM 的
-    文件也会被 `utf-8-sig` 编码出一颗 BOM 来，等于给文件平白加了三个字节。
+    远程（`ssh://`）走 `_svn.remote_read_text`：本机的 `open()` 只会得到一个
+    「No such file」—— 文件根本不在这一台机器上。猜编码的规则两边共用
+    `_svn.decode_bytes`，别在这里再抄一份。
     """
+    if _svn.is_remote(path):
+        return _svn.remote_read_text(path)
     with open(path, "rb") as f:
         raw = f.read()
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig"), "utf-8-sig"
-    for enc in ("utf-8", "gbk"):
-        try:
-            return raw.decode(enc), enc
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace"), "utf-8"
+    return _svn.decode_bytes(raw)
 
 
 def _write_text_file(path: str, text: str, enc: str) -> None:
     """先写同目录临时文件再替换，别让写到一半的失败把原文件毁了。"""
+    if _svn.is_remote(path):
+        _svn.remote_write_bytes(path, text.encode(enc))
+        return
     tmp = path + ".svnrevert.tmp"
     with open(tmp, "wb") as f:
         f.write(text.encode(enc))
@@ -1343,8 +1550,8 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
     写入前会核对那几行确实还是 diff 里的样子；对不上就报「文件已变化」，
     绝不盲写。这样即使用户在打开对比后又用编辑器改了文件，也不会改错行。
     """
-    path = os.path.abspath(str(args.get("path") or ""))
-    if not os.path.isfile(path):
+    path = wspath.abs_path(args.get("path"), args, ctx)
+    if not _svn.is_remote(path) and not os.path.isfile(path):
         return {"ok": False, "summary": "文件不存在", "content": path}
 
     try:
@@ -1353,8 +1560,10 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
     except (TypeError, ValueError):
         return {"ok": False, "summary": "参数不对", "content": "hunk / block 要是整数"}
 
-    cwd = os.path.dirname(path) or "."
-    ok, out, err = _run_svn(_diff_args(path), cwd)
+    cwd = _cwd_of(path)
+    # 参数必须和渲染这次 diff 时一模一样（含 ignore_eol）：忽略行尾差异会改变
+    # 块的切法，前端报的「第几个 hunk 第几块」是照那份切法数的，不对齐就还原到别处。
+    ok, out, err = _run_svn(_diff_args(path, bool(args.get("ignore_eol"))), cwd)
     if not ok:
         return {"ok": False, "summary": "diff 失败",
                 "content": (err or out).strip()[:2000]}
@@ -1390,6 +1599,9 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
     lines = text.splitlines(keepends=True)
     # 文件末尾没有换行时，插到末尾的那一行也别硬加
     no_trailing_eol = bool(text) and not text.endswith(("\n", "\r"))
+    # 仓库版本这一块末尾有没有换行，只能靠 diff 的 `\ No newline` 标记知道；
+    # 光看当前文件不够 —— 用户追加过内容之后当前文件就有末尾换行了。
+    del_no_eol = bool(hunks[hi].get("delNoEol"))
 
     # 一块里可能有好几段（中间隔着几行未改动内容），各段在本地并不连续，
     # 所以逐段替换；从后往前做，前面的段改完不会让后面的行号漂移。
@@ -1411,7 +1623,8 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
     # 全部核对通过才动文件：绝不写一半报错，那样文件就停在半还原的状态。
     for idx, seg in plans:
         new_lines = [d + eol for d in seg["del"]]
-        if no_trailing_eol and new_lines and idx + len(seg["add"]) >= len(lines):
+        if (no_trailing_eol or del_no_eol) and new_lines \
+                and idx + len(seg["add"]) >= len(lines):
             new_lines[-1] = seg["del"][-1]          # 保持"最后一行没有换行"
         lines[idx:idx + len(seg["add"])] = new_lines
 
@@ -1433,8 +1646,9 @@ def do_diff_text(args: dict, ctx: dict) -> dict:
     每行带 `type`（`+` / `-` / ` `）—— 前端直接按 type 上色，不用再解析一遍。
     """
     target = _target(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
-    ok, out, err = _run_svn(_diff_args(target), cwd)
+    cwd = _cwd_of(target)
+    ignore_eol = bool(args.get("ignore_eol"))
+    ok, out, err = _run_svn(_diff_args(target, ignore_eol), cwd)
     if not ok:
         return {"ok": False, "summary": "diff 失败",
                 "content": (err or out).strip()[:2000]}
@@ -1478,6 +1692,9 @@ def do_diff_text(args: dict, ctx: dict) -> dict:
         head = "%d 个文件，+%d / -%d" % (len(files), added, removed)
     if truncated:
         head += "（改动过大，只显示前 %d 行）" % MAX_DIFF_LINES
+    if ignore_eol:
+        # 必须写出来：否则用户看到「没有差异」会以为文件真没改过
+        head += "（已忽略行尾差异）"
 
     return {"ok": True,
             "summary": head,
@@ -1553,7 +1770,7 @@ def _all_working_copies(target: str, exclude_dirs=None,
                                       cache_file=cache_file, force=force):
         push(w["root"])
 
-    return [p.replace("/", os.sep) if os.name == "nt" else p for p in out]
+    return [_plat.native_path(p) for p in out]
 
 
 def _multi_wc_allowed(args: dict) -> bool:
@@ -1683,7 +1900,7 @@ def do_switch(args: dict, ctx: dict) -> dict:
     if not to:
         return {"ok": False, "summary": "缺少目标 URL",
                 "content": "switch 需要参数 to：目标 URL（支持 ^/branches/xxx）。"}
-    if not os.path.isdir(target):
+    if not _svn.is_remote(target) and not os.path.isdir(target):
         return {"ok": False, "summary": "不是目录",
                 "content": "switch 只能对整个目录做：%s" % target}
     ok, out, err = _run_svn(["switch", "--accept", "postpone", to, target],
@@ -1707,7 +1924,7 @@ def do_clean_scan(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": "这里不是 SVN 工作副本",
                 "content": "%s 及其下层都没有 .svn 目录。" % target}
 
-    include_ignored = bool(args.get("include_ignored", True))
+    include_ignored = tri(args.get("include_ignored"), True)
     res = _clean_scan(wcs, include_ignored)
     if res["error"]:
         return {"ok": False, "summary": "扫描失败", "content": res["error"]}
@@ -1749,6 +1966,20 @@ def do_clean_scan(args: dict, ctx: dict) -> dict:
                          for e in (unv + ign)][:CLEAN_MAX_ENTRIES]}}
 
 
+def _cmp_key(p: str) -> str:
+    r"""比较两条路径是不是同一个东西用的键（本机 / 远程各一套）。
+
+    远程**绝对不能**过 `os.path.abspath`：它把这串当相对路径拼到进程 cwd 上，
+    `ssh://A@h:22/D:/x` 会变成 `/Users/…/ssh:/A@h:22/D:/x` —— 协议头都没了。
+    原来两边都这么拼所以碰巧还能相等，但只要有一边传的是原始路径，交集就永远
+    为空，于是「勾了几项点清理」变成「一项都没选中」。
+    """
+    s = str(p or "").strip()
+    if _svn.is_remote(s):
+        return _svn.lower(_svn.to_slash(s).rstrip("/"))
+    return _svn.lower(os.path.abspath(s))
+
+
 def _delete_paths(paths: list, use_recycle_bin=True) -> tuple:
     r"""删除一批路径。返回 (成功数, 失败列表)。
 
@@ -1764,7 +1995,17 @@ def _delete_paths(paths: list, use_recycle_bin=True) -> tuple:
     ok_n = 0
     fails = []
 
-    if os.name == "nt" and use_recycle_bin:
+    # 远程先摘出去：`SHFileOperationW` 是 shell32 的本机 API，拿到 `ssh://` 只会
+    # 当相对路径处理；而且那台机器上的回收站我们根本够不着。所以远程一律永久
+    # 删除，`do_clean_remove` 的 summary 会单独说明这一点。
+    rpaths = [p for p in (paths or []) if _svn.is_remote(p)]
+    if rpaths:
+        r_ok, r_fails = _svn.delete_remote(rpaths, timeout=120)
+        ok_n += r_ok
+        fails += r_fails
+        paths = [p for p in (paths or []) if not _svn.is_remote(p)]
+
+    if _plat.is_win() and use_recycle_bin:
         try:
             import ctypes
             from ctypes import wintypes
@@ -1843,7 +2084,7 @@ def do_clean_remove(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": "这里不是 SVN 工作副本",
                 "content": "%s 及其下层都没有 .svn 目录。" % target}
 
-    include_ignored = bool(args.get("include_ignored", True))
+    include_ignored = tri(args.get("include_ignored"), True)
     res = _clean_scan(wcs, include_ignored)
     if res["error"]:
         return {"ok": False, "summary": "扫描失败", "content": res["error"]}
@@ -1856,9 +2097,8 @@ def do_clean_remove(args: dict, ctx: dict) -> dict:
     wanted = args.get("paths")
     if isinstance(wanted, list) and wanted:
         # 只留「既在候选里、又被用户点到」的（交集是安全的核心）
-        keep = {_svn.lower(os.path.abspath(str(w))) for w in wanted if str(w).strip()}
-        picked = [e for e in candidates
-                  if _svn.lower(os.path.abspath(e["path"])) in keep]
+        keep = {_cmp_key(w) for w in wanted if str(w).strip()}
+        picked = [e for e in candidates if _cmp_key(e["path"]) in keep]
         if not picked:
             return {"ok": False, "summary": "选中的条目已不存在",
                     "content": "重新扫描后，选中的路径都不在待清理列表里了"
@@ -1867,7 +2107,7 @@ def do_clean_remove(args: dict, ctx: dict) -> dict:
         picked = candidates
 
     paths = [e["path"] for e in picked]
-    ok_n, fails = _delete_paths(paths, bool(args.get("recycle", True)))
+    ok_n, fails = _delete_paths(paths, tri(args.get("recycle"), True))
 
     lines = []
     if fails:
@@ -1876,14 +2116,17 @@ def do_clean_remove(args: dict, ctx: dict) -> dict:
         if len(fails) > 20:
             lines.append("  …… 还有 %d 项" % (len(fails) - 20))
 
+    remote_n = sum(1 for p in paths if _svn.is_remote(p))
     return {"ok": not fails,
-            "summary": "已清理 %d 项%s" % (
-                ok_n, ("（%d 项失败）" % len(fails)) if fails else ""),
+            "summary": "已清理 %d 项%s%s" % (
+                ok_n,
+                ("（其中 %d 项在远程，已永久删除）" % remote_n) if remote_n else "",
+                ("（%d 项失败）" % len(fails)) if fails else ""),
             "content": "\n".join(lines)[:4000] or
                        "已删除：\n" + "\n".join(
                            "  " + os.path.relpath(p, target) for p in paths[:60]),
             "data": {"removed": ok_n, "failed": len(fails),
-                     "recycle": bool(args.get("recycle", True))}}
+                    "recycle": tri(args.get("recycle"), True)}}
 
 
 def do_revert_all(args: dict, ctx: dict) -> dict:
@@ -1969,7 +2212,7 @@ def do_update(args: dict, ctx: dict) -> dict:
     # ---- 分支一：显式范围，保持老行为 -----------------------------------
     if not _multi_wc_allowed(args):
         items = _targets(args, ctx)
-        cwd = target if os.path.isdir(target) else os.path.dirname(target)
+        cwd = _cwd_of(target)
         # `--accept postpone`：冲突**不自动解决**（原版也是这么写的）。
         # 不写的话，行为取决于用户 ~/.subversion/config 里的默认值 ——
         # 万一被配成 theirs-full，本地改动会被悄悄覆盖掉。
@@ -2008,7 +2251,7 @@ def do_update(args: dict, ctx: dict) -> dict:
 
     for i, wc in enumerate(wcs, 1):
         name = os.path.basename(os.path.normpath(wc)) or wc
-        parent = (wc if os.path.isdir(wc) else os.path.dirname(wc))
+        parent = _cwd_of(wc)
         ok, out, err = _run_svn(["update", "--non-interactive", "--accept",
                                  "postpone", wc], parent, PER_WC_TIMEOUT)
         text = (out or "") + (err or "")
@@ -2072,9 +2315,16 @@ def do_ignore(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": "缺少 target",
                 "content": "给要忽略的文件或目录的完整路径"}
 
-    target = os.path.abspath(os.path.expanduser(raw))
+    target = wspath.abs_path(raw, args, ctx)
 
-    name = str(args.get("name") or "").strip() or os.path.basename(os.path.normpath(target))
+    # 远程路径**不能**过 `os.path.normpath`：它会把 `ssh://` 的两个斜杠压成
+    # `ssh:/`，前缀一坏 `is_remote()` 就变假，后面整条链路悄悄回落到本机。
+    if _svn.is_remote(target):
+        _t = _svn.to_slash(target).rstrip("/")
+        name = str(args.get("name") or "").strip() or _t.rsplit("/", 1)[-1]
+    else:
+        name = str(args.get("name") or "").strip() \
+            or os.path.basename(os.path.normpath(target))
     if not name:
         return {"ok": False, "summary": "缺少 name",
                 "content": "给要忽略的文件/目录名（不是完整路径）"}
@@ -2084,28 +2334,48 @@ def do_ignore(args: dict, ctx: dict) -> dict:
 
     # 属性写到**父目录**，不管 target 是文件还是目录。
     # 写进目录自己就变成了「忽略它里面的东西」，而它本身照样出现在 status 里。
-    directory = os.path.dirname(os.path.normpath(target))
-    if not directory or not os.path.isdir(directory):
+    if _svn.is_remote(target):
+        directory = _svn.to_slash(target).rstrip("/").rsplit("/", 1)[0]
+    else:
+        directory = os.path.dirname(os.path.normpath(target))
+    if not directory or not _svn.is_dir(directory):
         return {"ok": False, "summary": "找不到父目录",
                 "content": "要忽略的路径是 %s，它的父目录不存在 —— 可能传了相对路径？"
                            % target}
 
     ok, current, _ = _run_svn(["propget", "svn:ignore", directory], directory)
     lines = _svn.add_ignore_name(current if ok else "", name)
+    body = "\n".join(lines) + "\n"
 
-    # 用临时文件写属性：`propset --file` 比命令行直接传值稳（不怕换行和编码）
-    import tempfile
-    fd, tmp = tempfile.mkstemp(suffix=".svnignore")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        ok2, out2, err2 = _run_svn(
-            ["propset", "svn:ignore", "--file", tmp, directory], directory)
-    finally:
+    # 用临时文件写属性：`propset --file` 比命令行直接传值稳（不怕换行和编码）。
+    # 远程的临时文件必须**写在远程、写进目标父目录**：写在本机再让远程 svn 去
+    # 读，它拿到的是一个自己机器上不存在的路径，E200002 直接失败。
+    if _svn.is_remote(directory):
+        tmp = _svn.join_path(directory, ".svnignore.tmp")
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
+            # 用 remote_write_prop_text 而不是 remote_write_bytes：Windows 上的
+            # svn 按 ANSI 代码页读 --file，UTF-8 写进去中文就成乱码（实测）。
+            _svn.remote_write_prop_text(tmp, body)
+        except OSError as e:
+            return {"ok": False, "summary": "写入临时文件失败", "content": str(e)}
+        try:
+            ok2, out2, err2 = _run_svn(
+                ["propset", "svn:ignore", "--file", tmp, directory], directory)
+        finally:
+            _svn.remove_remote(tmp)
+    else:
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".svnignore")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+            ok2, out2, err2 = _run_svn(
+                ["propset", "svn:ignore", "--file", tmp, directory], directory)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     if not ok2:
         return {"ok": False, "summary": "写 svn:ignore 失败",
@@ -2113,7 +2383,7 @@ def do_ignore(args: dict, ctx: dict) -> dict:
 
     # 已经纳入版本的东西，光加忽略是没用的 —— 它还在版本控制里，要先摘掉
     detached = ""
-    if args.get("detach") and os.path.exists(target) and os.path.isfile(target):
+    if args.get("detach") and _svn.path_kind(target) == "file":
         ok3, out3, err3 = _run_svn(["delete", "--keep-local", "--force",
                                 "--non-interactive", target], directory)
         detached = ("（已从版本控制摘除，本地文件保留）" if ok3
@@ -2163,9 +2433,27 @@ def _pick_existing_roots(roots: list) -> tuple:
     （`svn status` 不同：它对找不到的路径只 warn 一句就继续，所以刷新没事。）
     """
     ok, gone, not_wc = [], [], []
+    # 远程一次批量探完：一条根一次 SSH 的话，jv 那种 62 个副本就是 62 次往返。
+    remote = [str(r).strip() for r in (roots or []) if _svn.is_remote(r)]
+    kinds = _svn.probe_kinds(remote) if remote else {}
     for r in roots or []:
         p = str(r or "").strip()
         if not p:
+            continue
+        if _svn.is_remote(p):
+            kind = kinds.get(_svn.lower(_svn.to_slash(p).rstrip("/")), "")
+            if not kinds:
+                # 一条都没探到 = 连不上，不是「路径没了」。这时候让 svn 自己去
+                # 报错（E155007 / 连接失败都是真实信息），比替它猜「已删除」准。
+                ok.append(p)
+            elif kind == "":
+                gone.append(p)                 # 确实不存在
+            elif kind != "dir" or not _svn.is_dir(_svn.join_path(p, ".svn")):
+                # 「在、但是个文件」和「在、但没有 .svn」是同一类：不是工作副本。
+                # 本机分支就是这么归的，远程别自作主张分到 gone 里。
+                not_wc.append(p)
+            else:
+                ok.append(p)
             continue
         if not os.path.exists(p):
             gone.append(p)
@@ -2230,7 +2518,7 @@ def do_cleanup(args: dict, ctx: dict) -> dict:
     do_unlock = args.get("unlock", True)
 
     def clean_one(one: str) -> tuple:
-        cwd = one if os.path.isdir(one) else os.path.dirname(one)
+        cwd = _cwd_of(one)
         steps = []
         # 先 break locks —— admin 区自己锁着的时候，cleanup 本身也会失败
         if do_unlock:
@@ -2341,7 +2629,7 @@ def _plan_sep() -> str:
     不能用 `&&`：一个仓库冲突失败就把剩下的全跳过了，而 update 本来就是
     要逐个跑完、让用户看到每一个的结果。
     """
-    return " & " if os.name == "nt" else "; "
+    return _plat.cmd_sep()
 
 
 def _plan_join(cmds: list) -> list:
@@ -2368,8 +2656,7 @@ def _svn_plan(args: dict, ctx: dict, action: str) -> dict:
     """
     target = _target(args, ctx)
     exe = _svn_exe()
-    cwd = target if os.path.isdir(target) else (
-        os.path.dirname(target) or os.getcwd())
+    cwd = _cwd_of(target)
     if action == "update":
         # `--accept postpone`：冲突不自动解决（跟 do_update 保持一致）。
         # 不写的话行为取决于用户的 ~/.subversion/config，配成 theirs-full
@@ -2444,7 +2731,7 @@ def do_delete(args: dict, ctx: dict) -> dict:
     """
     target = _target(args, ctx)
     items = _targets(args, ctx)
-    cwd = target if os.path.isdir(target) else os.path.dirname(target)
+    cwd = _cwd_of(target)
 
     cmd = ["delete", "--force", "--non-interactive"]
     if args.get("keep_local"):
@@ -2474,7 +2761,7 @@ def do_resolve(args: dict, ctx: dict) -> dict:
     对应的就是原插件「已解决（保留我的）」那个操作。
     """
     items = _targets(args, ctx)
-    cwd = items[0] if os.path.isdir(items[0]) else os.path.dirname(items[0])
+    cwd = _cwd_of(items[0])
     ok, out, err = _run_svn(["resolve", "--accept", "working", "--recursive", *items], cwd)
     if not ok:
         return {"ok": False, "summary": "标记已解决失败",
@@ -2528,6 +2815,8 @@ _ACTIONS = {
     # 再问"的语义，给它一个只启动线程的动作只会让它误以为扫描做完了。
     # 它也不进 `_SNAP_WRITE_ACTIONS`（只读 + 起线程）。
     "warm": do_warm,
+# 界面专用：AI 改盘的脏路径（短轮询）。同理不进 SCHEMA —— 它只是读一张内存表。
+"dirty": do_dirty,
 }
 
 
@@ -2689,6 +2978,10 @@ info = _expose("info")
 clean_scan = _expose("clean_scan")
 clean_remove = _expose("clean_remove")
 revert_all = _expose("revert_all")
+# 短轮询：AI 改盘的脏路径。和上面 plan_update/plan_cleanup 同一种漏法 ——
+# `_ACTIONS` 里登记了、EXPOSE 里也补了名字，但模块里没有同名对象，
+# 于是 `/api/plugin/svn_tools/dirty` 每次都是 400「找不到可调用对象」。
+dirty = _expose("dirty")
 
 
 # ---- plan：只算命令、不执行（不进 _run 的动作分发） -----------------------

@@ -19,7 +19,9 @@
 
 from __future__ import annotations
 
+import base64
 import glob
+import hashlib
 import json
 import mimetypes
 import os
@@ -27,6 +29,7 @@ import re
 import secrets
 import shutil
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -64,6 +67,7 @@ sys.pycache_prefix = os.path.join(ROOT_DIR, ".ai", "__pycache__")
 
 import agent_actions  # noqa: E402
 import agent_handoff  # noqa: E402  人工作业（AI 派活给人工，自己不阻塞）
+import agent_image     # noqa: E402  图片格式 / 尺寸嗅探（粘贴图落盘时要写对扩展名）
 import agent_checkin  # noqa: E402
 import agent_endpoints   # noqa: E402  模型端点表（自定义网关）
 import agent_llm  # noqa: E402
@@ -74,6 +78,7 @@ import app_icons  # noqa: E402
 import agent_plugins  # noqa: E402
 import agent_rg  # noqa: E402
 import agent_viewgate  # noqa: E402  按工作区类型决定插件图标显示
+import agent_settle  # noqa: E402  会话结算：发现问题才写 free/todo/待办.md
 import agent_tasks  # noqa: E402
 import agent_todo  # noqa: E402
 import agent_tools  # noqa: E402
@@ -82,6 +87,7 @@ import agent_wechat  # noqa: E402
 import model_tips     # noqa: E402  模型提示语外置表（src/modeltips/*.json）
 import ssh_search     # noqa: E402  远程工作区（UNC）的 SSH 搜索
 import ssh_workspace  # noqa: E402  远程工作区（ssh://）：数据本地、命令远程
+import platform_compat as _plat  # noqa: E402  平台差异（本机 / 远端 × win / mac / linux）
 import runtime_log    # noqa: E402  运行日志：.ai/runtime.log，记用户操作
 
 CONFIG_PATH = os.path.join(ROOT_DIR, "agent_config.json")
@@ -801,6 +807,41 @@ _SHELL_MARK = "__AIWA_DONE__"
 #: 第二条路。用户粘几行带 `#` 注释 / 引号没闭合的命令就能踩到。
 _SHELL_MORE_RE = re.compile(r"^More\?\s*$")
 
+#: 终端输出里的 OSC 序列（`\e]7;file://…` 设窗口标题那种）和 CSI 序列
+#: （`\e[1m` 加粗、`\e[2K` 清行）。`zsh -i` 在管道下照样吐这两类：提示符先打
+#: `\e]7;file://…` 再打 `\e[1m\e[7m%`。网页终端不解释转义，用户看到的就是
+#: 一长串 `\e]7;`。只丢转义、保留正文 —— 正文里本来就不会出现 ESC。
+_TERM_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_TERM_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_term_escapes(txt: str) -> str:
+    """去掉终端转义序列。没有 ESC 的行原样返回（99% 的行走这条）。"""
+    if "\x1b" not in txt:
+        return txt
+    return _TERM_CSI_RE.sub("", _TERM_OSC_RE.sub("", txt))
+
+
+def _term_backspace(txt: str) -> str:
+    """吃掉行内的退格：`a\\x08adb devices` → `adb devices`。
+
+    关掉终端 ECHO 之后，zle 仍然会用 `\\x08` 抹掉它自己画在第一列的那个字符
+    （实测每条命令前先来一个 `a\\x08`）。网页终端不是真 tty、不认 `\\x08`，
+    原样显示就成了「aadb devices」—— 用户看到的是首字符重复。
+
+    只退到行首为止：真终端上退格到行首也吃不掉上一行，这里保持同样行为。
+    """
+    if "\x08" not in txt:
+        return txt
+    out: list = []
+    for ch in txt:
+        if ch == "\x08":
+            if out:
+                out.pop()
+            continue
+        out.append(ch)
+    return "".join(out)
+
 
 def _shell_quote_risk(lines):
     """按行发之前先找出「跨行结构」，命中了就拒发。
@@ -831,6 +872,7 @@ def _shell_pump(job_id, proc) -> None:
     try:
         for raw in iter(proc.stdout.readline, b""):
             txt = raw.decode("utf-8", "replace").rstrip("\r\n")
+            txt = _strip_term_escapes(txt)
             if _SHELL_MARK in txt:
                 m = re.search(r"__AIWA_DONE__(-?\d+)#(.*)$", txt)
                 if m:
@@ -868,6 +910,71 @@ def _shell_pump(job_id, proc) -> None:
         _term_job_finish(job_id, 0)
         with _SHELL_LOCK:
             _SHELLS.pop(job_id, None)
+
+
+def _shell_pump_pty(job_id, master, pid) -> None:
+    """本地真 PTY 的读循环：master fd 逐行 → _TERM_JOBS。
+
+    跟 `_shell_pump`（Popen + PIPE，Windows 那条）结构一样，只多两处：
+
+      · 行内退格先消掉：`a\\x08adb` → `adb`（见 `_term_backspace`）；
+      · 判活：没有 proc 对象可 poll，靠 `f.readline()` 抛 `OSError(EIO)` /
+        返回空 —— 子进程一退，master 就断了。
+
+    **孤立 `\\r` 必须留着往上传**。前端 `termClean`（90-tools.js:760-773）就是按
+    「一行里最后一个 `\\r` 之后的内容」来模拟真终端的回车覆盖 —— 它需要这些
+    `\\r` 才能把 zsh 的 PROMPT_SP（`%` 紧跟 79 个空格、再用 `\\r` 退回来）压成
+    一行。后端提前 `replace("\\r", "")` 的结果是那一整行 80 个空格原样留在
+    终端里，用户看到的就是「输出后面跟着一大段空白」。所以：**正文带 `\\r`
+    照原样交给前端，判哨兵 / 判空只用去掉 `\\r` 的副本 `probe`**。
+
+    复位仍然靠哨兵，不照抄远程那条「认提示符」：本机 zsh 的 PS1 是
+    `user@MacBook web %`（只有目录名、结尾 `%`），`_shell_track_cwd`
+    认不出来，照抄的结果是 busy 恒为 True、界面上永远「运行中」。
+    """
+    # buffering=0：readline 照样可用，但不攒第二层缓冲 —— PTY 的输出是
+    # 交互式的，多攒一层只会让提示符更晚出现。
+    f = os.fdopen(master, "rb", buffering=0)
+    try:
+        for raw in iter(f.readline, b""):
+            # 退格先消、转义再剥，`\r` **不删**（理由见 docstring）。
+            txt = _term_backspace(
+                _strip_term_escapes(raw.decode("utf-8", "replace").rstrip("\n")))
+            probe = txt.replace("\r", "")      # 只用来看哨兵 / 判空
+            if _SHELL_MARK in probe:
+                m = re.search(r"__AIWA_DONE__(-?\d+)#(.*)$", probe)
+                if m:
+                    _term_job_append(job_id, "[退出码 %s]\n" % m.group(1))
+                    _term_job_busy(job_id, False)
+                    cwd = (m.group(2) or "").strip()
+                    if cwd:
+                        _term_job_append(job_id, "[工作目录] %s\n" % cwd)
+                        with _SHELL_LOCK:
+                            sh = _SHELLS.get(job_id)
+                            if sh is not None:
+                                sh["cwd"] = cwd
+                    continue
+            # 纯空行不进终端：PTY 的每个换行都会变成一行空行，留着满屏是空白
+            if not probe.strip():
+                continue
+            _term_job_append(job_id, txt + "\n")
+            _shell_tui_hint(job_id, probe)
+    except Exception:
+        pass
+    finally:
+        _term_job_append(job_id, "\n[终端已关闭]\n")
+        _term_job_finish(job_id, 0)
+        with _SHELL_LOCK:
+            _SHELLS.pop(job_id, None)
+        try:
+            f.close()                 # 顺手关掉 master
+        except Exception:
+            pass
+        # 兜底：别把 shell 留成孤儿一直占着 cwd / 文件句柄
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 #: 远程 PTY 提示符里那个路径。bash 默认 PS1 是 `\u@\h:\w\$`，于是形如
@@ -1114,35 +1221,94 @@ def _shell_start(ws, cwd) -> str:
         workdir = str(ws or "").strip()
     if not workdir or not os.path.isdir(workdir):
         workdir = current_workspace().get("path") or os.getcwd()
-    if os.name == "nt":
-        argv = ["cmd.exe", "/Q", "/K", "chcp 65001>nul"]
-    else:
-        argv = ["/bin/sh", "-i"]
-    # CREATE_NO_WINDOW 是必须的：服务是 pythonw 起的（托盘 / 看门狗），本身没有
+    # 起哪种 shell、带什么 flag，全交给平台对象（platform_compat）。
+    # 原来 POSIX 写死 `/bin/sh -i`：mac 上那是 bash 3.2 的 POSIX 模式，不读
+    # `~/.zshrc` —— 只在 rc 里加进 PATH 的工具（adb 之类）全没了，提示符变成
+    # `sh-3.2$`，还先打一句 `no job control in this shell`。
+    # creationflags 的来历：服务是 pythonw 起的（托盘 / 看门狗），本身没有
     # 控制台；子进程不显式屏蔽的话，Windows 会给它**新建一个控制台** —— 桌面上
-    # 凭空多出一个 "<user>: C:\WINDOWS\SYSTEM32\cmd.exe" 黑框，而且它只
-    # 跟着 shell 的生死，用户关掉网页里的终端也未必能让它退出。
-    # CREATE_NEW_PROCESS_GROUP 保留：停整棵树时 taskkill /T 要用到进程组。
-    flags = 0
-    if os.name == "nt":
-        flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        cwd=workdir, bufsize=0,
-        creationflags=flags,
-    )
+    # 凭空多出一个 "<user>: C:\WINDOWS\SYSTEM32\cmd.exe" 黑框。见
+    # `LocalWin.popup_flags`。
+    p = _plat.local()
+    argv = p.interactive_argv()
     _term_job_begin(sid, "shell", workdir, ws or "")
     with _TERM_LOCK:
         if sid in _TERM_JOBS:
             _TERM_JOBS[sid]["shell"] = True
             _TERM_JOBS[sid]["busy"] = False        # 刚开出来，还没有命令在跑
+
+    if os.name != "nt":
+        # POSIX 本地：必须是**真 PTY**，Popen+PIPE 起不来 `$SHELL -i`。
+        # 2026-12 实测三种起法（md/网页终端PTY.md）：
+        #   Popen + PIPE              → zsh 秒退：`error on TTY read: Input/output
+        #                               error`（ZLE 要 tty），终端里只剩一句
+        #                               「[终端已关闭]」，用户敲什么都没反应
+        #   openpty + start_new_session → 能跑，但 Ctrl+C 无效：没有控制终端，
+        #                               线路纪律发不出 SIGINT，哨兵卡死
+        #   pty.fork()                → 能跑，Ctrl+C 出 `[退出码 130]`
+        # 所以只用 `os.forkpty()`：setsid + TIOCSCTTY + dup2 它都做了，而且
+        # **不像 `pty.fork()` 那样在子进程里替你 exec 一个 shell**（那个会
+        # 丢掉 `-i` 和 cwd，子进程分支成了死代码）。
+        # 注意返回顺序是 (pid, fd) —— 写反了就是 EBADF。
+        #
+        # 子进程里**不许碰 Python 对象**（父进程是多线程的，fork 后只有当前线程
+        # 活着，别的线程可能正攥着 import 锁 / 内存池锁）：argv 和 workdir 都在
+        # fork 之前算好，子里只做 chdir → execvpe → _exit。
+        pid, master = os.forkpty()
+        if pid == 0:                                   # ---- 子进程 ----
+            try:
+                os.chdir(workdir)
+                os.execvpe(argv[0], argv, os.environ)
+            except Exception:
+                pass
+            os._exit(127)                              # exec 失败：绝不回父进程
+        with _SHELL_LOCK:
+            _SHELLS[sid] = {"proc": None, "master": master, "pid": pid,
+                            "ws": ws or "", "cwd": workdir,
+                            "last": time.time()}
+        threading.Thread(target=_shell_pump_pty,
+                         args=(sid, master, pid), daemon=True).start()
+        return sid
+
+    # Windows：cmd.exe 没有 PTY 可用，保持原来的 PIPE 路径（它本来就正常）。
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cwd=workdir, bufsize=0,
+        creationflags=p.popup_flags(),
+    )
     with _SHELL_LOCK:
         _SHELLS[sid] = {"proc": proc, "ws": ws or "", "cwd": workdir,
                         "last": time.time()}
     threading.Thread(target=_shell_pump, args=(sid, proc), daemon=True).start()
     return sid
+
+
+def _shell_write(sh, data: bytes) -> bool:
+    """把一串字节写进这条 shell 的输入。True=全部写进去了。
+
+    两条路：真 PTY 写 master fd（POSIX 本地），Windows 仍写 Popen 的 stdin。
+    `os.write` 会短写（一次粘十几行命令时就是几千字节），所以循环到写完 ——
+    少写一段的后果是命令被截断，而哨兵照样会回来，看起来像"命令跑完了"。
+    """
+    master = sh.get("master")
+    if master is not None:
+        view = memoryview(data)
+        while len(view):
+            try:
+                n = os.write(master, view)
+            except OSError:
+                return False
+            if not n:
+                return False
+            view = view[n:]
+        return True
+    try:
+        sh["proc"].stdin.write(data)
+        sh["proc"].stdin.flush()
+        return True
+    except Exception:
+        return False
 
 
 def _shell_send(job_id, text, raw=False):
@@ -1180,9 +1346,21 @@ def _shell_send(job_id, text, raw=False):
                 sh["last"] = time.time()
                 return True
             # 必须自己补一个换行 —— 本地那条路是在 payload 里加的，远程这条
-            # 忘了加的话，命令会被当成"还在打字"，两条粘在同一行
-            payload = str(text).replace("\r\n", "\n").replace("\r", "\n")
-            payload = payload.rstrip("\n") + "\n"
+            # 忘了加的话，命令会被当成"还在打字"，两条粘在同一行。
+            #
+            # 换行符按远端分：真 PTY 上的 Enter 是 **CR**（`\r`）。发 `\n` 时
+            # Windows 的 cmd.exe 只把光标移到下一行，命令行认为这一行还没打完 ——
+            # 用户看到的是「敲了回车没反应」，实际一个字节都没执行。jv 那台实测：
+            # 同一个 channel 发 `adb devices\n` 无输出，换 `adb devices\r` 立刻打出
+            # `List of devices attached` + 设备号。POSIX 保持 `\n`（bash 的 icrnl
+            # 会把 CR 转 LF，但没坏就别动）。
+            nl = "\r" if ssh_workspace.is_win_path(
+                (sh.get("cfg") or {}).get("root") or "") else "\n"
+            body = str(text).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+            # 逐行拼：多行粘贴时每一行都要各自带一个 Enter，否则整段被当成一行。
+            # 空回车（blank）时 body 是空串 → payload 恰好是一个 `\r`，正是分页器
+            # / `pause` 要的那一下。
+            payload = "".join(line + nl for line in body.split("\n"))
             sh["chan"].send(payload)
             sh["last"] = time.time()
             if not blank:
@@ -1193,29 +1371,33 @@ def _shell_send(job_id, text, raw=False):
             return True
         except Exception:
             return False
-    proc = sh["proc"]
-    if proc.poll() is not None:
+    # 真 PTY 没有进程对象（pty.fork 只给 pid），活不活由 _shell_pump_pty 判定：
+    # 它退出时会把这条 shell 从 _SHELLS 摘掉，上面 `sh is None` 那一关就挡住了。
+    proc = sh.get("proc")
+    if proc is not None and proc.poll() is not None:
         return False
     if raw:
-        try:
-            proc.stdin.write(str(text or "").encode("utf-8"))
-            proc.stdin.flush()
-        except Exception:
+        # 单键**原样**发：`\x03` 就是真 PTY 上的 ^C（线路纪律给前台进程组发
+        # SIGINT），一个字节都不能多。
+        if not _shell_write(sh, str(text or "").encode("utf-8")):
             return False
         sh["last"] = time.time()
+        # ^C 之后必须把 busy 放掉。实测 `sleep 30` 被 SIGINT 打断的同时，紧跟
+        # 在输入队列里的那行哨兵也一起没了（`[退出码 130]` 再也不出现），不放
+        # busy 就会一直显示「运行中」，直到用户再敲一条命令才恢复。
+        # 代价：在 vim 里按 ^C 会短暂显示"空闲"（vim 其实还在），退出时哨兵回来
+        # 会再对一次。相比"每次打断都卡住"，这个偏差更轻。
+        if "\x03" in str(text or ""):
+            _term_job_busy(job_id, False)
         return True
     if blank:
         # 本地空回车。**必须连哨兵一起写**：只发一个空行的话，_shell_pump 永远
         # 读不到 `__AIWA_DONE__`，busy 不复位 —— 界面上那条终端会一直显示
         # 「运行中」，用户只能点停止（那正是原来"空 Enter 发不出去"的另一半）。
-        if os.name == "nt":
-            payload = "\r\n" + "echo %s%%ERRORLEVEL%%#%%CD%%\r\n" % _SHELL_MARK
-        else:
-            payload = "\n" + "echo %s$?#$PWD\n" % _SHELL_MARK
-        try:
-            proc.stdin.write(payload.encode("utf-8"))
-            proc.stdin.flush()
-        except Exception:
+        # 行尾和哨兵都按平台生成，不再在这里写第二份。
+        sep = "\r" if sh.get("master") is not None else _plat.local().line_sep()
+        payload = sep + _plat.local().shell_marker(_SHELL_MARK) + sep
+        if not _shell_write(sh, payload.encode("utf-8")):
             return False
         sh["last"] = time.time()
         _term_job_busy(job_id, True)
@@ -1234,24 +1416,30 @@ def _shell_send(job_id, text, raw=False):
             return ("[未执行] 第 %d 行%s。网页终端是逐行发命令、每行等一个结束标记的，"
                     "跨行结构发过去会让 cmd 进 More? 续行态、后面所有输出都接不上。"
                     "请把这一行写成一行（或写成 .bat 再执行）。" % (no, why))
-    payload = "".join(line + "\r\n" for line in lines)
-    # 哨兵带上退出码和当前目录：管道模式没有提示符，前端就靠这一行知道结果
-    payload += "echo %s%%ERRORLEVEL%%#%%CD%%\r\n" % _SHELL_MARK
-    try:
-        proc.stdin.write(payload.encode("utf-8"))
-        proc.stdin.flush()
-    except Exception:
+    # 行尾和哨兵都按平台生成。原来这两行无条件写死 CRLF + `%ERRORLEVEL%`：
+    # mac 上每条命令末尾都多发一句 cmd 方言，sh 原样回显、_shell_pump 那条
+    # 正则匹配不上 → busy 永不复位，界面上永远是「运行中」，只能手点停止。
+    plat = _plat.local()
+    # 真 PTY 上行尾必须是 `\r`：线路纪律的 ICRNL 会翻成 `\n` 交给 shell。直接
+    # 写 `\n` 也能跑，但命令回显会错位一格（`\n` 被当成 Ctrl+J 走另一条路）。
+    sep = "\r" if sh.get("master") is not None else plat.line_sep()
+    payload = "".join(line + sep for line in lines)
+    # 哨兵带上退出码和当前目录：前端就靠这一行知道「命令结束了 + 现在在哪」
+    payload += plat.shell_marker(_SHELL_MARK) + sep
+    if not _shell_write(sh, payload.encode("utf-8")):
         return False
     # `#` 在 cmd.exe 里不是注释：整行会被当成命令跑（报错，或把后面的参数当
     # 自己的参数吃掉）。用户那条"四行命令粘成一条、从第一行就错"的头就从这来的。
     # **不拦**：`echo "#"` 这种写法真的存在；只提示一句，让问题可诊断。
-    for i, line in enumerate(lines, 1):
-        if line.lstrip().startswith("#"):
-            _term_job_append(
-                job_id,
-                "[提示] 第 %d 行以 # 开头：cmd.exe 不认 # 注释（那是 shell / PowerShell "
-                "的写法），这一行会被当命令执行。要注释请用 rem。\n" % i)
-            break
+    # `#` 注释只有 cmd 不认；POSIX shell 里它就是正经注释，提示一句反而吓人。
+    if os.name == "nt":
+        for i, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                _term_job_append(
+                    job_id,
+                    "[提示] 第 %d 行以 # 开头：cmd.exe 不认 # 注释（那是 shell / "
+                    "PowerShell 的写法），这一行会被当命令执行。要注释请用 rem。\n" % i)
+                break
     sh["last"] = time.time()
     _term_job_last_cmd(job_id, text)
     _term_job_busy(job_id, True)      # 命令已写进去 → 界面上这条终端进入「运行中」
@@ -1285,6 +1473,23 @@ def _shell_kill(job_id) -> bool:
             pass
         _term_job_drop(job_id)
         return True
+    pid = sh.get("pid")
+    if pid:
+        # PTY 本地 shell：它是自己的会话首进程（pty.fork 做的 setsid），只
+        # `kill(pid)` 的话 shell 没了、它正在跑的 `sleep 30` / `gradlew` 会变成
+        # 孤儿继续跑继续占文件 —— 用户看到的就是"点了停止，构建还在转"。
+        # 所以整个前台进程组一起杀。
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        try:
+            os.close(sh["master"])        # 读线程那边会拿到 EIO 自己收尾
+        except Exception:
+            pass
     proc = sh.get("proc")
     if proc is not None:
         try:
@@ -1319,6 +1524,18 @@ def _shell_prune() -> None:
                     sh[k].close()
                 except Exception:
                     pass
+            continue
+        if sh.get("master") is not None:
+            # PTY 终端占两个 fd（master + 从端已交给子进程），不收就是泄漏：
+            # 一小时后攒几十条就是几十个 fd 挂着不放。
+            try:
+                os.killpg(sh["pid"], signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                os.close(sh["master"])
+            except Exception:
+                pass
             continue
         try:
             sh["proc"].kill()
@@ -1549,15 +1766,27 @@ def _remote_cd(ctx, cmd) -> dict:
         arg = arg[1:-1]
     if arg == "-":
         return {"is_cd": True, "prev": True}
-    spec = _sq(arg) if arg else _sq(ctx["root"])
-    script = "cd %s 2>/dev/null || cd /; cd %s && pwd -P" % (
-        _sq(ctx["cwd"]), spec)
+    if ssh_workspace.is_win_path(ctx["root"]):
+        # 判的是远端性质（root 是盘符），不是这一条命令的写法：`cd sub` 这种
+        # 相对路径也得走 cmd。cmd 没有 `pwd -P`、没有 `2>/dev/null`，换盘符
+        # 要 `cd /d`，单独一个 `cd` 就回显当前目录 —— 取最后一行就是绝对路径。
+        # 相对路径 win_cmd_path 会原样返回，`cd /d "sub"` 在 cmd 里同样成立。
+        script = 'cd /d "%s" 2>nul & cd' % ssh_workspace.win_cmd_path(
+            arg or ctx["root"]).replace('"', "")
+    else:
+        spec = _sq(arg) if arg else _sq(ctx["root"])
+        script = "cd %s 2>/dev/null || cd /; cd %s && pwd -P" % (
+            _sq(ctx["cwd"]), spec)
     try:
         rc, out, err = ssh_workspace.run(ctx["cfg"], script, timeout=20)
     except Exception as e:              # noqa: BLE001
         return {"is_cd": True, "error": "%s: %s" % (type(e).__name__, e)}
     path = (out or "").strip().splitlines()
     target = path[-1].strip() if path else ""
+    if target:
+        # cmd 回的是 `D:\work`，要变回 SFTP 认的 `/D:/work` 再拼工作区标识，
+        # 否则反斜杠会混进 ssh:// 里，后面的 list_dir / 打开文件全对不上。
+        target = ssh_workspace.win_sftp_path(target)
     if rc != 0 or not target:
         msg = ((err or "").strip() or (out or "").strip()).splitlines()
         return {"is_cd": True,
@@ -1567,14 +1796,18 @@ def _remote_cd(ctx, cmd) -> dict:
     return {"is_cd": True, "cwd": _remote_fs_ws(ctx["cfg"], target)}
 
 
-def _remote_fs_list(path, show_hidden=False, dirs_only=False, ttl=None) -> dict:
+def _remote_fs_list(path, show_hidden=False, dirs_only=False, ttl=None,
+                    compact=False) -> dict:
     cfg, rp = _remote_fs_cfg(path)
     if cfg is None:
         raise agent_tools.ToolError("这个远程工作区没登记过（或连接参数丢了）")
     try:
         # ttl=None 用 ssh_workspace.LIST_TTL 的短缓存（文件树重画时省掉
         # 一批重复往返），ttl=0 现连现列（界面上的「刷新文件树」）。
-        items = ssh_workspace.list_dir(cfg, rp, ttl=ttl)
+        # compact：一路只有一个子目录的链并成一行，规则在 ssh_workspace 里
+        # （和本机 agent_tools.list_dir 同一套），这里只负责透传 + 转换路径。
+        items = ssh_workspace.list_dir(cfg, rp, ttl=ttl, compact=compact,
+                                       show_hidden=show_hidden)
     except Exception as e:
         raise agent_tools.ToolError("远程列目录失败：%s" % e)
 
@@ -1590,13 +1823,21 @@ def _remote_fs_list(path, show_hidden=False, dirs_only=False, ttl=None) -> dict:
         if dirs_only and not is_dir:
             continue
         child = (base + "/" + name) if base else ("/" + name)
-        entries.append({
+        # 折叠过的条目带自己的 path（**末级**目录）：展开时列的是它的孩子，
+        # 界面上显示的是 label 那一整串。
+        if it.get("path"):
+            child = str(it["path"])
+        entry = {
             "name": name,
             "path": _remote_fs_ws(cfg, child),
             "is_dir": is_dir,
             "size": 0 if is_dir else int(it.get("size") or 0),
             "mtime": int(it.get("mtime") or 0),
-        })
+        }
+        if it.get("label"):
+            entry["label"] = str(it["label"])
+            entry["chain"] = list(it.get("chain") or [])
+        entries.append(entry)
     entries.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
     return {
         "path": _remote_fs_ws(cfg, rp),
@@ -1943,6 +2184,11 @@ def _chat_live_begin(key, ws, sid) -> None:
                            # stages 是**历史**（走过的每一步 + 耗时 + 是否打回），
                            # stage 是**当前**那一步，前端据此画进度条。
                            "stages": [], "stage": {},
+                           # ---- 增量下发的账本（见 _live_push / _handle_chat_live）----
+                           # sn：补丁条号，只涨不回头；log：还没被前端取走的补丁；
+                           # tx / rx：正文、思考过程「整体换过一份」的次数，一变
+                           # 偏移量就作废，前端改取全文。
+                           "sn": 0, "log": [], "tx": 0, "rx": 0,
                            "running": True, "t0": time.time(), "seq": 0}
 
 
@@ -1966,13 +2212,14 @@ def _handed_off_mid_stage(ctx, allow_final: bool = False) -> bool:
     不然交完棒还会再发一轮上游请求，模型把同一份结论再写一遍，用户看到的
     是「一轮三轮重复、最后那份垫底」（见 md/交付步交棒后多写一段正文.md）。
     """
-    st = (ctx or {}).get("stage")
+    _c = ctx or {}
+    st = _c.get("stage")
     if not isinstance(st, dict):
         return False
     return bool(st.get("done")) and (bool(st.get("next_id")) or bool(allow_final))
 
 
-def _flow_nudge(stage, delivered=False) -> str:
+def _flow_nudge(stage, delivered=False, reject="") -> str:
     """一步干完、模型却没交棒时补的那句话。
 
     为什么值得多花一次调用：`next` 是流程的分支点，只有模型知道该往哪走；
@@ -1982,9 +2229,31 @@ def _flow_nudge(stage, delivered=False) -> str:
     `delivered`：这一步的交付卡片**已经出过了**（内核认为活干完了）。
     这时必须把话说得更死 —— 实测这一轮模型会"顺手再查两下"，结果卡片里
     是半截结论、后面又冒出一段新正文，前后对不上。
+
+    `reject`：上一次 finish_stage 被闸门拒的原因（`ctx["stage"]["reject"]`）。
+    有值说明「没交棒」不是模型忘了，而是**交了没过** —— 这时再催它交棒等于
+    让它撞同一堵墙，必须换成「回去把缺的活干完」。实测不区分这一条的症状：
+    传 `next=doc` 被待办闸门拒 → 催交棒 → 再拒 → `_flow_default_next` 按清单
+    兜底又开一轮 apply，用户看到的就是「填了 doc 却跑了 apply」。
     """
     opts = "、".join(stage.get("next") or ())
-    tail = ("next 从这些里选一个：%s。" % opts) if opts else "这是最后一步，next 留空。"
+    if not opts:
+        tail = "这是最后一步，next 留空。"
+    elif len(stage.get("next") or ()) == 1:
+        # 单出口时说「选一个」等于告诉模型还有别的可选，它会自己去编一个（被拒后
+        # 又得白跑一轮），所以这里也按「只能填」写。
+        tail = "next 只能填：%s。" % opts
+    else:
+        tail = "next 从这些里选一个：%s。" % opts
+    if reject:
+        # 被闸门拒过：这一轮不许再交棒，也不能说「不要再调任何工具」——
+        # 它要干的正是调工具。只给出口，不给「立刻交棒」。
+        return ("（流程提示）你上一次 finish_stage **被拒了**，原因：%s。"
+                "这一轮**不要**再交棒，就在本轮把缺的活干完 —— 该改的改、"
+                "该编译的编译、该查的查；确实做完的用 `todo(action=\"update\", "
+                "items=[{\"index\": N, \"status\": \"done\"}])` 标成 done（"
+                "做完一条就勾，别攒；一次 update 可带多个 index），不做了就从清单里删掉。都干完再调用 finish_stage，%s"
+                % (reject, tail))
     head = "（流程提示）「%s」这一步的活已经干完了" % (stage.get("name")
                                                 or stage.get("id") or "这一步")
     if delivered:
@@ -2002,16 +2271,20 @@ def _flow_note(text, limit=800):
     为什么不留全文：下一步的 prompt 里塞几千字，等于让它把上一步重读一遍，
     token 花掉却没有新信息；尾部通常是"我做了什么、结论是什么"。
     """
-    s = " ".join(str(text or "").split())
+    # 逐行压空白、丢掉空行，但**保留换行**：结论卡片走 md 渲染，压成一行
+    # 会把 `###` / `1.` 全挤到段中，退化成普通文字（用户看到的"显示很乱"）。
+    lines = [" ".join(ln.split()) for ln in str(text or "").splitlines()]
+    s = "\n".join(ln for ln in lines if ln)
     return s[-limit:] if len(s) > limit else s
 
 
 def _flow_default_next(stage, ctx) -> str:
     """模型忘了交棒时，按默认顺序推进到哪一步。
 
-    以前直接取 `next[0]`。可 `apply` 的 `next` 把自己排在首位之后，`next[0]`
+    以前直接取 `next[0]`。可 `apply` 早先把 `next` 里的自己排在首位，`next[0]`
     就成了「再来一轮」—— 而这一步可能是**干完了却忘了交棒**，那样会白转一圈。
-    所以先看清单：还有没做完的就继续 apply（接着干），全做完才按顺序往下走。
+    所以先看清单：还有没做完的就留在这一步接着干（`apply` 现在的 `next` 只有
+    `doc`、自己不在列表里，也要认），全做完才按顺序往下走。
 
     清单本来是模型自己写的（`todo` 工具），它忘了交棒时最该信的就是这份清单。
     读失败 / 没有清单 → 一律按原来的顺序走，绝不因为读不到盘把流程卡住。
@@ -2027,7 +2300,7 @@ def _flow_default_next(stage, ctx) -> str:
     except Exception as e:             # noqa: BLE001
         print("[warn] 兜底取下一跳时读不到待办（按默认顺序）：%s" % e)
         return after[0] if after else first
-    if left and sid and sid in nxt_list:
+    if left and sid and (sid in nxt_list or sid == "apply"):
         print("[flow] 阶段 %s 忘了交棒且清单还剩 %d 项，再来一轮" % (sid, len(left)))
         return sid
     return after[0] if after else first
@@ -2108,6 +2381,54 @@ def _resume_still_needed(entry, hold) -> bool:
     return hold_ts <= done_ts + 1.0
 
 
+_CHAT_LIVE_LOG = 400          # 每个会话留多少条补丁（1 秒一拍，够追十几秒的突发）
+
+
+def _live_push(j, **patch) -> None:
+    """记一条增量补丁（前端按 `sn` 追，见 _handle_chat_live 的 inc 分支）。
+
+    **所有**改 text / segs 的写入点都必须经过这里：漏一处，前端就永远少画那
+    一次变化，而且它自己发现不了 —— 补丁是按条号连续追加的，中间缺一条和在
+    末尾缺一条长得一模一样。
+    """
+    j["sn"] = int(j.get("sn") or 0) + 1
+    patch["n"] = j["sn"]
+    log = j.setdefault("log", [])
+    log.append(patch)
+    if len(log) > _CHAT_LIVE_LOG:
+        del log[:len(log) - _CHAT_LIVE_LOG]
+
+
+def _live_break(j) -> None:
+    """补丁链断了（段被裁头 / 正文被截断）：清掉 log，让前端下一次回落全量。
+
+    不能只是"接着往下发"：前端手里的段列表已经和这里对不上，再按补丁追加就是
+    把内容画到错的位置（段一多，错位是肉眼可见的串行）。清完 log 之后首个补丁
+    的条号比前端手里的大，服务端一眼就能判出"追不上了"。
+    """
+    j["tx"] = int(j.get("tx") or 0) + 1
+    j["log"] = []
+    j["sn"] = int(j.get("sn") or 0) + 1
+
+
+def _live_patches(data, sn):
+    """客户端手里是 sn 这一版时，把它缺的那几条补丁取出来。
+
+    返回 None = 追不上了（段被裁头清过 log / 服务重启过 / 前端带了个未来
+    的条号）。这时候宁可多传一次全量，也不能让界面按错位的段列表往下画。
+    """
+    cur = int(data.get("sn") or 0)
+    if sn > cur:
+        return None
+    if sn == cur:
+        return []
+    log = data.get("log") or []
+    # log 里必须是**连着**的：首条的号比"前端下一需要的"还大，中间就缺了东西
+    if not log or int(log[0].get("n") or 0) > sn + 1:
+        return None
+    return [p for p in log if int(p.get("n") or 0) > sn]
+
+
 def _chat_live_mark(key, node) -> None:
     """往 live 的 segs 里插一条**只给界面看**的节点（阶段分隔 / 阶段结论）。
 
@@ -2128,6 +2449,11 @@ def _chat_live_mark(key, node) -> None:
         segs.append(dict(node))
         if len(segs) > 300:
             del segs[:len(segs) - 300]
+            _live_break(j)
+        else:
+            # 拷一份再进 log：这个 dict 之后还会被改（正文往里追加），
+            # 存引用等于把已经发出去的补丁也一起改了
+            _live_push(j, op="seg", s=dict(segs[-1]))
         j["seq"] += 1
 
 
@@ -2159,16 +2485,23 @@ def _chat_live_append(key, text) -> None:
         j["text"] += text
         if len(j["text"]) > _CHAT_LIVE_MAX:
             j["text"] = j["text"][-_CHAT_LIVE_MAX:]
+            # 把头掐了：前端手里的偏移量指向的那段文字已经不存在
+            j["tx"] = int(j.get("tx") or 0) + 1
         segs = j.setdefault("segs", [])
         # 连续正文并进同一段；中间夹了工具调用就自然另起一段
         if segs and segs[-1].get("kind") == "text":
             segs[-1]["text"] = (segs[-1].get("text") or "") + text
             if len(segs[-1]["text"]) > _CHAT_LIVE_MAX:
                 segs[-1]["text"] = segs[-1]["text"][-_CHAT_LIVE_MAX:]
+                _live_break(j)
+            else:
+                _live_push(j, op="cat", i=len(segs) - 1, t=text)
         else:
             segs.append({"kind": "text", "text": text})
+            _live_push(j, op="seg", s={"kind": "text", "text": text})
         if len(segs) > 300:
             del segs[:len(segs) - 300]
+            _live_break(j)
         j["seq"] += 1
 
 
@@ -2182,6 +2515,9 @@ def _chat_live_reasoning(key, text) -> None:
             return
         cur = str(j.get("reasoning") or "") + str(text)
         # 和 agent_llm._REASONING_KEEP 同一个口径：只留尾部
+        if len(cur) > 12000:
+            # 掐头之后前面那段整体前移，前端手里的偏移量作废（见 rx）
+            j["rx"] = int(j.get("rx") or 0) + 1
         j["reasoning"] = cur[-12000:]
         j["seq"] += 1
 
@@ -2199,6 +2535,8 @@ def _chat_live_reset(key, text) -> None:
             return
         t = str(text or "")
         j["text"] = t
+        # 整体换了一份正文（不是追加）：前端的偏移量作废，下次取全文
+        j["tx"] = int(j.get("tx") or 0) + 1
         # 有真内容进来了，「校验中…」这类临时提示就该撤：它描述的状态已经过去
         j["busy"] = ""
         if t.startswith("**工具调用**"):
@@ -2213,10 +2551,13 @@ def _chat_live_reset(key, text) -> None:
         if segs and segs[-1].get("kind") == "text":
             if t:
                 segs[-1]["text"] = t
+                _live_push(j, op="set", i=len(segs) - 1, f={"text": t})
             else:
                 segs.pop()
+                _live_push(j, op="pop")
         elif t:
             segs.append({"kind": "text", "text": t})
+            _live_push(j, op="seg", s={"kind": "text", "text": t})
         j["seq"] += 1
 
 
@@ -2235,6 +2576,9 @@ def _chat_live_segs(key, tail_text="") -> list:
     # 那一行也该是完成态。
     for s in segs:
         s.pop("run", None)
+        # 起跑时刻是运行期的内部字段（和 run 同理），抄进界面文件就是垃圾。
+        # dur 是真实耗时，留下 —— 将来历史里要显示"这条跑了多久"就不用再补。
+        s.pop("t", None)
     tail = str(tail_text or "").strip()
     if segs and segs[-1].get("kind") == "text" and tail:
         if str(segs[-1].get("text") or "").strip() == tail:
@@ -2263,19 +2607,39 @@ def _chat_live_tool(key, kind, ev) -> None:
             segs.append({"kind": "tool", "id": tid,
                          "name": ev.get("name") or "",
                          "args": "", "result": "", "ok": True,
-                         "run": True})
+                         "run": True,
+                         # t：起跑时刻（毫秒）。任务台 / 独立窗口只轮询快照、拿不到
+                         # SSE 的增量事件，没有它就只能显示"在跑"，显示不出"跑了多久"。
+                         "t": int(time.time() * 1000)})
+            _live_push(j, op="seg", s=dict(segs[-1]))
         else:
-            for s in reversed(segs):
+            for idx in range(len(segs) - 1, -1, -1):
+                s = segs[idx]
                 if s.get("kind") == "tool" and s.get("id") == tid:
                     if kind == "args":
                         s["args"] = str(ev.get("args") or "")
+                        _live_push(j, op="set", i=idx, f={"args": s["args"]})
                     else:
-                        s["result"] = str(ev.get("summary") or "")
+                        # 失败时事件里还带 detail（content 里的报错原文，见
+                        # agent_llm._result_detail）：只存 summary 的话，任务台 /
+                        # 独立窗口的卡片上也只剩「退出码 1（远程 …）」。
+                        # 换行由 CSS 放开（style.css 的 .tool-row.failed 是 pre-wrap）。
+                        det = str(ev.get("detail") or "").strip()
+                        s["result"] = (str(ev.get("summary") or "")
+                                       + ("\n" + det if det else ""))
                         s["ok"] = bool(ev.get("ok", True))
                         s["run"] = False
+                        f = {"result": s["result"], "ok": s["ok"], "run": False}
+                        if s.get("t"):
+                            # 总耗时在这里定格：让前端用本地时钟算会带上轮询间隔
+                            # 的误差，而且快照每轮重建对象，算出来的值会来回漂。
+                            s["dur"] = int(time.time() * 1000) - s["t"]
+                            f["dur"] = s["dur"]
+                        _live_push(j, op="set", i=idx, f=f)
                     break
         if len(segs) > 300:
             del segs[:len(segs) - 300]
+            _live_break(j)
         # 工具事件也要推进 seq：独立窗口是按 seq 判断"有没有新东西"的，
         # 不动的话工具行要等下一段正文才蹦出来。
         j["seq"] += 1
@@ -2356,6 +2720,63 @@ def _chat_live_end(key) -> None:
                 stages[-1]["out"] = round(
                     time.time() - float(stages[-1].get("t") or time.time()), 3)
             j["seq"] += 1
+
+
+def _chat_live_mirror(key, ev) -> None:
+    """把一条事件照抄进 live 账本，不发 SSE。后台续跑用（见
+    `_start_handoff_resume`）。
+
+    为什么需要：人工作业「人做完 → AI 接着跑」走的是非流式 `_chat_inner`，
+    那条路没有 SSE 连接，以前也就没登记 live —— 任务台 / 独立窗口轮询
+    `/api/chat/live` 拿到的永远是空（running=False），看起来就是「点了完成，
+    什么都没恢复」。这里只写账本，前端怎么渲染是它的事。
+
+    字段口径跟 `_handle_chat_stream` 的 gone 分支（浏览器关掉 / F5 那条路）
+    保持一致：两边都是「没人看但照常记账」，少一个键刷新回来就是另一种样子。
+
+    账本是给人看的旁路，写不进去也绝不能打断这一轮落盘 —— 所以整体 try。
+    """
+    if not key or not isinstance(ev, dict):
+        return
+    try:
+        kind = ev.get("type")
+        if kind == "delta":
+            _chat_live_append(key, ev.get("text") or "")
+        elif kind == "reasoning":
+            _chat_live_reasoning(key, ev.get("text") or "")
+        elif kind == "busy":
+            _chat_live_busy(key, ev.get("text") or "")
+        elif kind in ("tool_call", "tool_args", "tool_result"):
+            _chat_live_tool(key, kind.split("_", 1)[1], ev)
+        elif kind == "stage":
+            _chat_live_stage(key, ev)
+            if ev.get("total"):
+                _chat_live_mark(key, {"kind": "stage",
+                                      "name": ev.get("name") or "",
+                                      "text": ev.get("label") or ""})
+        elif kind == "stage_done":
+            # final / flow 必须一起记：前端是从 live 账本重铺的，
+            # 少这两个键就变回折叠的一行。
+            _chat_live_mark(key, {"kind": "stage_done",
+                                  "name": ev.get("name") or "",
+                                  "auto": bool(ev.get("auto")),
+                                  "text": ev.get("conclusion") or "",
+                                  "final": bool(ev.get("final")),
+                                  "flow": ev.get("flow") or ""})
+        elif kind == "reset_text":
+            _chat_live_reset(key, ev.get("text", ""))
+        elif kind == "final":
+            # final 常常只多出末尾那一段（「本次修改的文件」）：补差量，
+            # 否则账本停在半截。
+            ftext = ev.get("text") or ""
+            if ftext:
+                with _CHAT_LIVE_LOCK:
+                    j = _CHAT_LIVE.get(key)
+                    sent = str((j or {}).get("text") or "")
+                if ftext != sent and ftext.startswith(sent):
+                    _chat_live_append(key, ftext[len(sent):])
+    except Exception:
+        pass
 
 
 _WSINFO: dict = {}                    # ws -> {ai_dir, memory_path}，已建过 .ai 的目录
@@ -2916,374 +3337,6 @@ def current_memory() -> tuple:
         return agent_tools.read_memory(mem_path), ws.get("path", "")
     except agent_tools.ToolError:
         return "", ws.get("path", "")
-
-
-# ---------------------------------------------------------------------------
-# 工作区初始化：第一次进这个目录时，让模型自己整理一份记忆
-# ---------------------------------------------------------------------------
-# 动机：`.ai/记忆.md` 一直是个空模板，用户不手写就等于没有。而"这个项目是
-# 什么、构建怎么跑"恰恰是每一轮对话都要重新摸索的东西。让模型在**第一次**
-# 进来时花几轮把它写下来，后面每次对话都直接读记忆，省下的全是轮次。
-#
-# 只跑一次：状态记在 `.ai/init.json`。失败也记 —— 否则模型偶发抽风会让
-# 用户每次发消息都白等一遍初始化。
-INIT_STATE_FILE = "init.json"
-INIT_LOCK = threading.Lock()
-
-# 注意：这个字符串会走 str.format，正文里**不要**出现裸的 `{` `}`。
-INIT_PROMPT = """你正在为一个工作区做**一次性初始化**：摸清它是什么项目，写成记忆。\
-不要回答别的问题，也不要改任何代码。
-{keywords}
-做法：
-1. 先 list_dir 看根目录（最多往下两层），找出 README、构建/依赖清单
-   （package.json、build.gradle、settings.gradle、pom.xml、pyproject.toml、
-   Cargo.toml、go.mod 等）和入口文件。
-2. read_file 读这些关键文件，弄清：什么项目、什么语言/框架、源码在哪、
-   构建和测试怎么跑、有哪些明显的约定。
-3. 只做只读探索。**不要** run_command 跑构建、安装、启动 —— 太慢且没必要。
-4. 工具调用控制在 10 次以内，拿到主干就停。
-5. 如果 list_dir / read_file **全部报错**（路径不存在、没有权限、连不上），
-   说明这轮根本没读到工程：**不要**凭猜测、也不要凭对常见项目结构的印象
-   去写记忆 —— 直接回一句失败原因然后结束，保留原有记忆不动。
-6. 最后调用 save_memory 写入完整记忆，然后直接结束，不要输出长篇解释。
-
-记忆内容用 Markdown，紧凑、只写确定的事实（别猜），严格按下面的模板组织：
-
-{template}
-"""
-
-#: 默认的记忆模板 —— **用户可以在界面上整段改写**。
-#:
-#: 为什么模板要交给用户：章节和"每节该写什么"本来就是团队习惯，硬编码在
-#: 代码里只能靠"额外叮嘱"去追加，而叮嘱压不过具体示例 —— 实测用户写
-#: "只要项目背景/目录结构/约定与偏好"，模型照样把「当前待办」补上。
-#: 想让它不写，只能从模板里拿掉。
-INIT_TEMPLATE = """# 记忆
-
-> 本文件由智能体首次进入该工作区时自动生成，可随时手工修改。
-
-## 项目背景
-（这是什么项目、技术栈、语言与框架版本、入口在哪）
-
-## 目录结构
-（关键目录各自负责什么，最多 10 行）
-
-## 构建与运行
-（构建 / 测试 / 运行命令，必须来自你实际读到的构建脚本）
-
-## 约定与偏好
-（从配置文件能看出来的代码风格、命名、提交约定等）
-
-## 当前待办
--
-"""
-
-#: 用户只写了章节名（没写完整模板）时，自动补的抬头
-INIT_TEMPLATE_HEADER = """# 记忆
-
-> 本文件由智能体首次进入该工作区时自动生成，可随时手工修改。
-
-"""
-
-#: 看起来像"章节名"而不是"一句叮嘱"的行：短、没有标点、不含指令词。
-#: 认错最多是多一个空章节，比把整句话当成章节标题强。
-_SECTION_MAX_CHARS = 16
-_SECTION_PUNCT = "，。；：、,.!?！？（）()【】[]<>《》\"'“”‘’"
-_SECTION_STOPWORDS = ("要", "请", "不要", "别", "重点", "关注", "尽量", "记得",
-                      "章节", "一下", "几个", "下面", "以下", "输出", "写")
-
-
-def keyword_sections(keywords: str) -> list:
-    """从关键词里认出用户想要的章节清单（认不出来就返回空）。
-
-    只认出一个短行时**不当章节**（除非它带 `#` 前缀）：用户写的是
-    "看 AndroidManifest" 这种叮嘱，一个词的候选多半是误判。
-    """
-    out = []
-    explicit = False
-    for line in (keywords or "").splitlines():
-        raw = line.strip()
-        if raw.startswith("#"):
-            explicit = True
-        s = raw.lstrip("#").strip()
-        if not s or len(s) > _SECTION_MAX_CHARS:
-            continue
-        if any(ch in s for ch in _SECTION_PUNCT):
-            continue
-        if any(w in s for w in _SECTION_STOPWORDS):
-            continue
-        if s not in out:
-            out.append(s)
-    if len(out) < 2 and not explicit:
-        return []
-    return out
-
-
-#: 只在初始化这一轮提供给模型的工具：把记忆整体落盘。
-#: 不给它 / 让模型输出正文再由服务端解析，是因为正文格式太不可控。
-INIT_SAVE_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "save_memory",
-        "description": "把整理好的工作区记忆整体写入 .ai/记忆.md。整理完调用一次即可。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "content": {"type": "string",
-                            "description": "完整的记忆 Markdown（会整体覆盖原文件）"},
-            },
-            "required": ["content"],
-        },
-    },
-}
-
-#: 判断"空模板"时要跳过的行首：标题、引用、以及没写内容的列表符号
-_BLANK_PREFIX = ("#", ">")
-_BLANK_BULLETS = {"-", "*", "+", "- ", "* ", "+ "}
-
-
-def split_template(text: str) -> tuple:
-    """把「初始化模板」文件拆成 (额外叮嘱, 记忆模板)。
-
-    分界是**第一个 `#` 开头的行**：它之前是叮嘱（"重点看 Kotlin 模块"），
-    它之后（含）是记忆模板。一个 `#` 都没有就整段当叮嘱 —— 这是最常见用法。
-    """
-    lines = (text or "").splitlines()
-    for i, line in enumerate(lines):
-        if line.strip().startswith("#"):
-            return ("\n".join(lines[:i]).strip(),
-                    "\n".join(lines[i:]).strip() + "\n")
-    return (text or "").strip(), ""
-
-
-def init_prompt_text() -> str:
-    """初始化提示 + 用户可编辑的模板 / 叮嘱（全局，所有工作区共用）。
-
-    三种写法，优先级从高到低：
-
-      · 写了 `#` 开头的章节 → 整段当**记忆模板**（它之前的文字仍算叮嘱）；
-      · 只写几个短标题（``项目背景`` / ``目录结构``）→ 当作章节清单；
-      · 只写几句话（"重点关注 Kotlin 模块"）→ 当作叮嘱，模板用内置的。
-
-    「不替换基础规则」这条不变 —— 用户改不了"必须调 save_memory""不许改代码"，
-    但**记忆长什么样**完全由他定。
-    """
-    raw = agent_tools.read_init_prompt().strip()
-    advice, tpl = split_template(raw)
-    picked = [] if tpl else keyword_sections(raw)
-
-    if tpl:
-        template = tpl
-    elif picked:
-        template = INIT_TEMPLATE_HEADER + "\n".join(
-            f"## {s}\n（按需填写；没有确切信息就只留一句结论）"
-            for s in picked) + "\n"
-        advice = ""          # 原文就是章节名，不必再当叮嘱重复一遍
-    else:
-        # 默认模板可从 src/modeltips/init.json 改（改完下一轮就生效）
-        template = model_tips.text("init", "template", INIT_TEMPLATE)
-
-    block = ""
-    if advice:
-        block = ("\n用户对这次整理有额外要求，请一并满足"
-                 "（与下面的规则冲突时，以这里的额外要求为准）：\n"
-                 f"{advice[:4000]}\n")
-        if tpl:
-            block += "记忆严格按下面的模板组织，不要自行增删章节。\n"
-        else:
-            block += "如果上面点名了只要哪几个章节，就只写那几个，不要多写。\n"
-
-    # format 一次性替换：模板和叮嘱都是用户原文，不该被当成占位符二次展开
-    return model_tips.text("init", "prompt", INIT_PROMPT).format(
-        keywords=block, template=template)
-
-
-def memory_is_blank(text: str) -> bool:
-    """记忆里除了模板本身没有任何实质内容？
-
-    不能直接比字符串 —— 用户可能只改了标题、加了个备注，那也是内容。
-    这里只认"真正写了一句话"的行。
-    """
-    for line in (text or "").splitlines():
-        s = line.strip()
-        if not s or s.startswith(_BLANK_PREFIX) or s in _BLANK_BULLETS:
-            continue
-        return False
-    return True
-
-
-def init_state_path(ai_dir: str) -> str:
-    return os.path.join(ai_dir, INIT_STATE_FILE)
-
-
-def read_init_state(ai_dir: str) -> dict:
-    data = agent_tools.read_json(init_state_path(ai_dir), {})
-    return data if isinstance(data, dict) else {}
-
-
-def write_init_state(ai_dir: str, data: dict) -> None:
-    try:
-        agent_tools.write_json(init_state_path(ai_dir), data)
-    except Exception as e:              # 状态写不进去不该影响对话
-        print(f"[warn] 写 init.json 失败：{e}")
-
-
-_SKIP_TABLE_MARK = "## 搜索会跳过的目录（自动生成）"
-
-
-def stamp_skip_table(memory_path: str) -> None:
-    """把「搜索会跳过的目录」那张表补进记忆（幂等，重复调用不会越叠越长）。
-
-    初始化记忆的模型只按模板写"项目背景 / 约定"，它不知道工具里剪掉了哪些
-    目录，于是经常"搜不到就说没有"。这层由后端加，比指望模型记得写确定得多。
-
-    旧的那一节会**整段替换**：以后改了 `_RMT_SEARCH_SKIP` 之类，重建一次
-    工作区记忆，表就跟着更新。
-    """
-    try:
-        text = agent_tools.read_memory(memory_path)
-    except agent_tools.ToolError:
-        return
-    note = agent_actions.skip_dirs_note()
-    idx = text.find(_SKIP_TABLE_MARK)
-    if idx >= 0:
-        rest = text[idx + len(_SKIP_TABLE_MARK):]
-        nxt = rest.find("\n## ")
-        tail = rest[nxt + 1:] if nxt >= 0 else ""
-        text = text[:idx].rstrip() + "\n\n" + note + ("\n" + tail if tail else "")
-    else:
-        text = text.rstrip() + "\n\n" + note
-    try:
-        agent_tools.write_memory(
-            memory_path, text if text.endswith("\n") else text + "\n")
-    except agent_tools.ToolError as e:
-        print(f"[warn] 写「搜索跳过目录」表失败：{e}")
-
-
-def init_workspace_memory(cfg: dict, roots, workspace: str, ai_dir: str,
-                          memory_path: str, force: bool = False,
-                          remote: dict | None = None) -> dict:
-    """让模型探索一遍工作区，把结果写进记忆文件。
-
-    force=False 时只在「没初始化过 + 记忆是空模板」时动手；
-    force=True 是界面上的"重新整理"。
-    `remote` 是 ssh:// 工作区的连接参数（`_remote_info` 里那份）：不传的话
-    初始化用的工具会当成本地路径去解析，远程工作区只会得到一份"空项目"的
-    记忆 —— 表现为面板里一片空白。
-    返回 {ok, skipped?, error?, path?, chars?}。
-    """
-    if not workspace or not ai_dir or not memory_path:
-        return {"ok": False, "skipped": "没有活动工作区"}
-
-    if not INIT_LOCK.acquire(blocking=False):
-        return {"ok": False, "skipped": "初始化正在进行中"}
-    try:
-        state = read_init_state(ai_dir)
-        if not force:
-            if state.get("attempted"):
-                return {"ok": bool(state.get("ok")), "skipped": "已经初始化过"}
-            try:
-                existing = agent_tools.read_memory(memory_path)
-            except agent_tools.ToolError:
-                existing = ""
-            if not memory_is_blank(existing):
-                # 用户自己写过：不动它，只标记"以后别再问"
-                write_init_state(ai_dir, {
-                    "attempted": True, "ok": True, "at": time.time(),
-                    "skipped": "记忆里已有内容"})
-                return {"ok": True, "skipped": "记忆里已有内容"}
-
-        saved = {"ok": False}
-
-        def executor(name, args):
-            if name == "save_memory":
-                text = str((args or {}).get("content") or "").strip()
-                if not text:
-                    return {"ok": False, "summary": "content 为空",
-                            "content": "content 不能为空"}
-                agent_tools.write_memory(memory_path,
-                                         text if text.endswith("\n") else text + "\n")
-                saved["ok"] = True
-                return {"ok": True, "summary": "记忆已保存",
-                        "content": "已写入记忆文件，初始化完成。"}
-            return agent_actions.execute(name, args,
-                                         {"roots": roots, "workspace": workspace,
-                                          "remote": remote, "cfg": cfg})
-
-        tools = agent_actions.all_schemas() + [INIT_SAVE_TOOL]
-        prompt = init_prompt_text()
-        finals = []
-        errors = []
-
-        def _run(messages):
-            """跑一轮探索；把 final 文本和 error 收起来（可能跑两轮）。"""
-            try:
-                # mode="chat"：这是**工作区记忆初始化**的内部跑批，不是给用户
-                # 交卷 —— 不要卡片、不要交付核对（它只会白跑一次 svn status）。
-                # 网页端正常的对话一律是任务模式（见 stream_agent 的 ①）。
-                for ev in agent_llm.stream_agent(
-                        messages, cfg, tools, executor,
-                        cwd=workspace, mode="chat"):
-                    kind = ev.get("type")
-                    if kind == "final":
-                        finals.append(ev.get("text") or "")
-                    elif kind == "error":
-                        errors.append(ev.get("message") or "")
-            except Exception as e:          # noqa: BLE001
-                errors.append(f"{type(e).__name__}: {e}")
-
-        _run([{"role": "user", "content": prompt}])
-        # 模型有概率忘了调 save_memory，只回一段"项目是什么"的总结（实测出现过，
-        # 直接判失败就白等几十秒）。这里再点它一次：上下文还在，通常就是一个
-        # 工具调用；比重跑整套探索便宜得多。
-        if not saved["ok"] and not errors:
-            _run([{"role": "user", "content": prompt},
-                  {"role": "assistant", "content": (finals[-1] or "")[:4000]},
-                  {"role": "user",
-                   "content": "刚才没有调用 save_memory。现在请调用它，把整理好的"
-                              "完整记忆整篇写入（Markdown，按模板章节），不要再解释。"}])
-
-        error = errors[-1] if errors else ""
-        final_text = finals[-1] if finals else ""
-
-        # 兜底：模型没调 save_memory，但正文本身就是一份记忆（看得到小节标题）
-        if not saved["ok"] and not error:
-            body = final_text.strip()
-            fence = re.match(r"^```[a-zA-Z]*\n(.*)\n```$", body, re.S)
-            if fence:
-                body = fence.group(1).strip()
-            if "## " in body and not memory_is_blank(body):
-                agent_tools.write_memory(
-                    memory_path, body if body.endswith("\n") else body + "\n")
-                saved["ok"] = True
-            else:
-                error = ("模型没有产出可用的记忆内容"
-                         + (("（最后一段输出：" + final_text.strip()[:200] + "…）")
-                            if final_text.strip() else ""))
-
-        write_init_state(ai_dir, {
-            "attempted": True,
-            "ok": bool(saved["ok"]),
-            "at": time.time(),
-            "model": str(cfg.get("model") or ""),
-            "error": error,
-        })
-
-        if saved["ok"]:
-            # 模型只写模板里的章节，这张表由后端补（见 stamp_skip_table）
-            stamp_skip_table(memory_path)
-            try:
-                chars = len(agent_tools.read_memory(memory_path))
-            except agent_tools.ToolError:
-                chars = 0
-            print(f"[init] 已生成工作区记忆：{memory_path}（{chars} 字符）")
-            return {"ok": True, "path": memory_path, "chars": chars}
-
-        print(f"[init] 初始化失败：{error}")
-        agent_tools.append_log(ai_dir, "init", f"工作区初始化失败：{error}")
-        return {"ok": False, "error": error}
-    finally:
-        INIT_LOCK.release()
 
 
 # ---------------------------------------------------------------------------
@@ -5097,6 +5150,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/chat/active":
             # 哪些会话此刻还在生成（跨刷新对状态用，见 _handle_chat_active）
             self._handle_chat_active()
+        elif path == "/api/pending":
+            # 全部会话的待办总账：选择题 + 人工作业（见 _handle_pending）
+            self._handle_pending(query)
         elif path == "/api/chat/live":
             # 某个会话正在写的正文（独立窗口轮询用，见 _chat_live_*）
             self._handle_chat_live(query)
@@ -5287,6 +5343,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, _remote_fs_list(target,
                                                     show_hidden=show_hidden,
                                                     dirs_only=dirs_only,
+                                                    compact=compact,
                                                     ttl=0 if nocache else None))
                     return
                 roots = self.roots if scope == "roots" else self._workspace_roots()
@@ -5317,6 +5374,62 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             agent_watch.leave(_tok)
 
+    def _handle_tool_call(self, query: dict) -> None:
+        """POST /api/tool —— 不开对话、不走 SSE，直接跑一次工具。
+
+        `modes/*.json` 的 tools 白名单只管「哪些 schema 发给模型看」，
+        这里是执行入口 agent_actions.execute 的直通口：白名单裁掉的工具
+        （remote_fetch / remote_push 之类）从这儿照样能调。
+
+        请求体 `{name, args, ws}`；ws 省略时落到活动工作区。
+        """
+        data = self._read_json() or {}
+        name = str(data.get("name") or "").strip()
+        args = data.get("args")
+        if not name:
+            self._json(400, {"error": "缺少 name"})
+            return
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            self._json(400, {"error": "args 必须是对象"})
+            return
+        # 这三个要等界面卡片 / 往 SSE 写东西，HTTP 直调没有会话上下文，只会挂到超时
+        if name in ("ask_user", "handoff", "finish_stage"):
+            self._json(400, {"error": "%s 要界面交互（卡片 / SSE），HTTP 直调跑不了"
+                                      % name})
+            return
+
+        # ws 可以放 body（脚本就这么传），也可以放 query
+        body_ws = str(data.get("ws") or "").strip()
+        if body_ws:
+            query = {"ws": [body_ws]}
+        ws, info, _ = self._resolver(self.path, query)
+        info = info or {}
+        ws = ws or current_workspace().get("path") or ""
+        ctx = {
+            "roots": self.roots,
+            "cwd": ROOT_DIR,
+            "workspace": ws,
+            "code_dir": CODE_DIR,
+            "ai_dir": info.get("ai_dir") or "",
+            "remote": info.get("remote") or None,
+            # 远程工作区在本机的数据根（`remote/<工程>`）：run_command 的
+            # local:true + 空 cwd 就落这里（见 agent_actions 的 _t_run_command）
+            "local_dir": info.get("local_dir") or "",
+            # 改动记录按 session 落盘（.ai/edits/<sid>/）：HTTP 直调没有会话，用固定名
+            "session_id": str(data.get("sid") or "http"),
+            "cfg": load_config(),
+        }
+        result = agent_actions.execute(name, args, ctx)
+        try:
+            self._json(200, dict(result, name=name))
+        except (TypeError, ValueError):
+            # 插件返回了不可 JSON 化的对象：降级成字符串，别把整个接口打成 500
+            self._json(200, {"name": name, "ok": bool(result.get("ok")),
+                             "summary": str(result.get("summary") or ""),
+                             "content": str(result.get("content") or "")})
+
     def _route_post(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
@@ -5339,6 +5452,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_restart()
         elif path == "/api/log/clear":
             self._json(200, {"ok": True, "cleared": agent_log.clear()})
+        elif path == "/api/tool":
+            self._handle_tool_call(query)
         elif path == "/api/session/reset":
             _, _, store = self._resolver(path, query)
             store.current().reset()
@@ -5458,10 +5573,6 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_workspace_label_move()
         elif path == "/api/memory":
             self._handle_save_memory()
-        elif path == "/api/memory/init":
-            self._handle_init_memory()
-        elif path == "/api/memory/init_prompt":
-            self._handle_save_init_prompt()
         elif path == "/api/chat":
             self._handle_chat()
         elif path == "/api/chat/stream":
@@ -5634,11 +5745,20 @@ class Handler(BaseHTTPRequestHandler):
                             "error": "" if binary else str(e)})
         return out
 
-    def _load_images(self, items) -> list:
-        """剪贴板截图：前端已经转好 data URL，这里只做校验与限流。
+    def _load_images(self, items, ws_dir="") -> list:
+        """剪贴板截图：**落到工作区里**，让模型自己用 image 工具看。
 
-        不用落盘 —— 直接 base64 内联进这一轮请求。超过 image_max_chars 的
-        单张直接丢（多半是没缩放的 4K 全屏图），否则上游必然报错。
+        2026-11-20 改。以前是「前端转好 data URL，这里不落盘、直接内联进这一轮
+        请求」，两个代价：
+          · 一张 1600px 截图 base64 就是几十万字符，而 `_settle_images` 只让它活
+            一次请求 —— 之后历史里只剩 `[截图]`，模型再想回看只能靠猜；
+          · 上游不认 image_url 时会把整个 part **静默丢掉**，一个字都不报错，
+            模型答「我看不到图」，双方对着同一条消息得出相反结论。
+        现在改成落盘 + 正文给路径：能重复看、能跨轮看，请求体也不再背那几十万
+        字符（看图的成本和"读本地图片"完全一样）。
+
+        ws_dir 为空（没有工作区）时仍走内联：路径不在 roots 里，image 工具读不
+        进来，落了也白落。
         """
         max_n = int(self.cfg.get("max_attachments") or 20)
         limit = int(self.cfg.get("image_max_chars") or 4000000)
@@ -5647,10 +5767,61 @@ class Handler(BaseHTTPRequestHandler):
             s = str(raw or "").strip()
             if not s.startswith("data:image/"):
                 continue
-            if len(s) > limit:
+            if not ws_dir:
+                if len(s) > limit:
+                    # 静默丢是最坏的一种：用户以为发出去了，模型只看到「这轮没图」，
+                    # 双方对着同一条消息得出相反结论。至少留一行日志，让「图太大」
+                    # 能和「链路吃图」区分开。
+                    print("[agent] 图片超限已丢弃：%d 字符 > image_max_chars=%d"
+                          % (len(s), limit))
+                    continue
+                out.append(s)          # 内联：保持 data URL 字符串，build_payload 只认这个
                 continue
-            out.append(s)
+            try:
+                out.append(self._save_image(s, ws_dir))
+            except Exception as e:
+                # 存不下也要让两边都知道：给模型一条能读的说明，不留静默
+                print("[agent] 图片落盘失败：%s" % e)
+                out.append({"error": "图片落盘失败：%s" % e})
+        self._prune_images(ws_dir)
         return out
+
+    def _save_image(self, data_url: str, ws_dir: str) -> dict:
+        """data URL -> 工作区里的文件。文件名按内容 sha1，同一张图重复发不会越堆越多。"""
+        _head, _, b64 = data_url.partition(",")
+        if not b64:
+            raise ValueError("data URL 里没有 base64 内容")
+        blob = base64.b64decode(b64)
+        fmt, w, h = agent_image.sniff(blob)
+        if fmt not in ("png", "jpeg", "bmp"):
+            raise ValueError("认不出的图片格式：%s" % (fmt or "?"))
+        sub = os.path.join(ws_dir, ".ai", "temp", "images")
+        os.makedirs(sub, exist_ok=True)
+        path = os.path.join(sub, hashlib.sha1(blob).hexdigest()[:16]
+                            + "." + ("jpg" if fmt == "jpeg" else fmt))
+        if not os.path.isfile(path):
+            with open(path, "wb") as f:
+                f.write(blob)
+        return {"path": path, "mime": "image/" + fmt, "bytes": len(blob),
+                "width": w, "height": h}
+
+    def _prune_images(self, ws_dir: str, keep: int = 200) -> None:
+        """粘贴图目录超量就删最旧的。不清的话一年能堆几个 G。"""
+        if not ws_dir:
+            return
+        sub = os.path.join(ws_dir, ".ai", "temp", "images")
+        try:
+            names = [os.path.join(sub, n) for n in os.listdir(sub)]
+        except OSError:
+            return
+        if len(names) <= keep:
+            return
+        names.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+        for p in names[:len(names) - keep]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
     def _load_snippets(self, items) -> list:
         """编辑器选区：文本是前端直接给的（含未保存的改动），这里只校验路径和限长。"""
@@ -5740,15 +5911,6 @@ class Handler(BaseHTTPRequestHandler):
                 "workspace": ws_info.get("path") or "",
                 "text": ws_mem,
             },
-            # 初始化模板：全局一份，AI 整理工作区记忆时按它组织内容。
-            # default 一并带回去，界面上"填入默认模板"要用。
-            "initPrompt": {
-                "path": agent_tools.init_prompt_path(),
-                "text": agent_tools.read_init_prompt(),
-                # 「填入默认模板」用的这份也要走外置表，否则界面上的"默认"
-                # 和初始化真正用的模板会对不上
-                "default": model_tips.text("init", "template", INIT_TEMPLATE),
-            },
         }
 
     def _parse_chat_body(self):
@@ -5761,7 +5923,11 @@ class Handler(BaseHTTPRequestHandler):
         attachments = self._load_attachments(body.get("attachments"))
         snippets = self._load_snippets(body.get("snippets"))
         dirs = self._load_dirs(body.get("dirs"))
-        images = self._load_images(body.get("images"))
+        # 工作区先解析出来：粘贴的图要落到它下面，image 工具才读得到（见 _load_images）。
+        # 远程工作区（ssh://）写不出本地文件，退回内联 —— 那边 image 工具也读不到本地路径。
+        ws_id, _ws_info, store = self._req_ws(body)
+        img_dir = "" if str(ws_id or "").startswith("ssh://") else str(ws_id or "")
+        images = self._load_images(body.get("images"), img_dir)
         if not (message or attachments or snippets or dirs or images):
             self._json(400, {"error": "message 不能为空"})
             return None
@@ -5783,7 +5949,6 @@ class Handler(BaseHTTPRequestHandler):
                                            snippets=snippets, dirs=dirs)
         stored = agent_llm.compose_user_refs(message, attachments, images=images,
                                              snippets=snippets, dirs=dirs)
-        ws_id, _, store = self._req_ws(body)
         return full, stored, images, counts, sid, ws_id, store, agent
 
     def _sess_for(self, sid: str, store=None):
@@ -5957,9 +6122,6 @@ class Handler(BaseHTTPRequestHandler):
         前端仍会随后 abort 连接（省得白等），但**不再依赖**断开被探测到。
         """
         body = self._read_json()
-        # 请求方显式带的 ws：只有它缺席时，「按 sid 后缀扫 _INFLIGHT」才是
-        # 唯一能定位那一轮的线索（老前端 / curl）。
-        req_ws = str(body.get("ws") or "").strip()
         ws_id, _, store = self._req_ws(body)
         sid = str(body.get("sid") or "").strip()
         force = bool(body.get("force"))
@@ -5970,27 +6132,14 @@ class Handler(BaseHTTPRequestHandler):
         # 反过来会和 _claim_session 的 _take()（持 _INFLIGHT_LOCK 时调
         # _clear_stop）撞成死锁。
         with _INFLIGHT_LOCK:
-            # 打准了（key 本身就在在途表里）就只停它自己，不再按后缀扫。
-            # 本机实测：gp 和 work\ai 的会话都叫 s1，两个工作区并行时按
-            # `|sid` 后缀扫会把另一个工作区正在跑的那一轮一起置停
-            # （runtime.log:5328 的 hits 就是两条）。
-            # 后缀扫描只在**打偏**时启用：前端手里的 sid 已不在这个工作区，
-            # _sess_for 退回 active 会话（见它的 placeholder 分支），标记会
-            # 落到另一个 key 上，真正在跑的那轮收不到 —— 表现就是点了停止、
-            # 界面还在跑。只有那种情况才需要按后缀兜底。
-            if key in _INFLIGHT:
-                hit = []
-            elif not req_ws:
-                # 只有「请求方没说自己是哪个工作区」时才允许按后缀扫：那种情况下
-                # 后缀是唯一的线索。请求方**带了 ws 还打偏**，说明这个 sid 不归
-                # 这个工作区 —— 再扫全表就会把别的工作区同名 sid 正在跑的那一轮
-                # 一起置停（gp 的 s1 与 ai 的 s1，runtime.log:5328 实测命中两条），
-                # 用户看到的就是「停 A 停成了 B」。这时如实回 busy:false。
-                hit = [k for k in _INFLIGHT.keys()
-                    if sid and str(k).endswith("|" + sid)]
-            else:
-                hit = []
-            busy = key in _INFLIGHT or bool(hit)
+            # 只停精确命中的那个 key，不再按 `|sid` 后缀扫全表兜底：gp 的 s1 与
+            # ai 的 s1 同名，扫全表会把别的工作区正在跑的那一轮一起置停
+            # （runtime.log:5328 的 hits 实测两条），用户看到的就是「停 A 停成
+            # 了 B」。打偏就如实回 busy:false —— 前端发停止一律自带 ws
+            # （30-chat.js 的 stop()、37-detached.js 的 dtQueueSendNow），
+            # 标签没绑工作区时它压根不发这个请求。
+            hit = []
+            busy = key in _INFLIGHT
             forced = False
             if force:
                 # 第二次点停止：不再等那一轮自己收尾，直接把占用摘掉，用户
@@ -6000,11 +6149,18 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [key] + hit:
                     if _INFLIGHT.pop(k, None) is not None:
                         forced = True
+        # 没有在途的那一轮就别留标记。以前是无条件写：用户在一轮**已经结束**
+        # 之后又点了一下停止（界面上的按钮还没变灰 / 板子上还挂着「停止」），
+        # 标记就留在 _STOP_REQ 里没人消费，下一条消息一开跑就被
+        # `_flow_events` 的轮顶判停**静默吞掉** —— 界面上的表现是「输入后没反应」，
+        # 既没有回复也没有报错（runtime.log 里只有一行 rounds:0、elapsed_ms:0 的
+        # chat.round.end）。10 分钟内重发几次全被吞。
         with _STOP_LOCK:
-            t = time.time()
-            _STOP_REQ[key] = t
-            for k in hit:
-                _STOP_REQ[k] = t
+            if busy or forced:
+                t = time.time()
+                _STOP_REQ[key] = t
+                for k in hit:
+                    _STOP_REQ[k] = t
         # 停止优先于自动补跑：排着队的回执（人点「完成」时那一轮还占着锁）
         # 当场丢掉。只靠 `_release_session` 判一遍不够 —— 那一轮的线程要是
         # 已经死了，`_retry_queued_handoff` 到点还会把它起成新一轮，用户按了
@@ -6023,7 +6179,7 @@ class Handler(BaseHTTPRequestHandler):
         # 于是「点了停止没反应」根本查不出是没打对 key、还是那一轮卡在工具里。
         try:
             runtime_log.write("chat.stop", "停止请求", {
-                "sid": sid, "ws": ws_id, "req_ws": req_ws,
+                "sid": sid, "ws": ws_id,
                 "busy": busy, "force": forced,
                 "key": key, "hits": hit, "placeholder": placeholder,
             })
@@ -6042,8 +6198,10 @@ class Handler(BaseHTTPRequestHandler):
         语义刻意做得**不打断**：不置停止位、不抢锁，只把话放进信箱。正在跑的
         循环在下一批工具结果回填完之后取走它（那一刻插 user 消息才安全，
         不会打断 assistant(tool_calls) → tool 的配对），模型下一步就能看见
-        并改动作。它没在跑就直说，前端回退成正常发送，别让消息悄悄丢进一个
-        没人读的信箱。
+        并改动作。它没在跑时还有第二种接法：多步流程有人在干活没结时会停在
+        阶段边界（`agent_handoff.set_hold`），那一轮已经结束、信箱没人取 ——
+        这时把话存进挂起点，人点完成的续跑一起交给模型。两者都不成立才直说
+        没接住，前端回退成正常发送。
         """
         body = self._read_json()
         ws_id, _, store = self._req_ws(body)
@@ -6056,7 +6214,25 @@ class Handler(BaseHTTPRequestHandler):
         with _INBOX_LOCK:
             running = key in _INFLIGHT and key in _INBOX_LIVE
         if not running:
-            # 没在跑：不接这条。前端据此走正常发送（或本地队列），
+            # 没在跑也可能接得住：多步流程有未结人工作业时，那一轮停在阶段边界
+            # 等人（见 `_handoff_hold`），循环已经结束、信箱没人取。这时把话存进
+            # 挂起点，人点完成的续跑一起交给模型 —— 不这么做的话前端会退回正常
+            # 发送，等于悄悄新开一轮、流程从第 1 步重来（用户看到的「插一句，
+            # 流程却已结束」就是这么来的）。
+            held = 0
+            try:
+                _winfo = workspace_info(ws_id, self.roots) or {}
+                _ai_dir = _winfo.get("ai_dir") or ""
+                if _ai_dir:
+                    held = agent_handoff.add_hold_inject(_ai_dir, sess.id, text)
+            except Exception as e:
+                self._log_error(f"[chat/say] 插话存入挂起点失败：{e}", "chat",
+                                ws=ws_id)
+            if held:
+                self._json(200, {"ok": True, "running": False, "held": True,
+                                 "pending": held, "ws": ws_id})
+                return
+            # 真没在跑也没有挂起点：不接这条。前端据此走正常发送（或本地队列），
             # 免得出现「已插入」却根本没人处理的情况。
             self._json(200, {"ok": False, "running": False, "ws": ws_id})
             return
@@ -6099,8 +6275,30 @@ class Handler(BaseHTTPRequestHandler):
         还占着 _INFLIGHT 也照样能答上。
         """
         body = self._read_json()
-        ok = agent_actions.answer_ask(str(body.get("ask_id") or ""),
-                                      body.get("value"))
+        ask_id = str(body.get("ask_id") or "").strip()
+        # 【AI改】诊断埋点：这张卡是被谁答掉的。带子上明明没人点、日志里却出现
+        # ask.end status=answered —— 光看现有三行日志分不出是主界面、任务台，
+        # 还是旧缓存页面（旧卡片那条 POST 不带 ws）。UA + Referer + 端口能把三者
+        # 的请求分开；value 只记类型和长度，用户写的内容不进日志。
+        _val = body.get("value")
+        agent_log.record(
+            "ask.answer",
+            "id=%s custom=%s vtype=%s vlen=%d ws=%s port=%s ref=%s ua=%s"
+            % (ask_id[:6], bool(body.get("custom")), type(_val).__name__,
+               len(_val) if hasattr(_val, "__len__") else 0,
+               str(body.get("ws") or "-")[:48],
+               (self.client_address or ("-", 0))[1],
+               str(self.headers.get("Referer") or "-")[:90],
+               str(self.headers.get("User-Agent") or "-")[:60]),
+            base=str(body.get("ws") or ""))
+        # custom=True：用户点的是「✎ 写一句」，value 是他自己写的一句话。
+        # 标记必须透传：普通 ask_user 里这句话就是答案；清单卡（todo 的 ask
+        # 动作）上它**定不了清单**，原话交回模型分辨两种意思（见 _todo_ask 的
+        # said 分支）：改清单 → 重新列一整份再弹一张卡；改做法（仅回复 / 只更新
+        # 文档 / 停手）→ 照办、不再弹卡。ai
+        # 清单**不从这里写**：勾中的那几条由 _t_todo 自己落盘，前端只交 value。
+        ok = agent_actions.answer_ask(
+            ask_id, body.get("value"), bool(body.get("custom")))
         self._json(200, {"ok": bool(ok)})
 
     def _handle_handoff_done(self) -> None:
@@ -6117,7 +6315,7 @@ class Handler(BaseHTTPRequestHandler):
             续跑：回执作为一条 user 消息进历史，跑完照常落盘，用户刷新能看到。
 
         为什么不让模型自己轮询状态：轮询 = 多烧一轮请求，而且很容易退化成
-        「等我」，那正是 ask_user 的老问题（阻塞 600 秒）。
+        「等我」，那正是 ask_user 的老问题（阻塞等人作答）。
         """
         body = self._read_json()
         ws = str(body.get("ws") or "").strip()
@@ -6434,15 +6632,25 @@ class Handler(BaseHTTPRequestHandler):
     def _start_handoff_resume(self, sess, store, ws, sid, ai_dir,
                               entry, digest: str, hold) -> None:
         """起一条后台续跑线程。**调用方必须已经抢到会话锁**（跑完要还回去）。"""
+        # 人还在干活时用户插的话（`agent_handoff.add_hold_inject`）：当轮文本和
+        # 历史都要带 —— 只给当轮的话，人一刷新这句话就没了。
+        _inject = (hold or {}).get("inject") or []
         text = self._handoff_resume_text(
-            entry, digest, resuming_stage=(hold or {}).get("stage") or "")
+            entry, digest, resuming_stage=(hold or {}).get("stage") or "",
+            inject=_inject)
         # 进历史的那份只写**事实**；带指令和时间线摘要的完整版只给这一轮请求
         # 用（`_chat_inner` 的 turn_text → build_payload 只替换本次副本，不落盘）。
-        stored = self._handoff_stored_text(entry)
+        stored = self._handoff_stored_text(entry, inject=_inject)
 
         def _run():
             out = {}
+            # 续跑这条线程没有 SSE 连接：live 账本得自己开。不开的话
+            # /api/chat/live 一直回 running=False，前端就认定"这一轮早结束了"，
+            # 于是重铺一份还没有结果的历史、随后把 HANDOFF_WAIT 删掉 ——
+            # 这一轮的正文之后再也不会自己出现（就是"点了完成没恢复"）。
+            live_key = self._inflight_key(sess)
             try:
+                _chat_live_begin(live_key, ws, sid)
                 # reply_out 给了就不写 HTTP 响应（见 _chat_inner 的说明）
                 self._chat_inner(sess, stored, [], ws, store, text,
                                  start_stage=(hold or {}).get("stage") or "",
@@ -6451,6 +6659,8 @@ class Handler(BaseHTTPRequestHandler):
                                  # 不进流程（否则等于从第 1 步重来）
                                  flat=not hold,
                                  kind="handoff",
+                                 # 过程照抄进账本（镜像自己吞异常，不打断主流程）
+                                 on_ev=lambda ev: _chat_live_mirror(live_key, ev),
                                  reply_out=out)
                 if out.get("error"):
                     self._log_error(f"[handoff] 续跑出错：{out['error']}",
@@ -6463,20 +6673,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._log_error(f"[handoff] 续跑异常：{e}", "handoff", ws=ws)
             finally:
                 # 挂起点用完就清：留着的话，下一次「人点完成」会把已经跑过的
-                # 阶段再跑一遍。失败也清（宁可退回入口阶段，不能卡在旧桩上）。
+                # 阶段再跑一遍。
+                #
+                # **但有人在等时不能清**：本轮推进到阶段边界时 `_handoff_hold` 会
+                # 发现还有未结作业并写下一个新挂起点，那正是人点完成之后要接着跑的
+                # 位置。以前这里无条件清，等于把刚立好的桩拆掉 —— 人点完成时读到
+                # 空挂起点，被判「无有效挂起点」直接 skip，界面上就是「点了完成，
+                # 什么都没发生」。
                 # 分两个 try：clear_hold 抛异常时绝不能连带把会话锁也漏了，
                 # 锁一旦漏出去，后面每条回执都只能排队，看起来就是"点了没反应"。
                 try:
-                    agent_handoff.clear_hold(ai_dir, sid)
+                    if agent_handoff.open_items(ai_dir, sid):
+                        runtime_log.write("handoff.hold_keep",
+                                          "还有人没做完，挂起点留着", {"sid": sid})
+                    else:
+                        agent_handoff.clear_hold(ai_dir, sid)
                 except Exception as e:
                     self._log_error(f"[handoff] 清挂起点失败：{e}", "handoff",
                                     ws=ws or "")
+                    # 读不到有没有作业时退回旧语义：宁可退回入口阶段，不能卡在旧桩上
+                    try:
+                        agent_handoff.clear_hold(ai_dir, sid)
+                    except Exception:
+                        pass
+                # 先结账再放锁：放锁之后再标停，中间那一拍前端会看到
+                # running=True 却再也不涨，白等一轮。
+                _chat_live_end(live_key)
                 self._release_session(sess)
 
         threading.Thread(target=_run, daemon=True, name="handoff-resume").start()
 
     @staticmethod
-    def _handoff_stored_text(entry: dict) -> str:
+    def _handoff_stored_text(entry: dict, inject=None) -> str:
         """回执**进历史**的那一份：只写事实，一个字指令都不带。
 
         为什么必须分两份：历史里每条 user 都会被 `_history_messages` 原样回传
@@ -6489,12 +6717,19 @@ class Handler(BaseHTTPRequestHandler):
         """
         title = str((entry or {}).get("title") or "").strip()
         note = str((entry or {}).get("result") or "").strip()
-        return ("【人工作业回执】你派的人工作业「%s」我已经完成了。%s"
-                % (title, ("我的备注：" + note) if note else ""))
+        out = ("【人工作业回执】你派的人工作业「%s」我已经完成了。%s"
+               % (title, ("我的备注：" + note) if note else ""))
+        # 人在干活时用户又补的话（`agent_handoff.add_hold_inject`）：它和回执
+        # 同属「用户那边发生了什么」，所以进历史也进当轮文本，两处同源。
+        extra = [str(x).strip() for x in (inject or []) if str(x).strip()]
+        if extra:
+            out += ("\n另外，这一步在等人时用户又补了："
+                    + "".join("\n- " + t for t in extra))
+        return out
 
     @staticmethod
     def _handoff_resume_text(entry: dict, digest: str = "",
-                             resuming_stage: str = "") -> str:
+                             resuming_stage: str = "", inject=None) -> str:
         """回执**本轮请求**用的全文：事实 + 当轮指令 + 时间线摘要。
 
         ★ 这不是进历史的那份（那份是 `_handoff_stored_text`）。这里带的
@@ -6516,7 +6751,7 @@ class Handler(BaseHTTPRequestHandler):
                     + digest + "\n")
         # head 和进历史那份**同源**：两处文案各写一份的话，模型这一轮读到的
         # "人做完了什么"和历史里那条对不上，下一轮就会自我矛盾。
-        head = Handler._handoff_stored_text(entry) + "\n"
+        head = Handler._handoff_stored_text(entry, inject=inject) + "\n"
         if not resuming_stage:
             # 那一轮已经交过结论，现在不在任何步骤里：说清楚「这是补充信息」，
             # 否则模型会从头再查一遍、或者调 finish_stage 撞闸门。
@@ -6670,12 +6905,65 @@ class Handler(BaseHTTPRequestHandler):
             asks = []          # 这份只是提示，坏了也不能让状态接口 500
         return active, asks
 
+    def _handle_pending(self, query) -> None:
+        """全部会话的待办总账（`GET /api/pending`）：选择题 + 人工作业。
+
+        为什么单开一个接口：这两类东西原来是各自跟着「某一轮的流」画进会话消息区
+        的（人工作业在任务台还把所有会话的卡画进同一块 `#dtLog`），于是有三个老
+        毛病：换到别的会话就看不见还有谁在等我、刷新之后卡片要靠 live 补画（补画
+        一失败就永远不显示）、任务台上几张卡互相串台。改成一条固定的待办带
+        （`#pendDock` / `#dtPendDock`，见 26-pending.js）只读这一份快照 —— 画一次
+        就是终态，跟流断不断没关系。
+
+        参数 `ws` 可重复（主界面给当前工作区，任务台给它列表里的那几个）。
+        """
+        wants = []
+        for w in (query.get("ws") or []):
+            w = str(w or "").strip()
+            if w and w not in wants:
+                wants.append(w)
+        asks = []
+        try:
+            asks = agent_actions.asks_full_snapshot(wants)
+        except Exception as e:
+            # 这份只是待办带的内容，算坏了也不能让轮询接口 500（前端会一直重试）
+            print("[pending] 选择题快照失败：%s" % e)
+        rows = []
+        sessions = {}
+        for w in wants:
+            try:
+                _, info, store = self._resolver("/api/pending", {"ws": [w]})
+                metas = [m for m in (store.list_meta(lite=True) or [])
+                         if str(m.get("id") or "")]
+            except Exception as e:
+                print("[pending] 会话列表失败 ws=%s：%s" % (w, e))
+                continue
+            ai_dir = str(info.get("ai_dir") or "")
+            sessions[w] = {str(m.get("id")): str(m.get("title") or "") for m in metas}
+            for m in metas:
+                rows.append((w, ai_dir, str(m.get("id")), str(m.get("title") or "")))
+        handoffs = []
+        try:
+            handoffs = agent_handoff.pending_snapshot(rows)
+        except Exception as e:
+            print("[pending] 人工作业快照失败：%s" % e)
+        self._json(200, {"asks": asks,
+                         "handoffs": handoffs,
+                         "sessions": sessions,
+                         "now": int(time.time() * 1000)})
+
     def _handle_chat_live(self, query) -> None:
         """某个会话正在写的正文（`GET /api/chat/live?sid=&ws=`）。
 
-        独立窗口靠它跟上主窗口里正在生成的回答。返回的是**全量**文本（不是
-        增量）：一轮回答最多几十 KB，前端按 seq 判等、没变就不重绘，比维护
-        两套偏移量省心，也不会因为截断错位。
+        独立窗口靠它跟上主窗口里正在生成的回答。两种回法：
+          · 前端带了 `sn`（增量账本）→ 只回它缺的那几条补丁（`p`）+ 正文 /
+            思考过程的尾巴；追不上（段被裁头、服务重启、号是未来的）时自动
+            退回下面的全量。
+          · 没带 → 全量快照，顺带把新的 sn / off / tx / rlen / rx 发回去。
+        为什么必须做增量：全量 body 107 KB 里 47 KB 是**早就不变**的工具行
+        args/result（实测 63 段），生成期间每秒重传一遍，前端就得每秒重新
+        parse 一遍、重建 63 个段对象、再逐段比对 DOM —— 这才是"占用不高却
+        一刷新就顿"的来源（见 md/任务台轮询-十二个请求合成一个.md）。
 
         拿不到（这一轮早结束了 / 会话从没在这一进程里跑过）就返回空 +
         running=False —— 前端据此决定是"还在写"还是"已经写完，去拉历史"。
@@ -6701,8 +6989,9 @@ class Handler(BaseHTTPRequestHandler):
                 "reasoning": "", "stage": {}, "stages": [],
                 "asks": agent_actions.pending_asks(sid, ws_raw),
                 "ask_filter": {"req": ws_raw, "used": ws_raw},
-                **self._handoff_live(sid, ws_raw),
-                "running": False, "t0": 0, "seq": 0})
+                **self._live_extras(sid, ws_raw),
+                "running": False, "t0": 0, "seq": 0,
+                "inc": False, "sn": 0, "off": 0, "tx": 0, "rlen": 0, "rx": 0})
             return
         key = "%s|%s" % (store_key, sid)
         with _CHAT_LIVE_LOCK:
@@ -6712,11 +7001,60 @@ class Handler(BaseHTTPRequestHandler):
                 # segs 是就地追加的 list，锁外序列化会被下一段 delta 改到一半：
                 # 拷一份出去，慢一点无所谓
                 data["segs"] = [dict(s) for s in (j.get("segs") or [])]
+                # 同理：log 也是就地追加的 list，不拷会在锁外序列化到一半
+                data["log"] = [dict(p) for p in (j.get("log") or [])]
+        # ---- 增量：只回客户端手上还没有的那一点 ----
+        # 全量 107 KB 里绝大部分是**早就不变**的工具行 args/result（实测 63 段
+        # 里 47 KB 是这些静态文本），而生成期间每秒都要重传一遍。前端为此每拍
+        # 要把 107 KB 重新 JSON.parse、63 个段对象全新建一遍、再逐段比对 DOM ——
+        # 这就是"CPU 不高但一刷新就顿"的来源。改成补丁链之后，一拍通常只剩
+        # 「末尾正文又多了几十个字」。
+        # 四个参数都是后端上一拍自己发下去的数，前端原样带回来：
+        #   sn 补丁条号 / off 正文字符数 / tx 正文代号 / rlen 思考字符数 / rx
+        def _num(name):
+            try:
+                return int((query.get(name) or [""])[0])
+            except (TypeError, ValueError):
+                return -1
+
+        cli_sn, cli_off = _num("sn"), _num("off")
+        cli_tx, cli_rlen, cli_rx = _num("tx"), _num("rlen"), _num("rx")
+        if data is not None and cli_sn >= 0:
+            patches = _live_patches(data, cli_sn)
+            if patches is not None:
+                resp = {"inc": True, "sid": sid, "ws": data["ws"],
+                        "seq": data["seq"], "running": bool(data["running"]),
+                        "t0": int(data["t0"] * 1000),
+                        # 这几项本来就小（阶段/提示/待答项），每拍照带：
+                        # 进度条要走秒、待答卡片要在空闲时补画
+                        "stage": data.get("stage") or {},
+                        "stages": data.get("stages") or [],
+                        "busy": data.get("busy") or "",
+                        "asks": agent_actions.pending_asks(sid, ws_raw),
+                        "ask_filter": {"req": ws_raw, "used": ws_raw},
+                        "sn": int(data.get("sn") or 0),
+                        "p": [dict(p) for p in patches],}
+                text_all = data["text"]
+                # 正文要带哪个：偏移没作废就只发尾巴，否则整篇（少见：交卷时
+                # 换了一份、或超过 _CHAT_LIVE_MAX 被截头）
+                if cli_tx == int(data.get("tx") or 0) and 0 <= cli_off <= len(text_all):
+                    resp["textMore"] = text_all[cli_off:]
+                else:
+                    resp["textFull"] = text_all
+                resp["off"] = len(text_all)
+                resp["tx"] = int(data.get("tx") or 0)
+                rsn = data.get("reasoning") or ""
+                if cli_rx == int(data.get("rx") or 0) and 0 <= cli_rlen <= len(rsn):
+                    resp["reasoningMore"] = rsn[cli_rlen:]
+                else:
+                    resp["reasoningFull"] = rsn
+                resp["rlen"] = len(rsn)
+                resp["rx"] = int(data.get("rx") or 0)
+                resp.update(self._live_extras(sid, ws_raw))
+                self._json(200, resp)
+                return
         # 客户端把「我已经画到哪一版」带上（`?seq=N`）：这一轮已经结束、seq 也
         # 没变，就直接回一句「没变」，**不带 text / trace / reasoning / segs**。
-        # 不这么做的代价是双份的：正文上限 120KB、segs 上限 300 段，空闲时每秒
-        # 重传一遍纯属浪费带宽；前端更贵 —— 它拿到后要逐段走 sanitizeText +
-        # mdToHtml，会话越长这一秒越卡（这就是「任务台越用越涩」的直接来源）。
         # 只认同一个 seq：没带 / 带负数（前端切会话时是 -1）一律当作没同步过。
         # 运行中不短路：seq 不变也要把 running/stage 带回去，好让进度条走秒。
         try:
@@ -6731,7 +7069,7 @@ class Handler(BaseHTTPRequestHandler):
                              "seq": data.get("seq") or 0,
                              "asks": agent_actions.pending_asks(sid, ws_raw),
                              "ask_filter": {"req": ws_raw, "used": ws_raw},
-                             **self._handoff_live(sid, ws_raw),})
+                             **self._live_extras(sid, ws_raw),})
             return
         if data is None:
             # 过滤**只用请求方在 URL 里显式带的 ws**（`ws_raw`），不用 `_req_ws`
@@ -6752,7 +7090,7 @@ class Handler(BaseHTTPRequestHandler):
                              # 原值，used = 后端真正拿去过滤的值。两者现在恒等，
                              # 留作回归对照。
                              "ask_filter": {"req": ws_raw, "used": ws_raw},
-                             **self._handoff_live(sid, ws_raw),
+                             **self._live_extras(sid, ws_raw),
                              "running": False, "t0": 0, "seq": 0})
             return
         self._json(200, {"sid": sid, "ws": data["ws"], "text": data["text"],
@@ -6780,13 +7118,20 @@ class Handler(BaseHTTPRequestHandler):
                          "asks": agent_actions.pending_asks(
                              sid, ws_raw),
                          "ask_filter": {"req": ws_raw, "used": ws_raw},
-                             **self._handoff_live(sid, ws_raw),
+                             **self._live_extras(sid, ws_raw),
                           "running": bool(data["running"]), "seq": data["seq"],
+                          # 增量账本：前端下一次请求按这几个数接着追
+                          # （sn 补丁条号 / off 正文字符数 / tx 正文代号 /
+                          #   rlen 思考字符数 / rx 思考代号）
+                          "inc": False, "sn": int(data.get("sn") or 0),
+                          "off": len(data["text"]), "tx": int(data.get("tx") or 0),
+                          "rlen": len(data.get("reasoning") or ""),
+                          "rx": int(data.get("rx") or 0),
                          "t0": int(data["t0"] * 1000)})
 
     # ---- 主动压缩 ----
-    def _handoff_live(self, sid: str, ws_raw: str) -> dict:
-        """任务台 / 独立窗口要的人工作业卡片 + 到点提醒（挂在 live 响应里）。
+    def _live_extras(self, sid: str, ws_raw: str) -> dict:
+        """任务台 / 独立窗口要补画的东西：人工卡片 + 到点提醒 + 待办清单。
 
         为什么挂在 live 上、而不是再开一个接口：任务台本来就在每秒打这个
         接口，多一个接口就多一条 TCP（HTTP/1.0 没有 keep-alive，见
@@ -6800,10 +7145,23 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 info = {}
         ai_dir = info.get("ai_dir") or ""
+        dir_from_ws = bool(ai_dir)     # 是否由 ws_raw 解析出来（兜底值不回写）
+        # 前端没带 ws（或带的是空串）不能就此放弃：这个会话之前跑过一轮，
+        # `remember_dir` 里就有它的工作区（下面每拍都会记一次）。只认 ws_raw
+        # 的话，任务台开窗后清单永远是空的 —— 正文 / 进度条照样能读，用户
+        # 看到的就是"别的都跟着变，就清单不动"。
+        if not ai_dir and sid:
+            try:
+                ai_dir = agent_handoff._ai_dir_of(sid)
+            except Exception:
+                ai_dir = ""
         items = []
         if ai_dir and sid:
             try:
-                agent_handoff.remember_dir(sid, ai_dir)
+                # 只回写由 ws_raw 解析出来的值：下面那段的兜底是"前端没带 ws"
+                # 时的猜测，写进 _AI_DIRS 会被下一拍当成确定值，错一次就一直错。
+                if dir_from_ws:
+                    agent_handoff.remember_dir(sid, ai_dir)
                 # 只带最近 6 条：卡片是"人正在等着做的那几件"，不是台账
                 for it in agent_handoff.load(ai_dir, sid)[-6:]:
                     items.append(agent_actions._handoff_card(it, ws_raw, sid))
@@ -6814,7 +7172,14 @@ class Handler(BaseHTTPRequestHandler):
                    if str(d.get("sid") or "") == sid]
         except Exception:
             due = []
-        return {"handoffs": items, "handoff_due": due}
+        return {"handoffs": items, "handoff_due": due,
+                # 待办清单也走这里：它和上面两张卡是同一类东西 —— 界面要补画、
+                # 但不属于任何一条 SSE。任务台只轮询这一个接口，不带回去清单
+                # 就永远停在开窗那一刻（以前只有切会话时才刷一次）。
+                # 解析不出工作区时给 **None 而不是 []**：`[]` 偏"这个会话确实
+                # 没有清单"，前端会照着把面板清空；读不到只是"不知道"，得让
+                # 前端保留手上那一份，否则每拍都拿空值覆盖一次。
+                "todo": (agent_todo.load(ai_dir, sid) if (ai_dir and sid) else None)}
 
     def _handle_todo_set(self) -> None:
         """界面改写某个会话的待办清单（模型那条路走 `todo` 工具）。
@@ -7587,7 +7952,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 用 pythonw.exe 起的（start.bat 里的 fallback），name 对不上就一个
                 # 都杀不掉，新进程随后被实例锁挡回去（过期的 .ai/log/start.log 里
                 # 只留一句"已经有一个实例在跑"，重启看起来成功了其实没换代码）。
-                f.write('powershell -NoProfile -Command "Get-CimInstance Win32_Process | '
+                # 取进程列表的方式在运行期决定：Win7 的 PowerShell 2.0 没有
+                # Get-CimInstance（PS3 才加），写死它会让这条命令直接报错，
+                # 旧实例一个都杀不掉。写成"先探再用"，PS2/PS3+ 都能跑。
+                f.write('powershell -NoProfile -Command "'
+                        '$q = \'Get-WmiObject\'; '
+                        'if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) '
+                        '{ $q = \'Get-CimInstance\' }; '
+                        '& $q Win32_Process | '
                         'Where-Object { $_.CommandLine -like \'*web_agent.py*\' } | '
                         'ForEach-Object { Stop-Process -Id $_.ProcessId -Force '
                         '-ErrorAction SilentlyContinue }" >nul 2>&1\r\n')
@@ -7840,59 +8212,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"ok": True, "scope": "workspace", "memory_path": mem_path})
 
-    def _handle_save_init_prompt(self) -> None:
-        """保存"初始化关键词"（全局，所有工作区共用）。"""
-        text = self._read_json().get("text")
-        if text is None:
-            self._json(400, {"error": "缺少 text 字段"})
-            return
-        text = str(text)
-        if len(text) > 8000:
-            self._json(400, {"error": "关键词太长了（上限 8000 字符）"})
-            return
-        try:
-            path = agent_tools.write_init_prompt(text)
-        except (agent_tools.ToolError, OSError) as e:
-            self._json(400, {"error": str(e)})
-            return
-        self._json(200, {"ok": True, "path": path, "chars": len(text)})
-
-    def _handle_init_memory(self) -> None:
-        """手动整理工作区记忆（界面上"重新整理"的入口）。
-
-        首次对话本来就会自动跑一次；这里是 force 重跑，用于项目大改、
-        或者上一次生成得不准。会同步阻塞到跑完 —— 调用方请自行给足超时。
-        """
-        body = self._read_json()
-        force = bool(body.get("force"))
-        ws_id, cur, _ = self._req_ws(body)
-        ws = ws_id
-        if not ws:
-            self._json(400, {"error": "当前没有工作区"})
-            return
-
-        try:
-            info = init_workspace_memory(
-                self.cfg, self.roots, ws,
-                cur.get("ai_dir") or "", cur.get("memory_path") or "",
-                force=force, remote=cur.get("remote") or None)
-        except Exception as e:
-            self._fail("api", e)
-            return
-
-        if info.get("skipped") and not info.get("ok"):
-            self._json(409, {"error": info["skipped"], **info})
-            return
-
-        if not info.get("ok"):
-            # 模型没产出 / 上游报错：别让界面以为成功了
-            self._json(500, {"error": info.get("error") or "初始化失败，模型没有产出记忆",
-                             **info})
-            return
-
-        memory, _ = self._memory_text(ws)
-        self._json(200, {"ok": True, **info, "memory": memory, "workspace": ws})
-
     @staticmethod
     def _tools_snapshot() -> dict:
         """当前会发给模型的**全部**工具：内置 + 各自插件。
@@ -8011,9 +8330,12 @@ class Handler(BaseHTTPRequestHandler):
         见下面 `_stage_names` 那段。
         """
         # 阶段闸门：这一步的工具表里没有 name，就不执行。工具表只是「给模型看
-        # 什么」，模型完全可能凭历史记忆直接发一条不存在于本步的调用（实测：
-        # 「摸现状」里发了 edit_file，把三步的活在第一步全干完了），而
+        # 什么」，模型完全可能凭历史记忆直接发一条不存在于本步的调用，而
         # agent_actions.execute 只认名字、不认阶段。放行等于白名单形同虚设。
+        # 实测出血点：早先各阶段表不同时，「摸现状」里发了 edit_file，把三步的活
+        # 在第一步全干完了。现在四阶段共用一张表（modes/standard.json 只在智能体
+        # 级写 tools），这道闸退化成**兜底**：防 MCP always / drop_tools 造成的
+        # 步间差异，以及防配置写错（阶段 tools 漏了谁）。它不再是"分工靠闸门"。
         names = ctx.get("_stage_names")
         stage = ctx.get("stage") or {}
         # 交棒之后本阶段的工具表**再也不会变**：换阶段发生在编排层，要等这次
@@ -8068,7 +8390,9 @@ class Handler(BaseHTTPRequestHandler):
                     "工具只是没在这一步开放，别据此判断「没有工具可用」。）"
                     % (label, sid_now, name, len(listed), more, avail, tail))
             # 白名单只剩 finish_stage 却还有下一步 = 真正的工具表故障
-            # （阶段 tools 配错 / filter_schemas 退回全量也没命中）。这条必须
+            # （四阶段共用一张表之后，这条几乎只剩两种来源：配置根本没命中
+            #  —— 阶段 tools 写错 / filter_schemas 退回全量也没命中 —— 或 MCP
+            #  always 与 drop_tools 把本步裁空）。这条必须
             # 落到 runtime.log：老路径 ctx["on_error"] 写的是
             # <活动根>/.ai/log/，活动根取不到时 append_log 静默丢弃，事后
             # 根本查不到 —— 本次就只看到模型的自述、没有一行告警。
@@ -8102,8 +8426,7 @@ class Handler(BaseHTTPRequestHandler):
                                                           "stage": stage.get("id") or "",
                                                           "tool": name}}
         result = agent_actions.execute(name, args, ctx)
-        # 本阶段执行过哪些工具：finish_stage 的实质闸门要用它判断
-        # "这一步到底查过 / 动过没有"（见 agent_modes.stage_missing）。
+        # 本阶段执行过哪些工具：ask 闸门要拿它核对"声称问过"是否属实。
         # 按阶段累计、进阶段时清零，所以上一步查过的东西不能替这一步作保。
         if name != "finish_stage":
             bucket = ctx.get("stage_tools")
@@ -8129,7 +8452,7 @@ class Handler(BaseHTTPRequestHandler):
     #: 值得跨阶段复用的工具结果：只有"读取类"。写文件 / 跑编译的输出下一步
     #: 用不上，体积还大。值是单条最多带多少字。
     _EVIDENCE_TOOLS = {
-        "read_file": 8000, "diff_text": 8000, "run_read": 4000,
+        "read_file": 8000, "diff_text": 8000,
         "search_text": 3000, "find_files": 2000, "list_dir": 2000,
         "locate_symbol": 2000, "find_symbol": 2000, "check_files": 1500,
     }
@@ -8199,8 +8522,91 @@ class Handler(BaseHTTPRequestHandler):
             return got
         return _pick
 
+    def _stop_watch(self, sess, ws_id, cancel) -> threading.Event:
+        """起一个看门狗线程：把「显式停止位」桥接成 cancel，迟迟不退时留证据 / 兜底解锁。
+
+        流式（`_chat_stream_inner`）和非流式（`_chat_inner`）共用同一份。后者
+        原来只装了 should_cancel，而 stream_agent 只认 cancel —— 拿不到就不做
+        步间检查，一个卡住的工具就能把「停止」拖到它自己超时。
+
+        只置一次 cancel 就 return 的写法有个盲点：停止位立了、cancel 也置了，
+        可这一轮卡在不检查 cancel 的阻塞调用里，界面上依旧「运行中」、日志里
+        一个字都没有。所以置位之后继续盯着：每 5 秒记一条 chat.stop.slow；
+        到 _STOP_TAKEOVER_SEC 还没退就摘掉占用，界面先解锁（那一轮已经带着
+        停止位，跑完照样落盘）。
+
+        返回 stop Event：调用方收尾时 set 它，线程下一轮轮询（≤0.5s）就退出。
+        """
+        stop = threading.Event()
+
+        def _run() -> None:
+            k = self._inflight_key(sess)
+            cancel_at = 0.0
+            next_note = 5.0
+            released = False
+            while not stop.wait(0.5):
+                if not cancel_at:
+                    if self._stop_requested(sess):
+                        cancel_at = time.time()
+                        # 全仓**唯一**会 set cancel 的地方。到这里就说明
+                        # _STOP_REQ 里有这个会话的标记 —— 要么真有人点了停止，
+                        # 要么是上一轮留下的残留（配合 chat.round.end 的
+                        # stop_req 字段一起看就能分清）。
+                        try:
+                            runtime_log.write("chat.cancel.set", "看门狗置位取消", {
+                                "sid": str(getattr(sess, "sid", "")),
+                                "ws": str(ws_id),
+                            })
+                        except Exception:
+                            pass
+                        cancel.set()
+                    continue
+                waited = time.time() - cancel_at
+                # 只摘「还是旧那轮」的那一条：值比 cancel_at 大说明新的一轮
+                # 已经抢到锁了，绝不能动它。
+                if not released and waited >= _STOP_TAKEOVER_SEC:
+                    released = True
+                    did = False
+                    try:
+                        with _INFLIGHT_LOCK:
+                            cur = _INFLIGHT.get(k)
+                            if cur is not None and float(cur) < cancel_at:
+                                _INFLIGHT.pop(k, None)
+                                did = True
+                    except Exception:
+                        did = False
+                    if did:
+                        # 停止标记本身也必须清掉：它按 key 存、有效期 600 秒
+                        # （见 _stop_requested 的窗口）。这里只摘占用不清标记，
+                        # 下一轮 claim 之后到循环第一次检查之间的空隙里就会读到
+                        # 上一轮的标记 —— 表现正是「我没点停止，这一轮却直接
+                        # 变成（已停止，未完成）」。
+                        try:
+                            self._clear_stop(sess)
+                        except Exception:
+                            pass
+                        try:
+                            runtime_log.write(
+                                "chat.stop.force", "停止超时，已强制释放占用",
+                                {"key": k, "waited": round(waited, 1)})
+                        except Exception:
+                            pass
+                if waited < next_note:
+                    continue
+                next_note += 5.0
+                if next_note > 125.0:
+                    return
+                try:
+                    runtime_log.write("chat.stop.slow", "停止后仍未退出", {
+                        "key": k, "waited": round(waited, 1)})
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run, daemon=True).start()
+        return stop
+
     def _run_agent_once(self, messages, ctx, stage=None, flow="task",
-                        seed_files=None, carry=None) -> tuple:
+                        seed_files=None, carry=None, on_ev=None) -> tuple:
         """跑完一次 agent 循环。
 
         返回 (最终文本, 工具调用次数, 本轮统计, 压缩轨迹, 交付卡片, 思考原文)。
@@ -8232,6 +8638,10 @@ class Handler(BaseHTTPRequestHandler):
         for ev in agent_llm.stream_agent(
                 messages, ctx.get("cfg") or self.cfg, self._tools_for(ctx),
                 lambda name, args: self._exec_tool(name, args, ctx),
+                # 非流式这条路（/api/chat、人工作业回执续跑）也要能被打断：
+                # cancel 由 _chat_inner 建好塞进 ctx，看门狗线程负责置位。
+                # 不传的话 stream_agent 拿不到 cancel = 完全没有步间检查。
+                cancel=ctx.get("cancel"),
                 on_error=self._log_error, mode=turn_mode,
                 # 模式 id 走 mode_id，别和上面的"流程档位"混了：no_brake / no_confirm
                 # 这些模式级开关都按它读。
@@ -8245,6 +8655,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 否则模型会趁那轮请求把同一份结论再写一遍。
                 handoff=lambda: _handed_off_mid_stage(
                     ctx, allow_final=(turn_mode == "chat"))):
+            # 旁路镜像：后台续跑没有 SSE 连接，靠它把过程写进 live 账本
+            # （见 _chat_live_mirror）。放在判 kind 之前 —— error 事件也要记。
+            if on_ev is not None:
+                on_ev(ev)
             kind = ev.get("type")
             if kind == "delta":
                 parts.append(ev["text"])
@@ -8277,7 +8691,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run_flow(self, sess, mode_id, run_cfg, user_text, turn_text, images,
                   memory="", ws="", ai_dir="", ctx=None, local_dir="",
-                  start_stage="", start_notes=None, flat=False) -> tuple:
+                  start_stage="", start_notes=None, flat=False,
+                  on_ev=None) -> tuple:
         """跑这一轮：可能是一步，也可能是智能体声明的多步流程。
 
         返回 (正文, 工具次数, 统计, 轨迹, 交付卡片, 思考原文)。
@@ -8310,13 +8725,28 @@ class Handler(BaseHTTPRequestHandler):
         flow = agent_modes.flow_of(mode_id)
         # 新的一轮从零开始：清掉上一轮残留的待办清单。
         # 清单位于 `<工作区>/.ai/todo/<会话id>.json`，一份管所有轮次 —— 上一轮
-        # 列了却没标 done 的条目会跟到这一轮的第一个阶段，被待办闸门当成本轮
+        # 列了却没标 done 的条目会跟到这一轮的第一个阶段，被兜底下一跳当成本轮
         # 没做完，把「只给结论」的那一步压去改代码。
         # 只在入口清：续跑（`start_id` 非空）是同一轮的中途接管，清单还要继续管。
         # `flat` 的回执轮也不能清：那一轮早就交过结论了，用户眼前的任务台还挂着
         # 那张清单，人点了个「完成」却被抹掉 —— 他会以为活丢了。
         if not start_id and not flat:
             agent_actions.reset_todos(ctx)
+            # 主界面的清单是 **SSE 事件驱动**的（模型每次调 todo 才推一条），
+            # 上面清盘却一条都不推 —— 于是新一轮开始了，界面上挂着的那几张
+            # 上轮的勾选列表还留在原地，看着像"清单不跟着新一轮走"。
+            # 补一条空清单事件（任务台走轮询，不依赖这条）。
+            # 两条出口各管各的：`on_ev` 是后台续跑的旁路镜像（流式路径它是
+            # None）；SSE 那条必须拿 `_sse_started` 挡一道 —— `_sse_send`
+            # 是裸写 wfile 的，在没有 SSE 连接的请求里调用会把 `data: {...}`
+            # 塞进 JSON 响应体，把整个回包写坏。
+            if on_ev is not None:
+                try:
+                    on_ev({"type": "todo", "items": []})
+                except Exception:
+                    pass          # 推事件失败不能把这一轮弄死
+            if getattr(self, "_sse_started", False):
+                self._sse_send({"todo": {"items": []}})
         # 已经走完的阶段的结论：续跑时 `stage_block` 要拿它拼 prompt，少了它
         # 模型不知道前面几步得出了什么，会把同样的调查再做一遍。
         notes = [n for n in (start_notes or []) if isinstance(n, dict)]
@@ -8330,18 +8760,19 @@ class Handler(BaseHTTPRequestHandler):
         while True:
             stage = agent_modes.stage_of(mode_id, stage_id) if stage_id else None
             # 当前这一步钉在 ctx 上：_tools_for 按它裁工具，finish_stage 往里写结论
-            # tools 也带上：finish_stage 的闸门要判断"这道闸本阶段压根没法过吗"
-            # （工具表里没有任何 write/adb 类工具时拦就是死循环，见 _one_need）。
             ctx["stage"] = ({"id": stage["id"], "name": stage["name"],
                              "next": list(stage["next"]),
-                             "need": str(stage.get("need") or ""),
-                             "tools": list(stage.get("tools") or []),
+                             # 保留 None 语义：阶段没写 tools = 沿用智能体级
+                             # 白名单。折成 [] 会让 agent_actions._has_ask_user /
+                             # _has_todo 判成"本步没有 ask_user/todo"，把闸门
+                             # 静默关掉（见 agent_actions.py 那两处 is None 分支）。
+                             "tools": (list(stage["tools"])
+                                       if stage.get("tools") is not None else None),
                              "index": agent_modes.stage_index(mode_id, stage_id),
                              "total": len(agent_modes.stages_of(mode_id)),
                              "done": False, "conclusion": "", "next_id": ""}
                             if stage else None)
-            ctx["stage_tools"] = []      # 本阶段执行过的工具（实质闸门用）
-            ctx["stage_retry"] = 0       # 缺实质动作退回的次数
+            ctx["stage_tools"] = []      # 本阶段执行过的工具（ask 闸门核对用）
             # 模式说明（跨阶段不变）进 system；阶段块（每步都换）走 stage_note，
             # 挂到最后一条 user 消息尾巴上 —— 它要是进 system，每交一次棒，
             # 后面整段历史的前缀缓存就全废了（实测 design 一轮命中率掉到 25%）。
@@ -8356,10 +8787,16 @@ class Handler(BaseHTTPRequestHandler):
                 global_memory=agent_tools.read_global_memory(), images=images,
                 edit_note=_edit_note(ai_dir, sess.id), local_dir=local_dir,
                 turn_text=turn_text, mode_prompt=mode_prompt,
-                stage_note=stage_note)
+                # AI 记忆每步都带（不再只给交付步）：上限 50 条 × ≤20 字，两份
+                # 全量一千字上下；进 system 会废掉历史前缀缓存，所以走 ai_memory
+                # 挂在 user 消息最前面。
+                stage_note=stage_note,
+                ai_memory=agent_tools.ai_memory_digest(
+                    ctx.get("workspace") or ws))
             r, st, s2, tr, cd, rs = self._run_agent_once(
                 messages, ctx, stage=stage, flow=flow,
-                seed_files=list(ctx.get("wrote") or []), carry=stats)
+                seed_files=list(ctx.get("wrote") or []), carry=stats,
+                on_ev=on_ev)
             if r:
                 parts.append(r)
             reasoning_all += rs
@@ -8389,9 +8826,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 花一次调用，换来的是真正的"结论 + 它自己选的 next"。
                 r2, st2, s2b, tr2, cd2, rs2 = self._run_agent_once(
                     messages + [{"role": "user",
-                                 "content": _flow_nudge(stage, delivered=bool(cd))}],
+                                 "content": _flow_nudge(
+                                 stage, delivered=bool(cd),
+                                 reject=((ctx.get("stage") or {}).get("reject") or ""))}],
                     ctx, stage=stage, flow=flow,
-                    seed_files=list(ctx.get("wrote") or []), carry=stats)
+                    seed_files=list(ctx.get("wrote") or []), carry=stats,
+                    on_ev=on_ev)
                 if r2:
                     parts.append(r2)
                 reasoning_all += rs2
@@ -8404,34 +8844,6 @@ class Handler(BaseHTTPRequestHandler):
                 if tr2:
                     trace_all = (trace_all + "\n" + tr2).strip() if trace_all else tr2
                 info = ctx.get("stage") or {}
-            if not info.get("done"):
-                # 催过一次仍不交棒，而且这一步要求的实质动作压根没做：
-                # 不再按默认顺序往下走（那等于五步流程全程空转），再退一次
-                # 把缺的东西说清楚。最多退 2 次，退完仍不做才放行 —— 绝不卡死。
-                miss = agent_modes.stage_missing(stage, ctx.get("stage_tools"))
-                while miss and int(ctx.get("stage_retry") or 0) < 2:
-                    ctx["stage_retry"] = int(ctx.get("stage_retry") or 0) + 1
-                    print("[flow] 阶段 %s 缺实质动作，退回：%s"
-                          % (stage_id, miss[:40]))
-                    r3, st3, s3, tr3, cd3, rs3 = self._run_agent_once(
-                        messages + [{"role": "user",
-                                     "content": "【本步还缺实质动作】" + miss}],
-                        ctx, stage=stage, flow=flow,
-                        seed_files=list(ctx.get("wrote") or []), carry=stats)
-                    if r3:
-                        parts.append(r3)
-                    reasoning_all += rs3
-                    if cd3:
-                        cd = cd3
-                    steps += st3
-                    stats = agent_llm._merge_stats(stats, s3)
-                    if tr3:
-                        trace_all = ((trace_all + "\n" + tr3).strip()
-                                     if trace_all else tr3)
-                    info = ctx.get("stage") or {}
-                    if info.get("done"):
-                        break
-                    miss = agent_modes.stage_missing(stage, ctx.get("stage_tools"))
             if info.get("done"):
                 conclusion = info.get("conclusion") or ""
                 nxt = str(info.get("next_id") or "")
@@ -8439,40 +8851,29 @@ class Handler(BaseHTTPRequestHandler):
                 # 催过还不交棒：按默认顺序走，结论用这一步正文的尾部顶上。
                 # 停在这里的话，用户看到的是一段话之后悄无声息地结束。
                 print("[flow] 阶段 %s 没有调用 finish_stage，按默认顺序继续" % stage_id)
-                conclusion = _flow_note(parts[-1] if parts else "")
+                # parts 是「每片 delta + 每轮整段」的混拼列表，取 parts[-1] 只能
+                # 拿到最后一小片（半句话），卡片里就是没头没尾的孤片。按最终正文
+                # 的拼法（见函数结尾的 return）拼起来再取尾部。
+                conclusion = _flow_note("\n\n".join(parts) if parts else "")
                 nxt = _flow_default_next(stage, ctx)
-            if not nxt:
-                card = cd          # 只有走到终点的那一步，卡片才是交付
-                break
             notes.append({"id": stage["id"], "name": stage["name"],
                           "conclusion": conclusion})
-            # 阶段跳转不设次数上限：长任务本来就要跳很多次，刹在次数上会把
-            # 「还没干完」切成「已交付」。靠 cancel / need 闸门 / 交付核对兜。
             # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：停在本步、不推进。
             # 挂起点记 stage["id"]（本步），不是 nxt —— 人在等，下一步不该开始。
+            # 必须排在 `if not nxt` 之前：模型可能先交棒再派活，最后一步 nxt 为空时
+            # 先 break 就写不出挂起点，人点「完成」后仍被判「无有效挂起点」skip。
             _hold = _handoff_hold(ai_dir, sess.id, mode_id, stage["id"], notes)
             if _hold:
                 parts.append(_hold)
                 break
+            if not nxt:
+                card = cd          # 只有走到终点的那一步，卡片才是交付
+                break
+            # 阶段跳转不设次数上限：长任务本来就要跳很多次，刹在次数上会把
+            # 「还没干完」切成「已交付」。靠 cancel / need 闸门 / 交付核对兜。
             stage_id = nxt
         return "\n\n".join(parts).strip(), steps, stats, trace_all, card, \
             reasoning_all[-12000:]
-
-    def _ensure_memory(self, ws: str) -> dict | None:
-        """这个工作区还没初始化过记忆就初始化一次。
-
-        只在这个工作区**第一次**对话时真正跑模型；之后读 init.json 直接返回，
-        开销就是一次文件读。失败也记成"已尝试"，不会每轮都让用户等。
-        """
-        info = workspace_info(ws, self.roots) if ws else current_workspace()
-        ai_dir = info.get("ai_dir") or ""
-        mem_path = info.get("memory_path") or ""
-        # workspace_info 给的是 workspace（见 _ws_with_path），两个都认
-        ws = ws or info.get("path") or info.get("workspace") or ""
-        if not ws or not ai_dir or not mem_path:
-            return None
-        return init_workspace_memory(self.cfg, self.roots, ws, ai_dir, mem_path,
-                                     remote=info.get("remote") or None)
 
     # ---- 聊天 ----
     def _handle_chat(self) -> None:
@@ -8506,7 +8907,7 @@ class Handler(BaseHTTPRequestHandler):
     def _chat_inner(self, sess, user_text, images, ws_id, store=None,
                     turn_text="", agent="", reply_out=None,
                     start_stage="", start_notes=None, flat=False,
-                    kind: str = "") -> None:
+                    kind: str = "", on_ev=None) -> None:
         """一轮非流式对话。``reply_out`` 给了就把结果塞进它、不写 HTTP 响应。
 
         为什么要这个参数：人工作业「人做完 → AI 接着跑」是在**后台线程**里
@@ -8523,24 +8924,28 @@ class Handler(BaseHTTPRequestHandler):
         # kind 同理（"handoff"）：它让这条不被当成用户说的话（不合并 / 不进
         # 会话名 / 不推进 sent / 界面画成灰字事件），见 Session.append。
         sess.append("user", user_text, kind=kind)
+        _watch_stop = None        # 看门狗线程的停止位（起来之后才赋值）
         try:
             # 非流式这条路也一样：把当前会话钉成 active（详见流式那条的注释）
             self._touch_ws(ws_id, sess.id)
         except Exception as e:
             self._log_error(f"[chat] 记住活动会话失败：{e}", "chat", ws=ws_id)
-        init_info = None
         try:
             self._compact(sess, ws=ws_id)
             memory, ws = self._memory_text(ws_id)
-            try:
-                init_info = self._ensure_memory(ws)
-                if init_info and init_info.get("ok") and not init_info.get("skipped"):
-                    memory, ws = self._memory_text(ws)      # 刚写进去的，重新读
-            except Exception as e:
-                print(f"[warn] 工作区初始化失败：{e}")
             _winfo = workspace_info(ws, self.roots) or {}
             _ai_dir = _winfo.get("ai_dir") or ""
+            # 记下 sid → ai_dir：任务台的清单 / 人工卡片靠 /api/chat/live 读盘，
+            # 那条请求可能不自带 ws，只能凭 sid 找回工作区（见 _live_extras 的兜底）。
+            agent_handoff.remember_dir(sess.id, _ai_dir)
+            # 停止位 → cancel 的桥接（同流式那条）：这条路原来只装了
+            # should_cancel，而 stream_agent 只认 cancel —— 拿不到就**不做
+            # 步间检查**，一个卡住的工具能把「停止」拖到它自己超时（表现正是
+            # 界面挂着「运行中 N 分钟」，点几次停止都没反应）。
+            _cancel = threading.Event()
+            _watch_stop = self._stop_watch(sess, ws_id, _cancel)
             ctx = {"roots": self.roots,
+                   "cancel": _cancel,
                    # 默认目标兜底用项目根：_default_target 在 workspace 为空、
                    # roots 又是 ["*"] 时会退回 ctx["cwd"] 或 os.getcwd()。
                    # os.getcwd() 取决于服务的启动目录（换一种方式启动就变了），
@@ -8556,6 +8961,8 @@ class Handler(BaseHTTPRequestHandler):
                    "ai_dir": _ai_dir,
                    # 远程工作区（ssh://）：工具层据此把读写/执行/搜索转到远程
                    "remote": _winfo.get("remote") or None,
+                   # 远程工作区在本机的数据根：run_command 的 local:true + 空 cwd 用它
+                   "local_dir": _winfo.get("local_dir") or "",
                    "session_id": sess.id,
                    # 本会话按需加载的非常用工具（**同一个 list 对象**）：
                    # _exec_tool 往里 append，下一轮/下一步组装工具表时带上。
@@ -8568,13 +8975,21 @@ class Handler(BaseHTTPRequestHandler):
                     # 人工作业状态：非流式这条也走 stream_agent（_run_agent_once），
                     # 同样要能看见「人做完了」
                     "handoff_notes": lambda: agent_handoff.notes_for(
-                        _ai_dir, sess.id)}
+                        _ai_dir, sess.id),
+                    # 停止键：ask 卡片的等待循环每 0.2s 轮询它（见 _ask_wait）。
+                    # 这条 ctx 以前没装，一旦问出去就只能干等满 ASK_MAX_WAIT（2 小时）——
+                    # 用户点「停止」也停不下来。非流式没有 SSE 的 cancel 事件
+                    # （那个只在流式 ctx 里），用同一个 _stop_requested 判据。
+                    "should_cancel": lambda: self._stop_requested(sess)}
             reply, steps, stats, trace, card, reasoning = self._run_flow(
                 sess, mode_id, run_cfg, user_text, turn_text, images,
                 memory=memory, ws=ws, ai_dir=_ai_dir, ctx=ctx,
                 local_dir=_winfo.get("local_dir") or "",
-                start_stage=start_stage, start_notes=start_notes, flat=flat)
+                start_stage=start_stage, start_notes=start_notes, flat=flat,
+                on_ev=on_ev)
         except Exception as e:
+            if _watch_stop is not None:
+                _watch_stop.set()   # 本轮结束，看门狗线程立即退出
             # 只删「本轮刚 append 的那句」：两个标签页共用一个会话时，
             # 最后一条可能已经是别人的话了，无脑 pop 会吃掉别人的提问。
             # 删完必须落盘：drop_last 只动内存，不 save 的话磁盘上会留一条
@@ -8594,6 +9009,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(502, err)
             return
 
+        if _watch_stop is not None:
+            _watch_stop.set()       # 本轮结束，看门狗线程立即退出
+
         # stats 跟着这条回复一起进历史：界面的统计行（耗时 / tokens / 缓存）
         # 刷新后就靠它还原，否则只有流式那一刻能看到。
         # 正文只落「总结」，卡片单独存 card 字段（前端刷新时用它还原卡片）：
@@ -8610,7 +9028,6 @@ class Handler(BaseHTTPRequestHandler):
         self._save_store(store)
         out = {"reply": reply, "model": self.cfg.get("model"),
                "tool_steps": steps, "stats": stats,
-               "init": init_info,
                "usage": sess.usage(self.cfg)}
         if reply_out is not None:
             reply_out.update(out)
@@ -8724,24 +9141,10 @@ class Handler(BaseHTTPRequestHandler):
         answer = []
         memory, ws = self._memory_text(ws_id)
 
-        # 第一次进这个工作区：先让模型摸一遍、写份记忆，再回答用户这句话。
-        # 先发一条 notice —— 初始化是好几轮工具调用，界面不能看起来像卡住了。
-        try:
-            ws_info = workspace_info(ws_id, self.roots) if ws_id else current_workspace()
-            if (ws_info.get("ai_dir") and not read_init_state(ws_info["ai_dir"]).get("attempted")
-                    and memory_is_blank(memory)):
-                self._sse_send({"notice": "首次进入该工作区，正在整理项目记忆…"})
-            init_info = self._ensure_memory(ws)
-            if init_info and init_info.get("ok") and not init_info.get("skipped"):
-                memory, ws = self._memory_text(ws)      # 刚写进去的，重新读
-                self._sse_send({"notice": "工作区记忆已生成，后续对话会直接复用"})
-            elif init_info and init_info.get("error"):
-                self._sse_send({"notice": f"工作区记忆生成失败（不影响对话）：{init_info['error']}"})
-        except Exception as e:
-            self._sse_send({"notice": f"工作区初始化跳过：{e}"})
-
         _winfo = workspace_info(ws, self.roots) or {}
         _ai_dir = _winfo.get("ai_dir") or ""
+        # 同非流式那条：任务台的 live 请求可能不自带 ws，靠 sid 找回工作区。
+        agent_handoff.remember_dir(sess.id, _ai_dir)
         # 前端断开 / 用户点「停止」都走这个 Event：置位后 stream_agent 在
         # **下一步开始前**退出，正在跑的命令也会被 should_cancel 打断。
         cancel = threading.Event()
@@ -8770,6 +9173,8 @@ class Handler(BaseHTTPRequestHandler):
                "ai_dir": _ai_dir,
                # 远程工作区（ssh://）：工具层据此把读写/执行/搜索转到远程
                "remote": _winfo.get("remote") or None,
+               # 远程工作区在本机的数据根：run_command 的 local:true + 空 cwd 用它
+               "local_dir": _winfo.get("local_dir") or "",
                "session_id": sess.id,
                # 本会话按需加载的非常用工具（同非流式那条：同一个 list 对象）
                # fetch_url / web_search 用它决定走 DeepSeek 官方接口还是本地抓取
@@ -8817,7 +9222,9 @@ class Handler(BaseHTTPRequestHandler):
                 turn_text=turn_text, edit_note=_edit_note(_ai_dir, sess.id),
                 local_dir=_winfo.get("local_dir") or "",
                 mode_prompt=agent_modes.prompt_block(mode_id),
-                stage_note=stage_note)
+                stage_note=stage_note,
+                ai_memory=agent_tools.ai_memory_digest(
+                    ctx.get("workspace") or ws))
 
         def _acc_stats(acc: dict, one: dict) -> dict:
             """把一次 stream_agent 的 stats 累进「本轮各阶段合计」。
@@ -8851,13 +9258,15 @@ class Handler(BaseHTTPRequestHandler):
                     # 当前这一步钉在 ctx 上（_tools_for 按它裁工具，finish_stage 写回）
                     ctx["stage"] = {"id": stage["id"], "name": stage["name"],
                                     "next": list(stage["next"]), "index": idx,
-                                    "need": str(stage.get("need") or ""),
-                                    # 闸门要判断"本阶段工具表里有没有能过闸的"
-                                    "tools": list(stage.get("tools") or []),
+                                    # 同非流式那条：None 保留（阶段没写 tools =
+                                    # 沿用智能体级），别折成 []，否则 ask / todo
+                                    # 闸门会被判成"本步没有"而静默关掉。
+                                    "tools": (list(stage["tools"])
+                                              if stage.get("tools") is not None
+                                              else None),
                                     "total": total_now, "done": False,
                                     "conclusion": "", "next_id": ""}
                     ctx["stage_tools"] = []
-                    ctx["stage_retry"] = 0
                     yield {"type": "stage", "id": stage["id"], "name": stage["name"],
                            "index": idx + 1, "total": total_now,
                            "label": "第 %d/%d 步 · %s"
@@ -8919,7 +9328,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 免得催促轮的结论里丢了它刚说的话。
                     for ev in agent_llm.stream_agent(
                             _build(stage, sid) + [{"role": "user",
-                                                   "content": _flow_nudge(stage, delivered=had_card)}],
+                                                   "content": _flow_nudge(
+                                     stage, delivered=had_card,
+                                     reject=((ctx.get("stage") or {}).get("reject") or ""))}],
                             run_cfg, self._tools_for(ctx),
                             lambda name, args: self._exec_tool(name, args, ctx),
                             cancel=cancel, on_error=self._log_error, mode=turn_mode,
@@ -8942,42 +9353,6 @@ class Handler(BaseHTTPRequestHandler):
                     # 停止后不再退回（同上：会出 0 次的空卡片）
                         return
                     info = ctx.get("stage") or {}
-                if not info.get("done"):
-                    # 同非流式那条：缺实质动作就再退一次，别让阶段"形式走完"。
-                    miss = agent_modes.stage_missing(stage, ctx.get("stage_tools"))
-                    while miss and int(ctx.get("stage_retry") or 0) < 2:
-                        ctx["stage_retry"] = int(ctx.get("stage_retry") or 0) + 1
-                        print("[flow] 阶段 %s 缺实质动作，退回：%s"
-                              % (sid, miss[:40]))
-                        for ev in agent_llm.stream_agent(
-                                _build(stage, sid) + [{"role": "user", "content":
-                                                       "【本步还缺实质动作】" + miss}],
-                                run_cfg, self._tools_for(ctx),
-                                lambda name, args: self._exec_tool(name, args, ctx),
-                                cancel=cancel, on_error=self._log_error,
-                                mode=turn_mode,
-                                seed_files=list(ctx.get("wrote") or []),
-                                inbox=lambda: self._drain_inbox(sess),
-                                carry=flow_stats,
-                                notes=ctx.get("handoff_notes"),
-                                handoff=lambda: _handed_off_mid_stage(
-                                    ctx, allow_final=(turn_mode == "chat"))):
-                            if ev.get("type") == "stage":
-                                continue
-                            if ev.get("type") == "delta" and ev.get("text"):
-                                buf.append(str(ev["text"]))
-                            if ev.get("type") == "final" and ev.get("card"):
-                                had_card = True
-                            if ev.get("type") == "stats":
-                                flow_stats = _acc_stats(flow_stats, ev.get("stats") or {})
-                            yield ev
-                        if cancel.is_set() or self._stop_requested(sess):
-                    # 停止后不再退回（同上）
-                            return
-                        info = ctx.get("stage") or {}
-                        if info.get("done"):
-                            break
-                        miss = agent_modes.stage_missing(stage, ctx.get("stage_tools"))
                 if info.get("done"):
                     conclusion = info.get("conclusion") or ""
                     nxt = str(info.get("next_id") or "")
@@ -8986,6 +9361,22 @@ class Handler(BaseHTTPRequestHandler):
                     print("[flow] 阶段 %s 没有调用 finish_stage，按默认顺序继续" % sid)
                     conclusion = _flow_note("".join(buf))
                     nxt = _flow_default_next(stage, ctx)
+                stage_notes.append({"id": stage["id"], "name": stage["name"],
+                                    "conclusion": conclusion})
+                # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：正常路径走不到
+                # 这里 —— 有未结活时 finish_stage 在工具层就被拒了。能到这一步
+                # 说明模型没交棒、框架正要按默认顺序推进，那也得停在本步。
+                # 挂起点记 `stage["id"]`（本步），不是 `nxt`。
+                # 必须排在 stage_done 与 `if not nxt` 之前：模型可能先交棒再派活，
+                # 最后一步 nxt 为空时先 return 就写不出挂起点，人点「完成」后仍被判
+                # 「无有效挂起点」skip；何况人在等时也不该弹「本步完成」的 final 卡片。
+                # 这里直接写 SSE 而不 yield 事件：事件循环没有 notice 分支，
+                # yield 出去会被静默丢掉（工具用的是同一个 `_sse_send` 口子）。
+                _hold = _handoff_hold(_ai_dir, sess.id, mode_id,
+                                      stage["id"], stage_notes)
+                if _hold:
+                    self._sse_send({"notice": _hold})
+                    return
                 yield {"type": "stage_done", "id": stage["id"],
                        "name": stage["name"], "conclusion": conclusion,
                        "auto": not info.get("done"),
@@ -8993,24 +9384,10 @@ class Handler(BaseHTTPRequestHandler):
                        # 前端据此把结论**直接铺开**当答案看：聊天模式的交付步
                        # 写的就是用户要看的那份答案，折成一行等于藏起来。
                        "final": not nxt,
-                       # 只有 chat 才展开：task / design / debug / docs 的最后
-                       # 一步配了交付卡片，展开会和卡片里那段总结重复展示。
+                       # 只有 chat 才展开：task / design / docs 的最后一步配了交付
+                       # 卡片，展开会和卡片里那段总结重复展示。
                        "flow": flow}
                 if not nxt:
-                    return
-                stage_notes.append({"id": stage["id"], "name": stage["name"],
-                                    "conclusion": conclusion})
-                # 不设跳转上限，理由见 agent_modes.MAX_NOTES 上那段说明。
-                # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：正常路径走不到
-                # 这里 —— 有未结活时 finish_stage 在工具层就被拒了。能到这一步
-                # 说明模型没交棒、框架正要按默认顺序推进，那也得停在本步。
-                # 挂起点记 `stage["id"]`（本步），不是 `nxt`。
-                # 这里直接写 SSE 而不 yield 事件：事件循环没有 notice 分支，
-                # yield 出去会被静默丢掉（工具用的是同一个 `_sse_send` 口子）。
-                _hold = _handoff_hold(_ai_dir, sess.id, mode_id,
-                                      stage["id"], stage_notes)
-                if _hold:
-                    self._sse_send({"notice": _hold})
                     return
                 sid = nxt
 
@@ -9026,82 +9403,9 @@ class Handler(BaseHTTPRequestHandler):
         store_text = ""          # 落盘用的正文：卡片载荷里的「总结」这一段的全部
 
         # 看门狗：stream_agent 只认 cancel 这个 Event，而「显式停止」是另一条
-        # 通路（/api/chat/stop 打进来的标记）。用一个小线程把它桥接过来，
-        # 这样不用改 agent_llm 的签名，也能在**工具执行中途**尽快停下
-        # （工具内部读 should_cancel，而 should_cancel 已经包含停止标记）。
-        _watch_stop = threading.Event()
-
-        def _watch() -> None:
-            """把显式停止位桥接成 cancel，并在迟迟不退时留下证据 / 兜底解锁。
-
-            只置一次 cancel 就 return 的老写法有个盲点：停止位立了、cancel 也
-            置了，可这一轮卡在不检查 cancel 的阻塞调用里，界面上依旧「运行中」，
-            日志里却一个字都没有。所以置位之后继续盯着：每 5 秒记一条
-            chat.stop.slow；到 _STOP_TAKEOVER_SEC 还没退就把占用摘掉，界面先
-            解锁（那一轮已经带着停止位，跑完照样落盘）。
-            """
-            k = self._inflight_key(sess)
-            cancel_at = 0.0
-            next_note = 5.0
-            released = False
-            while not _watch_stop.wait(0.5):
-                if not cancel_at:
-                    if self._stop_requested(sess):
-                        cancel_at = time.time()
-                        # 全仓**唯一**会 set cancel 的地方。到这里就说明
-                        # _STOP_REQ 里有这个会话的标记 —— 要么真有人点了停止，
-                        # 要么是上一轮留下的残留（配合 chat.round.end 的
-                        # stop_req 字段一起看就能分清）。
-                        try:
-                            runtime_log.write("chat.cancel.set", "看门狗置位取消", {
-                                "sid": str(getattr(sess, "sid", "")),
-                                "ws": str(ws_id),
-                            })
-                        except Exception:
-                            pass
-                        cancel.set()
-                    continue
-                waited = time.time() - cancel_at
-                # 只摘「还是旧那轮」的那一条：值比 cancel_at 大说明新的一轮
-                # 已经抢到锁了，绝不能动它。
-                if not released and waited >= _STOP_TAKEOVER_SEC:
-                    released = True
-                    did = False
-                    try:
-                        with _INFLIGHT_LOCK:
-                            cur = _INFLIGHT.get(k)
-                            if cur is not None and float(cur) < cancel_at:
-                                _INFLIGHT.pop(k, None)
-                                did = True
-                    except Exception:
-                        did = False
-                    if did:
-                        # 停止标记本身也必须清掉：它按 key 存、有效期 600 秒
-                        # （见 _stop_requested 的窗口）。这里只摘占用不清标记，下一轮
-                        # claim 之后到循环第一次检查之间的空隙里就会读到上一轮的标记 ——
-                        # 表现正是「我没点停止，这一轮却直接变成（已停止，未完成）」。
-                        try:
-                            self._clear_stop(sess)
-                        except Exception:
-                            pass
-                        try:
-                            runtime_log.write(
-                                "chat.stop.force", "停止超时，已强制释放占用",
-                                {"key": k, "waited": round(waited, 1)})
-                        except Exception:
-                            pass
-                if waited < next_note:
-                    continue
-                next_note += 5.0
-                if next_note > 125.0:
-                    return
-                try:
-                    runtime_log.write("chat.stop.slow", "停止后仍未退出", {
-                        "key": k, "waited": round(waited, 1)})
-                except Exception:
-                    pass
-
-        threading.Thread(target=_watch, daemon=True).start()
+        # 通路（/api/chat/stop 打进来的标记）。由 _stop_watch 把它桥接过来 ——
+        # 非流式那条（_chat_inner）共用同一份实现，那边原来根本没有看门狗。
+        _watch_stop = self._stop_watch(sess, ws_id, cancel)
         try:
             for ev in _flow_events():
                 kind = ev.get("type")
@@ -9217,8 +9521,12 @@ class Handler(BaseHTTPRequestHandler):
                         gone = True
                 elif kind == "tool_result":
                     _chat_live_tool(live_key, "result", ev)
-                    if not self._sse_send({"tool_result": {"id": ev["id"], "ok": ev["ok"],
-                                                           "summary": ev["summary"]}}):
+                    if not self._sse_send({"tool_result": {
+                            "id": ev["id"], "ok": ev["ok"],
+                            "summary": ev["summary"],
+                            # detail 只失败时非空（content 里的报错原文）：
+                            # 前端把它拼在摘要后面，失败行放开换行整段显示。
+                            "detail": ev.get("detail") or ""}}):
                         gone = True
                 elif kind == "inbox":
                     # 用户中途插的话已经被这一轮吸收（agent_llm 在下一步之前
@@ -9383,7 +9691,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass            # 连接已经断了：没人可发，本轮照样算结束
             return
         finally:
-            _watch_stop.set()          # 本轮结束，看门狗线程立即退出
+            if _watch_stop is not None:
+                _watch_stop.set()      # 本轮结束，看门狗线程立即退出
             # 一轮的**唯一出口**（正常 / 停止 / 异常都会经过这里）。排查
             # 「界面上出现已停止，但没人点过停止」全靠这一条：stop_req 表示
             # 这一刻 _STOP_REQ 里还留着这个会话的标记 —— 残留标记会让下一轮
@@ -9400,6 +9709,16 @@ class Handler(BaseHTTPRequestHandler):
                     "abort": str(round_stats.get("abort_reason") or "")[:160],
                     "answer_chars": len("".join(answer)),
                 })
+            except Exception:
+                pass
+            # 会话结算：只在发现问题时往 <工作区>/free/todo/待办.md 追加，
+            # 没问题一个字节都不写（规则见 agent_settle 模块头）。放在这里，
+            # 因为这是本轮**唯一出口** —— 正常 / 停止 / 异常都会经过。
+            try:
+                _settle_info = workspace_info(ws_id, self.roots) or {}
+                agent_settle.after_round(sess, _settle_info.get("workspace") or "",
+                                         _settle_info.get("ai_dir") or "", round_stats,
+                                         usage=sess.usage(self.cfg))
             except Exception:
                 pass
 
@@ -9477,12 +9796,19 @@ class Handler(BaseHTTPRequestHandler):
             first = int(body.get("first_lines") or 0)
         except (TypeError, ValueError):
             first = 0
+        # editor=1：编辑器页要的是"整份文本"，不是给模型看的片段 ——
+        # 上限跟保存侧（write_file）的 MAX_EDIT_BYTES 对齐，否则 512KB 以上的
+        # 文件打开就是残文件。模型侧 read_file 仍走 MAX_READ_BYTES（上下文口径）。
+        editor = bool(body.get("editor"))
         try:
             # ssh:// 走远程（见 _remote_fs_read）：返回结构和本地一模一样，
             # 编辑器那边分不出来，也不需要分。
             # 远程**不做首屏分片**：一次 SSH 往返本来就不便宜，拆成两次更慢。
             info = (_remote_fs_read(path) if path.startswith("ssh://")
-                    else agent_tools.read_file(path, self.roots,
+                    else agent_tools.read_file(
+                        path, self.roots,
+                        max_bytes=(agent_tools.MAX_EDIT_BYTES if editor
+                                   else agent_tools.MAX_READ_BYTES),
                                                first_lines=max(0, first)))
             self._json(200, info)
         except agent_tools.ToolError as e:
@@ -9746,6 +10072,9 @@ class Handler(BaseHTTPRequestHandler):
         ws_id, info, _ = self._req_ws(payload)
         payload.setdefault("workspace", ws_id or current_workspace().get("path", ""))
         payload.setdefault("ai_dir", info.get("ai_dir") or "")
+        # 面板「有人在看」的痕迹：保鲜线程只刷最近被访问过的工作区。
+        if func in ("status", "warm"):
+            _touch_panel(payload.get("workspace") or "")
         ok, result = agent_plugins.call_exposed(plugin, func, payload)
         if not ok:
             self._json(400, {"error": result})
@@ -9873,8 +10202,26 @@ class Handler(BaseHTTPRequestHandler):
         code = None
         buf = ""
         # 和 agent_actions 里模型那条远程路一样：进不去就退到根，别让命令
-        # 在 $HOME 里瞎跑
-        script = "cd %s 2>/dev/null || cd /; %s" % (str(_sq(ctx["cwd"])), cmd)
+        # 在 $HOME 里瞎跑。
+        #
+        # 但「退到根」的写法是**远端 shell 的语法**，必须按远端平台分流 ——
+        # 这段前缀以前是无条件 POSIX：`cd "D:\workspace\jv" 2>/dev/null || cd /;`。
+        # 发到 Windows cmd 上是三处连环错：
+        #   `2>/dev/null`  → 「系统找不到指定的路径。」
+        #   `;`            → 「文件名、目录名或卷标语法不正确。」
+        #   结论           → cd 没生效，命令停在 C:\Users\<用户> 下，
+        #                    gradlew.bat 于是报「目录不含 Gradle build」
+        # 且它盖掉的是**所有** Windows 远程工作区的终端命令，不只 gradle 回填。
+        # 判据用 ctx["root"]（远端性质），不是 cmd 的写法：`cd sub` 这种相对
+        # 路径同样得走 cmd。ctx["cwd"] 是 SFTP 形式（/D:/work），给 cmd 之前
+        # 必须过 win_cmd_path 换成 D:\work。
+        if ssh_workspace.is_win_path(ctx["root"]):
+            # cmd 没有 /dev/null，用 `2>nul`；换盘符要 `cd /d`；
+            # 单 & 就能串联（`&&` 在前一步失败时会跳过后半截）。
+            script = 'cd /d "%s" 2>nul & %s' % (
+                ssh_workspace.win_cmd_path(ctx["cwd"]).replace('"', ""), cmd)
+        else:
+            script = "cd %s 2>/dev/null || cd /; %s" % (str(_sq(ctx["cwd"])), cmd)
 
         def _emit(text) -> bool:
             """攒到整行再发：SSE 的一条 line 就是终端里的一行。"""
@@ -10285,9 +10632,11 @@ class Handler(BaseHTTPRequestHandler):
             port = 22
         password = str(body.get("password") or "")
         key = str(body.get("key") or "").strip()
+        prev = ssh_workspace.target(
+            "ssh://%s@%s:%d/" % (user, host, port)) or {}
+        # prev 不只是拿来补密码：Windows 远端还得凭登记过的 root 当初始目录
+        # （cmd 里没有 `$HOME`），所以无条件查一次 —— load_all 有 mtime 缓存，很便宜。
         if not password and not key:
-            prev = ssh_workspace.target(
-                "ssh://%s@%s:%d/" % (user, host, port)) or {}
             password = prev.get("password") or ""
             key = prev.get("key") or ""
         if not ssh_search.available():
@@ -10297,7 +10646,16 @@ class Handler(BaseHTTPRequestHandler):
         cfg = {"host": host, "port": port, "user": user,
                "password": password, "key": key}
         path = str(body.get("path") or "").strip()
-        if path.startswith("/"):
+        # Windows 远端（OpenSSH for Windows，默认 shell 是 cmd.exe）：没有 `pwd -P`，
+        # 也没有 `$HOME` —— 走 shell 只会换回一句 GBK 的「系统找不到指定的路径。」，
+        # 按 utf-8 解码就成了 `ϵͳҲָ·`，用户看到的就是那串。盘符路径本身已经说清
+        # 目标在哪，直接换算，一次往返都不花；`D:\`、`D:`、`/D:/` 三种写法都认。
+        win_root = str(body.get("root") or prev.get("root") or "")
+        if ssh_workspace.is_win_path(path) or (
+                path in ("", "~") and ssh_workspace.is_win_path(win_root)):
+            target = ssh_workspace.win_sftp_path(
+                win_root if path in ("", "~") else path)
+        elif path.startswith("/"):
             # 绝对路径不用再问 shell：浏览时每点一层都要列一次目录，
             # 少建一条连接就是少几百毫秒
             target = path.rstrip("/") or "/"
@@ -10833,6 +11191,36 @@ def main() -> int:
     except Exception as e:
         print(f"[warn] 人工作业提醒启动失败：{e}")
 
+    def _warm_workspaces_once() -> None:
+        """把**每个已知工作区**的 svn / git 快照各预热一遍（串行、失败跳过）。
+
+        切工作区在界面上就是「换一屏内容」，可快照不在手上时切过去等于一次同步重扫：
+        57 个副本 2.4 秒、AOSP 一次 20~30 秒，期间还是一屏「正在重新扫描…」。
+        启动后先算一遍，切过去就有旧结果先画、后台再补新的。
+
+        串行是故意的 —— 几十个副本同时 status 会把磁盘和 SSH 通道占满，比不预热还慢。
+        远程工作区（ssh://）跳过：它的 .ai 不在本地，插件自己按需取。
+        """
+        time.sleep(5)          # 让 serve_forever 先起来，别和启动日志抢那几秒
+        try:
+            trees = list(read_workspace_state().get("trees") or [])
+        except Exception:
+            return
+        for root in trees:
+            root = str(root or "").strip()
+            if not root or root.startswith("ssh://"):
+                continue
+            ai = os.path.join(root, ".ai")
+            if not os.path.isdir(ai):
+                continue
+            for plugin in ("svn_tools", "git_tools"):
+                try:
+                    agent_plugins.call_exposed(
+                        plugin, "warm", {"ai_dir": ai, "workspace": root})
+                except Exception:
+                    continue    # 没装这个插件 / 这里不是那种库：跳过
+            time.sleep(0.5)
+
     # 打卡提醒的后台调度：每 20 秒看一眼有没有到点的条目。
     # 放在 serve_forever 之前起，是因为它跟 HTTP 请求无关 —— 没人开网页也得照发。
     try:
@@ -10840,6 +11228,24 @@ def main() -> int:
         print("[agent] 打卡提醒调度已启动")
     except Exception as e:
         print(f"[warn] 打卡提醒调度启动失败：{e}")
+
+    # 切工作区该是「换一屏」而不是「重扫一遍」：启动后在后台把每个工作区的
+    # svn / git 快照预热一遍，串行跑，失败不影响任何别的功能。
+    try:
+        threading.Thread(target=_warm_workspaces_once, daemon=True,
+                         name="warm-workspaces").start()
+    except Exception as e:
+        print(f"[warn] 工作区预热启动失败：{e}")
+
+    # svn / git 面板保鲜：30 秒一轮，只刷**当前活动工作区**（且最近有人看过面板）。
+    # 全量轮询实测占空比 96%、文件系统监听的缓冲会被打爆 ——
+    # 两条都否掉了，原因写在 `_refresh_active_workspace_once` 里。
+    try:
+        threading.Thread(target=_refresh_active_loop, daemon=True,
+                         name="fresh-active-ws").start()
+        print("[agent] 活动工作区保鲜已启动（30s，仅当前工作区）")
+    except Exception as e:
+        print(f"[warn] 活动工作区保鲜启动失败：{e}")
 
     print("[agent] Ctrl+C 退出\n")
 
@@ -10880,6 +11286,74 @@ def main() -> int:
         stop_all_wechats()
         httpd.server_close()
     return 0
+
+
+#: svn / git 面板最近一次被访问的时间（ws 路径 -> time.time()）。
+#: 只有「最近还在看」的工作区才值得保持新鲜 —— 没人开面板就别烧磁盘。
+_PANEL_TOUCH: dict = {}
+_PANEL_TOUCH_LOCK = threading.Lock()
+
+#: 面板算「有人看」的窗口；也是保鲜线程的周期。
+_PANEL_FRESH_SEC = 300
+_FRESH_INTERVAL_SEC = 30
+
+
+def _touch_panel(ws: str) -> None:
+    """记一笔「这个工作区的 svn / git 面板刚被用过」。"""
+    ws = str(ws or "").strip()
+    if not ws:
+        return
+    with _PANEL_TOUCH_LOCK:
+        _PANEL_TOUCH[ws] = time.time()
+
+
+def _refresh_active_workspace_once() -> None:
+    """只刷**当前活动工作区**的 svn / git 快照，别的工作区一律不碰。
+
+    为什么不是「所有工作区每 30 秒」：本机实测 6 个工作区 / 53 个 svn 副本，
+    `svn status -q --xml` 冷缓存 21.9 秒、热缓存 4.8 秒 —— 全量轮一遍约
+    29 秒，按 30 秒周期跑等于磁盘一直在扫（占空比 96%）。
+
+    为什么不用文件系统监听：46 万目录下 svn update / 编译必然把
+    ReadDirectoryChangesW 的 64KB 缓冲打爆（ERROR_NOTIFY_ENUM_DIR），
+    只能整棵重扫，比轮询更贵。
+
+    所以只保证「用户正在看的那个」是 30 秒内的结果；其它工作区靠启动预热
+    （`_warm_workspaces_once`）拿到的那一份，切过去先画、再按需补。
+    """
+    try:
+        st = read_workspace_state()
+    except Exception:
+        return
+    ws = str(st.get("active") or "").strip()
+    if not ws or ws.startswith("ssh://"):
+        return                  # 远程工作区的 .ai 不在本地，插件自己按需取
+    ai = os.path.join(ws, ".ai")
+    if not os.path.isdir(ai):
+        return
+    with _PANEL_TOUCH_LOCK:
+        last = _PANEL_TOUCH.get(ws) or 0
+    if time.time() - last > _PANEL_FRESH_SEC:
+        return                  # 最近没人看 svn / git 面板，不烧磁盘
+    for plugin in ("svn_tools", "git_tools"):
+        try:
+            agent_plugins.call_exposed(plugin, "warm", {"ai_dir": ai, "workspace": ws})
+        except Exception:
+            continue            # 没装这个插件 / 这里不是那种库：跳过
+
+
+def _refresh_active_loop() -> None:
+    """每 30 秒刷一次当前活动工作区。
+
+    `warm` 是立即返回的（真正的扫描在插件自己的后台线程里、同 key 单飞），
+    所以这个循环本身不会被一次 4.8 秒的 status 卡住。
+    """
+    while True:
+        time.sleep(_FRESH_INTERVAL_SEC)
+        try:
+            _refresh_active_workspace_once()
+        except Exception:
+            pass                # 一轮失败不该让线程死掉，下一轮再来
 
 
 if __name__ == "__main__":

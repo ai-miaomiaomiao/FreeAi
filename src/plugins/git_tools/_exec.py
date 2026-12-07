@@ -25,6 +25,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import os
 import shlex
@@ -77,14 +78,14 @@ class Local:
     remote = False
 
     def __init__(self, exe: str = ""):
-        self.exe = exe or ("git.exe" if os.name == "nt" else "git")
+        self.exe = exe or _plat.exe("git")
 
     def run(self, argv, cwd: str, timeout: int = TIMEOUT) -> tuple:
         cmd = [self.exe, *argv]
         try:
             p = subprocess.run(
                 cmd, cwd=cwd or None, capture_output=True, timeout=timeout,
-                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+                creationflags=(_plat.no_window()),
             )
         except FileNotFoundError:
             return 127, "", ("找不到 git 命令（已试 PATH）。"
@@ -98,14 +99,14 @@ class Local:
 
     def shell(self, cmd: str, cwd: str = "", timeout: int = TIMEOUT) -> tuple:
         """跑一条 shell 命令（批量 status 用）。本地走 cmd / sh。"""
-        if os.name == "nt":
+        if _plat.is_win():
             full = ["cmd", "/c", cmd]
         else:
             full = ["/bin/sh", "-c", cmd]
         try:
             p = subprocess.run(
                 full, cwd=cwd or None, capture_output=True, timeout=timeout,
-                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+                creationflags=(_plat.no_window()),
             )
         except FileNotFoundError:
             return 127, "", "找不到 shell"

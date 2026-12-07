@@ -10,11 +10,7 @@
 // **没查到就一律显示**：宁可多一条，也不要在加载完成前把所有 SVN 项藏掉 ——
 // 那看起来就像插件坏了。
 let SVN_WCS = null;                       // null = 还不知道
-const SVN_WCS_STATE = { busy: false, asked: false, rescanned: false };
-
-/** 副本清单多久算「过期」（秒）。清单是"扫一次就一直用"的，新 checkout 出来的
- *  副本不会自己进清单 —— 过期就后台补扫一次，见 svnLoadWcs 末尾。 */
-const SVN_WCS_STALE_SEC = 6 * 3600;
+const SVN_WCS_STATE = { busy: false, asked: false };
 
 /** 路径比较统一口径：正斜杠 + 小写 + 去尾斜杠（Windows 盘符大小写不定）。 */
 function svnNormPath(p) {
@@ -79,21 +75,13 @@ async function svnLoadWcs(rescan) {
                         rescan ? { rescan: true } : {});
     const d = (r && r.result && r.result.data) || {};
     SVN_WCS = Array.isArray(d.roots) ? d.roots : [];
-    // 清单是"扫一次就一直用"的（见 _svn.wc_cache_age 的注释）：新 checkout 出来的
-    // 副本**不会自己进清单**，那些目录右键永远没有 SVN 项，而前端又没有「重扫」
-    // 入口 —— 用户无法自愈。所以过期就在后台再问一次（rescan=true），
-    // **不阻塞这次右键**：这一次先按旧清单显示，下一次右键就是新的。
-    //
-    // 后端侧的那个 rescan 现在是**后台线程扫盘 + 立即返回旧清单**（以前同步
-    // 扫盘要 10 秒，正好和首屏的 status 抢磁盘），所以这里连 setTimeout 都不必：
-    // 调一次就够，扫完下一次 wc_roots 自然是新的。
-    // `rescanned` 保证一个会话只自动重扫一次，避免清单一直算"过期"时反复扫盘。
-    const age = Number(d.age);
-    if (!rescan && !SVN_WCS_STATE.rescanned && isFinite(age)
-        && (age < 0 || age > SVN_WCS_STALE_SEC)) {
-      SVN_WCS_STATE.rescanned = true;
-      svnLoadWcs(true);
-    }
+    // 清单是"扫一次就一直用"的：新 checkout 出来的副本不会自己进清单。
+    // 以前这里在「过期（> 6 小时）」或冷清单时自动补扫一次 —— 补扫是整棵目录树
+    // 的一次遍历，正是「打开面板先慢几秒」的来源，而用户并不能立刻看出新副本多了
+    // 出来。现在只留两个入口：
+    //   · 冷清单（age < 0）：后端 `do_wc_roots` 自己起后台线程扫，前端不用补刀；
+    //   · 手动：面板顶部的「重新扫描」按钮传 rescan=true。
+    // 稳态刷新一次目录遍历都没有。
   } catch (e) {
     SVN_WCS = null;                 // 查不到 → 保持"都显示"
     SVN_WCS_STATE.asked = false;    // 下次右键再试
@@ -169,36 +157,54 @@ function initSvnView() {
   // 这里**不要再注册一次**：viewRegister 是覆盖赋值而不是合并，
   // 两处写同一个钩子只会让"到底谁在刷"变得说不清。
 
-  // 折叠记忆里存的是**绝对路径**（上一个工作区的）。留着不清只会让新工作区里
-  // 碰巧同名的目录莫名处于折叠状态。树缓存也得清 —— 否则局部刷新会拿旧根去匹配。
-  WS_HANDLERS.svn = () => {
-    SVN_OPEN.clear();
-    SVN_UNV.cache = {};
-    SVN_TREE = [];
-    SVN_WC_AGE = -1;
-    // 多选集里存的是**上一个工作区**的绝对路径，留着等于给「按 Delete」埋雷
+  // 换入换出：把上一个工作区画着的东西整份收进 SVN_BY_WS，再换出新工作区那份。
+  function svnSwapWs() {
+    const next = String((typeof S !== "undefined" && S && S.workspace) || "");
+    if (SVN_WS_SHOWN && SVN_WS_SHOWN !== next) {
+      SVN_BY_WS.set(SVN_WS_SHOWN, {
+        tree: SVN_TREE, snap: SVN_SNAP, wcs: SVN_WCS, wcAge: SVN_WC_AGE,
+        sel: new Map(SVN_SEL), open: new Map(SVN_OPEN),
+      });
+      // 只留最近 6 个：每份是一整棵改动树，全留着内存会一直涨
+      while (SVN_BY_WS.size > 6) SVN_BY_WS.delete(SVN_BY_WS.keys().next().value);
+    }
+    const c = SVN_BY_WS.get(next);
+    SVN_TREE = c ? (c.tree || []) : [];
+    SVN_SNAP = c ? (c.snap || {}) : {};
+    SVN_WCS = c ? (c.wcs || null) : null;
+    SVN_WC_AGE = c && typeof c.wcAge === "number" ? c.wcAge : -1;
     SVN_SEL.clear();
+    if (c && c.sel) for (const [k, v] of c.sel) SVN_SEL.set(k, v);
+    SVN_OPEN.clear();
+    if (c && c.open) for (const [k, v] of c.open) SVN_OPEN.set(k, v);
+    SVN_WS_SHOWN = next;
+  }
+
+  // 折叠记忆 / 勾选里存的是**绝对路径**，跨工作区留着就是给「按 Delete」埋雷；
+  // 树和快照按工作区各留一份（见 svnSwapWs），切回来先画缓存、后台再补。
+  WS_HANDLERS.svn = () => {
+    svnSwapWs();
+    SVN_UNV.cache = {};
     SVN_NAV_PEND = null;
     // 工作副本清单是**按工作区**的：先当成未知（右键菜单先都显示），再异步重查
-    SVN_WCS = null;
     SVN_WCS_STATE.asked = false;
-    SVN_WCS_STATE.rescanned = false;
     svnLoadWcs();
     // 让正在跑的那次扫描作废（结果属于上一个工作区）
     SVN_EPOCH += 1;
-    // 面板上还挂着上一个工作区的树 —— 只清缓存不重画的话，看起来就是
-    // "工作区切了，SVN 一点反应都没有"。先清空，明确告诉用户在重扫。
-    const list = $("svnList");
-    if (list) {
-      list.innerHTML = "";
-      list.appendChild(emptyBox("切换工作区，正在重新扫描…"));
+    if (SVN_TREE.length) {
+      // 这个工作区切走过、树还在手上：立刻画出来，refreshSvn 的结果一两秒后再覆盖。
+      // 以前这里无条件清空 + 塞「正在重新扫描…」，于是每次切回来都白等一次 status。
+      renderSvnTree();
+    } else {
+      const list = $("svnList");
+      if (list) {
+        list.innerHTML = "";
+        list.appendChild(emptyBox("切换工作区，正在重新扫描…"));
+      }
+      const sum = $("svnSummary");
+      if (sum) sum.textContent = "扫描中…（大工程十几秒）";
     }
-    const sum = $("svnSummary");
-    if (sum) sum.textContent = "扫描中…（大工程十几秒）";
-    // 新工作区的快照还没人算过：先丢一次预热，让后端那台「后台扫描」跑起来。
-    // 紧接着的 refreshSvn 如果快照还没好，仍然会同步算一次（首屏该等还是等），
-    // 但用户来回切几次之后就有现成的了 —— 这是"打开即用"的主路径。
-    SVN_SNAP = {};
+    // 新工作区的快照不在手上时先丢一次预热，让后端那台「后台扫描」跑起来。
     svnWarm();
     // 切工作区是"必须刷"：不看自动刷新开关，也不吃 SVN_MIN_GAP 的节流
     refreshSvn();
@@ -209,6 +215,9 @@ function initSvnView() {
   // （大工作区一次约 2 秒，用户会以为卡了）。
   setSvnAuto(true, true);
   scheduleSvnIdle();
+  // AI 改盘的跟随（2.5 秒一拍）：和上面那条不同，它只在真拿到脏路径时才去扫，
+  // 所以可以密 —— 一次请求只读后端一张内存表（见 agent_fsdirty.py）。
+  if (!SVN_DIRTY.timer) SVN_DIRTY.timer = setInterval(svnDirtyPoll, SVN_DIRTY_MS);
 }
 
 /**
@@ -355,6 +364,11 @@ const SVN_OPTS = Object.assign(
     // VS Code 的 explorer.compactFolders 一样 —— AOSP 那种一条链一层一个
     // 目录名，不合并的话头几屏全是空壳目录，真正的改动要滚很久才看见。
     compactDirs: true,
+    // 对比面板里那个「忽略 LF/CRLF」按钮：打开时后端给 `svn diff` 加
+    // `--ignore-eol-style`，纯行尾差异的块整块不出现。默认关 —— 整篇换行符被
+    // 换过（svn 会把每一行都算成改过）时用户通常想先看看是哪个文件。
+    // 存在 localStorage 里，和这个对象其它项一样跟着 svn 走、不跟仓库走。
+    ignoreEol: false,
   },
   (() => {
     try { return JSON.parse(localStorage.getItem(SVN_OPTS_KEY) || "{}") || {}; }
@@ -385,6 +399,12 @@ function svnWsOpts() {
 const SVN_UNV = { cache: {}, busy: {} };
 /** 当前树（本地重渲染用，避免折叠一次就重跑 2 秒的 status）。 */
 let SVN_TREE = [];
+/** 后端这次 status 报的错（`ok:false` 时的 content）。
+ *
+ * 为什么必须留一份：树是空的可能有两种完全相反的原因 ——"真的干净"和
+ * "根本没扫成"（远程连不上 / 路径不对 / svn 报错）。只显示"工作副本是干净的"
+ * 会把后者说成前者，人就会以为插件坏了或者自己记错了。 */
+let SVN_ERR = "";
 /** 副本清单是多久前扫的（秒，后端 status 回传的 `wc_age`；-1 = 未知）。
  *
  * 清单「扫一次、之后读文件」，新 checkout 的副本不会自己进来 —— 被漏掉的
@@ -394,6 +414,14 @@ let SVN_WC_AGE = -1;
 /** 最近一次 status 结果的「快照信息」（后端 data.snapshot：at / age_ms / ms /
  *  stale）。状态栏用它显示"多少秒前刷的""正在后台更新"，见 svnSnapTail。 */
 let SVN_SNAP = {};
+/** 每个工作区各存一份显示状态（切走时收进来、切回来时换出去）。
+ *
+ * 切工作区在界面上本来就该是「换一屏内容」，不该是「重新扫一遍盘」：57 个副本
+ * 一次 status 2.4 秒、大工程十几秒，来回切就是白等。只在 WS handler 里换入换出，
+ * SVN_TREE / SVN_SNAP / SVN_SEL 这些全局变量本身不改成分桶 Map —— 那样得动
+ * 几十处读写点，等于把整个面板重写一遍。 */
+const SVN_BY_WS = new Map();   // ws → {tree, snap, wcs, wcAge, sel, open}
+let SVN_WS_SHOWN = "";         // 现在画在屏幕上的是哪个工作区的数据
 
 /**
  * 左侧列表的多选集合：`svnNormPath(fsPath)` → **原始** fsPath。
@@ -645,7 +673,11 @@ function renderSvnTree() {
   list.innerHTML = "";
   svnStaleTip(list);
   if (!SVN_TREE.length) {
-    list.appendChild(emptyBox("工作副本是干净的"));
+    // 树空 ≠ 干净：后端失败时（远程连不上 / 不是工作副本 / svn 报错）把原因
+    // 原样摆出来，别用一句"工作副本是干净的"盖过去
+    list.appendChild(emptyBox(SVN_ERR
+      ? SVN_ERR.replace(/\s+/g, " ").trim().slice(0, 300)
+      : "工作副本是干净的"));
     return;
   }
   svnNodes(SVN_TREE, list, 0);
@@ -1407,10 +1439,19 @@ const SVN_AUTO = {
 // 工作区纪元：切工作区就加一。正在跑的那次 status 是**上一个**工作区的，
 // 回来时发现纪元变了就直接丢弃 —— 否则旧结果会把新工作区的树覆盖掉。
 let SVN_EPOCH = 0;
-// 跟原版对齐：autoRefreshDelayMs 默认 1200、autoRefreshIntervalMs 默认 300000。
-// 兜底间隔调大是因为一次全量 status 要遍历几十个副本，太勤只会白烧磁盘。
+// autoRefreshDelayMs = 1200（保存后的合并窗口）；autoRefreshIntervalMs 是兜底间隔。
+// 兜底从原版 300000(5min) 收到 30000(30s)：AI 用工具改盘不发通知，只有这条定时
+// 扫描能兜住；一次全量 status 遍历几十个副本约 2 秒，靠 SVN_MIN_GAP 保证不叠加。
 const SVN_MIN_GAP = 1200;
-const SVN_IDLE_MS = 300000;
+const SVN_IDLE_MS = 30000;
+// AI 用工具改盘时，脏表（src/agent_fsdirty.py）是唯一线索，2.5 秒取一次增量。
+// 一次请求只读一张内存表；拿到路径再走 maybeRefreshSvn(false, path) 只扫那棵子树，
+// 所以比上面那趟全量（约 2 秒）便宜得多，可以密很多。
+const SVN_DIRTY_MS = 2500;
+// cursor = -1：首次只要「从此刻起」的增量，别把上一次会话的旧记录当刚改的
+const SVN_DIRTY = { cursor: -1, timer: null, busy: false };
+// 对比面板此刻在看哪个文件 —— AI 改到它就是那个面板要重画
+let SVN_DIFF_PATH = "";
 
 const SVN_LABEL = {
   modified: "已修改", added: "已添加", deleted: "已删除", missing: "文件丢失",
@@ -1431,7 +1472,9 @@ function maybeRefreshSvn(force, path) {
   // 用户明确点了 ↻：绕过后端快照同步重算（fresh）。别的原因（保存 / 聚焦 /
   // 定时兜底）都走快照：那就地拿现成的，比逼着后端再扫一遍更符合"顺手刷新"。
   if (force) { refreshSvn(null, false, true); return; }
-  if (curView !== "svn") return;                    // 视图没显示就别白扫
+  //: 以前这里有一道 `if (curView !== "svn") return;` —— 视图不在前台就整个不刷，
+  //: 表现就是"在编辑器里改完文件、切回 SVN 面板还是旧的"。后台自动刷新本来
+  //: 就跟当前显示哪个视图无关，去掉；开销靠 SVN_MIN_GAP 节流和 busy 防重入控制。
   if (path) { scheduleSvnPartial(path); return; }
   if (SVN_AUTO.busy) return;                        // 上一次还没回来
   const now = Date.now();
@@ -1571,12 +1614,76 @@ function showSvnMultiResult(res) {
   sum.textContent = text;
 }
 
-/** 视图开着时低频兜底。 */
+/** 低频兜底：与当前视图无关 —— 它兜的正是"没人通知"的那类改动。 */
 function scheduleSvnIdle() {
   if (SVN_AUTO.timer) return;
   SVN_AUTO.timer = setInterval(() => {
-    if (curView === "svn") maybeRefreshSvn();
+    maybeRefreshSvn();
   }, SVN_IDLE_MS);
+}
+
+/**
+ * AI 改盘的自动跟随：每 2.5 秒取一次脏表，只刷受影响的子树。
+ *
+ * 在这之前，AI 用工具改文件界面是**不会动**的 —— 编辑器自己保存有通知
+ * （80-editor.js 保存后调 maybeRefreshSvn），工具没有，只剩上面那条 30 秒的
+ * 全量兜底。脏表由 agent_actions 在工具成功后记（见 src/agent_fsdirty.py）。
+ */
+async function svnDirtyPoll() {
+  if (SVN_DIRTY.busy) return;
+  SVN_DIRTY.busy = true;
+  try {
+    const res = await svnCall("dirty", { cursor: SVN_DIRTY.cursor }, "", true);
+    const d = (res && res.ok && res.data) || null;
+    if (!d) return;
+    // 先推游标再处理：下面万一抛了也不会把同一批重复处理
+    if (typeof d.cursor === "number") SVN_DIRTY.cursor = d.cursor;
+    svnApplyDirty(Array.isArray(d.paths) ? d.paths : []);
+  } catch (_) {
+    // 失败不出声（插件没装 / 后端正忙都走这里），下一拍自然重试
+  } finally {
+    SVN_DIRTY.busy = false;
+  }
+}
+
+/** 脏路径 → 刷新动作。`*` 表示改盘的工具定位不到具体文件（跑命令 / 跑脚本）。 */
+function svnApplyDirty(paths) {
+  if (!paths.length) return;
+  if (paths.indexOf("*") >= 0) { maybeRefreshSvn(true); return; }
+  for (const p of paths) {
+    maybeRefreshSvn(false, p);
+    if (SVN_DIFF_PATH && svnSamePath(p, SVN_DIFF_PATH)) svnRepaintDiff();
+  }
+}
+
+/** 两个路径是不是同一个文件（来源不同，大小写和分隔符都会不一样）。 */
+function svnSamePath(a, b) {
+  const f = (s) => String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return !!a && !!b && f(a) === f(b);
+}
+
+/**
+ * 对比面板正在看的文件被改了 → 原地重画，保持两列滚动位置。
+ *
+ * 右栏还有没落盘的编辑时不插队：paintSvnDiff 进来会先 flush，那等于把用户正
+ * 在敲的内容提前写盘，还可能盖掉 AI 刚改的那几行 —— 让下一拍再画。
+ */
+function svnRepaintDiff() {
+  if (typeof ED_SHOW_DIFF === "undefined" || !ED_SHOW_DIFF || !ED_DIFF) return;
+  const box = $("edDiffView");
+  if (!box) return;
+  const st = svnEditState(box);
+  if (st.busy || (st.dirty && st.dirty.size)) return;
+  // 真正滚的是左右两栏本体（.diff-scroll 自己 overflow:hidden，见 svnDiffParts）
+  const cols = box.querySelectorAll(".diff-pane-l, .diff-pane-r");
+  const tops = Array.prototype.map.call(cols, (el) => el.scrollTop);
+  Promise.resolve(ED_DIFF.paint(box)).catch(() => {}).then(() => {
+    // 重画后是新节点，按位置还原（两列的相对位置本来就一致）
+    const now = box.querySelectorAll(".diff-pane-l, .diff-pane-r");
+    Array.prototype.forEach.call(now, (el, i) => {
+      if (i < tops.length) el.scrollTop = tops[i];
+    });
+  });
 }
 
 /**
@@ -1614,7 +1721,7 @@ function setSvnAuto(on, quiet) {
   b.classList.toggle("on", SVN_AUTO.on);
   b.style.color = SVN_AUTO.on ? "var(--accent)" : "";
   b.title = SVN_AUTO.on
-    ? "自动刷新：开（保存文件 / 窗口回到前台时重扫）—— 点一下关掉"
+    ? "自动刷新：开（保存文件 / 窗口回到前台 / 每 30 秒兜底重扫）—— 点一下关掉"
       + "\n（打开这个视图时总会刷一次，不受此开关影响）"
     : "自动刷新：关（只有打开视图 / 点 ↻ 时才扫）—— 点一下打开";
   if (SVN_AUTO.on && !quiet) maybeRefreshSvn(true);
@@ -1788,6 +1895,7 @@ async function refreshSvn(targets, rescan, fresh) {
                             { timeout: SVN_STATUS_TIMEOUT });
         if (ep !== SVN_EPOCH) { SVN_AUTO.again = true; return; }
         const res = r.result || {};
+        SVN_ERR = res.ok === false ? (res.content || res.summary || "扫描失败") : "";
         replaceSvnTree(root, res.tree || []);
       }
       SVN_UNV.cache = {};        // 内容可能已经变了，展开缓存跟着失效
@@ -1799,6 +1907,7 @@ async function refreshSvn(targets, rescan, fresh) {
                           { timeout: SVN_STATUS_TIMEOUT });
       if (ep !== SVN_EPOCH) { SVN_AUTO.again = true; return; }
       const res = r.result || {};
+      SVN_ERR = res.ok === false ? (res.content || res.summary || "扫描失败") : "";
       // 后端走内存快照：可能直接给一份**现成的**结果（打开面板不再等十几秒），
       // 也可能给一份**旧的**再后台重算（snapshot.stale=true）。
       // 旧的也先渲染 —— 用户马上看到上次的改动树，比对着"扫描中…"干等好；
@@ -1848,7 +1957,8 @@ function scheduleSvnStalePickup(snap) {
   if (SVN_AUTO.staleTimer) clearTimeout(SVN_AUTO.staleTimer);
   SVN_AUTO.staleTimer = setTimeout(() => {
     SVN_AUTO.staleTimer = null;
-    if (curView === "svn") refreshSvn();
+    //: 不再判断当前视图：后台刷新同样可能拿到旧快照，不补拉就永远停在旧值。
+    refreshSvn();
   }, 1500);
 }
 
@@ -2491,6 +2601,8 @@ function svnShowDiff(path, name) {
   // 三条路都经过这里，所以放在这一个点上，别在三处各写一遍。
   svnMarkCur(path);
   openEditorDiff("对比 " + (name || baseName(path)), (box) => paintSvnDiff(box, path));
+  // 记下"现在看的是哪个文件"：AI 改到它时脏表轮询会调 svnRepaintDiff 重画
+  SVN_DIFF_PATH = String(path || "");
 }
 
 /** 改动块中缝的 ◀：把这一处恢复成仓库里的版本。
@@ -2515,7 +2627,10 @@ function svnRevertArrow(path, panel, hi, bi) {
     ev.stopPropagation();
     b.disabled = true;
     // quiet：失败时下面自己给提示，免得同一个错误被 toast 两遍
-    const res = await svnCall("revert_hunk", { path, hunk: hi, block: bi }, null, true);
+    // ignore_eol 必须和画这份 diff 时的一致：忽略行尾差异会改变块的切法，
+    // 后端按另一套切法数序号，就会还原到别的行上去。
+    const res = await svnCall("revert_hunk",
+      { path, hunk: hi, block: bi, ignore_eol: !!SVN_OPTS.ignoreEol }, null, true);
     if (!res) { b.disabled = false; return; }              // 请求本身没发出去
     if (!res.ok) {
       toast(res.summary || res.content || "还原失败", true);
@@ -2649,14 +2764,41 @@ function svnDiffNav(anchors, bar, ctx) {
     return b;
   };
 
-  cnt.textContent = "共 " + anchors.length + " 处";
-  bar.appendChild(mkBtn("↑ 上一处",
-    "跳到上一处改动（本文件开头会跳到上一个有改动的文件）", -1));
-  bar.appendChild(mkBtn("↓ 下一处",
-    "跳到下一处改动（本文件末尾会跳到下一个有改动的文件）", 1));
+  /** 「忽略 LF/CRLF」开关。真源是 SVN_OPTS.ignoreEol（跟着 localStorage 走），
+   *  这里只翻一下再让调用方重画 —— 光改状态不重拉 diff 是看不见效果的，
+   *  而重画要连着后端参数一起变，所以交给 ctx.repaint（paintSvnDiff 自己给）。 */
+  const mkEolBtn = () => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "忽略 LF/CRLF";
+    b.title = "把纯行尾差异（LF↔CRLF）当成没改动：这类块整块不出现。"
+      + "看不出来是哪个文件的行尾被换过时，关掉它就能看见";
+    if (SVN_OPTS.ignoreEol) b.classList.add("on");
+    b.addEventListener("click", () => {
+      SVN_OPTS.ignoreEol = !SVN_OPTS.ignoreEol;
+      svnSaveOpts();
+      if (ctx && typeof ctx.repaint === "function") { ctx.repaint(); return; }
+      if (path) svnShowDiff(path, "");
+    });
+    return b;
+  };
+
+  if (anchors.length) {
+    cnt.textContent = "共 " + anchors.length + " 处";
+    bar.appendChild(mkBtn("↑ 上一处",
+      "跳到上一处改动（本文件开头会跳到上一个有改动的文件）", -1));
+    bar.appendChild(mkBtn("↓ 下一处",
+      "跳到下一处改动（本文件末尾会跳到下一个有改动的文件）", 1));
+  } else {
+    // 0 处改动（纯行尾差异被忽略掉 / 二进制 / 只有属性变更）时**只留开关**：
+    // 整条清空的话，忽略开着就再也没地方关回去 —— 那才是真的卡死在这儿。
+    cnt.textContent = SVN_OPTS.ignoreEol
+      ? "忽略行尾差异后没有可跳的改动" : "没有可跳的改动";
+  }
   bar.appendChild(cnt);
+  bar.appendChild(mkEolBtn());
   // 跨文件跳过来：落在这个文件的首处（向下）或末处（向上）
-  if (pend) focus(pend > 0 ? 0 : anchors.length - 1);
+  if (pend && anchors.length) focus(pend > 0 ? 0 : anchors.length - 1);
   return bar;
 }
 
@@ -3226,8 +3368,18 @@ async function paintSvnDiff(panel, path) {
     rc.textContent = "";
     if (gc) gc.textContent = "";
     head.textContent = t;
-    nav.textContent = "";
-    nav.classList.add("hidden");
+    navOnly();
+  };
+  /** 改完 SVN_OPTS.ignoreEol 就整块重画：后端得按新参数重新拉一次 diff。 */
+  const repaint = () => { paintSvnDiff(panel, path); };
+  /**
+   * 出不了改动块（二进制 / 没差异 / 读取失败）时，导航条只留「忽略 LF/CRLF」开关。
+   * **不能**像以前那样整条清空再 hide：纯行尾差异被忽略掉之后走的正是这里，
+   * 开关跟着消失，用户就再也没地方把它关回去了。
+   */
+  const navOnly = () => {
+    svnDiffNav([], nav, { path, files: svnAllDiffFiles(), repaint });
+    nav.classList.remove("hidden");
   };
   // 跨文件跳转的接力：这一趟是因为「上一个文件的 ↓/↑ 越界」才打开的。
   // 记一份快照 —— svnDiffNav 那边也会看一眼并把它消费掉（正常有改动的情况）。
@@ -3263,13 +3415,12 @@ async function paintSvnDiff(panel, path) {
   };
 
   try {
-    const r = await api("/api/plugin/svn_tools/diff_text", { path });
+    const r = await api("/api/plugin/svn_tools/diff_text",
+      { path, ignore_eol: !!SVN_OPTS.ignoreEol });
     const res = r.result || {};
     if (!res.ok) {
       if (relay()) return false;
       showMsg(res.content || "读取失败");
-      nav.textContent = "";
-      nav.classList.add("hidden");
       return false;
     }
 
@@ -3277,9 +3428,10 @@ async function paintSvnDiff(panel, path) {
     const files = d.files || [];
     if (!files.length) {
       if (relay()) return false;
-      showMsg("与仓库里的版本没有差异");
-      nav.textContent = "";
-      nav.classList.add("hidden");
+      // 忽略着行尾差异还说「没有差异」会让人以为文件真没改过 —— 说清是被滤掉的
+      showMsg(SVN_OPTS.ignoreEol
+        ? "与仓库里的版本没有差异（已忽略行尾差异）"
+        : "与仓库里的版本没有差异");
       return false;
     }
 
@@ -3705,14 +3857,15 @@ async function paintSvnDiff(panel, path) {
     // 把「当前文件 + 所有能出 diff 的文件」一起交给导航：本文件跳到头时
     // 它靠这张表换到下一个文件（见 svnDiffNav 的 goFile）。
     if (anchors.length) {
-      svnDiffNav(anchors, nav, { path, files: svnAllDiffFiles() });
+      svnDiffNav(anchors, nav, { path, files: svnAllDiffFiles(), repaint });
       nav.classList.remove("hidden");
       // 这次是「上一个文件的 ↑/↓ 越界」跳过来的：让左边那棵树跟着走到这一行
       // （连带展开祖先目录），否则面板换了文件、左边界面上看不出在哪儿。
       if (pend) svnRevealPath(path);
     } else {
-      nav.textContent = "";
-      nav.classList.add("hidden");
+      // 本文件一块改动都没有（二进制 / 只有属性变更 / 行尾差异被忽略掉）：
+      // 导航条收成「只剩忽略开关」，不能整条隐藏 —— 否则忽略开着就关不回去了。
+      navOnly();
     }
     if (d.truncated) {
       const tip = document.createElement("div");

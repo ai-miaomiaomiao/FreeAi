@@ -42,6 +42,7 @@ logcat 的 `threadtime` 用的是**设备时钟**，而 dumpsys 根本没有时�
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import glob
 import json
@@ -73,6 +74,11 @@ ARCHIVE_TMPL = "probe-%s.jsonl"
 #: "刚才那两次操作分别是什么"，又不至于让目录无限增长。
 ROUND_KEEP = 5
 
+#: 归档按天清理的上限。轮数和天数是**两个都要满足**的闸门：
+#: 一天里连着采 20 轮，只按轮数裁会留一堆同一天的；反过来低频使用，
+#: 只按轮数裁会让三个月前的文件一直躺着。取更早失效的那个。
+ARCHIVE_KEEP_DAYS = 3
+
 #: 三条 grep。**在设备端执行**：`dumpsys input` 原始输出几 MB，
 #: 拉回本地再 grep 光传输就要好几百毫秒，设备上 grep 只回几行。
 PROBES = (
@@ -84,7 +90,7 @@ PROBES = (
 
 
 def _flags() -> int:
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return _plat.no_window()
 
 
 class Probe:
@@ -322,20 +328,40 @@ def archive_run(out_dir: str) -> str:
     return dst
 
 
-def _trim_rounds(out_dir: str, keep: int = ROUND_KEEP) -> None:
-    """只留最近 keep 轮归档。按 mtime 排，不按名字 —— 名字里的时间可回绕。"""
+def _trim_rounds(out_dir: str, keep: int = ROUND_KEEP,
+                 days: int = ARCHIVE_KEEP_DAYS) -> None:
+    """清归档：先删超过 `days` 天的，再按轮数留最近 `keep` 份。
+
+    按 mtime 排，不按名字 —— 名字里的时间可回绕（同一秒内重启过）。
+    两个闸门都要，理由见 ARCHIVE_KEEP_DAYS。
+    """
+    if not out_dir:
+        return
     try:
         fs = glob.glob(os.path.join(out_dir, "probe-*.jsonl"))
-        if len(fs) <= keep:
-            return
-        fs.sort(key=lambda p: os.path.getmtime(p))
-        for p in fs[:len(fs) - keep]:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
     except OSError:
-        pass
+        return
+    limit = time.time() - days * 86400
+    alive = []
+    for p in fs:
+        try:
+            if days and os.path.getmtime(p) < limit:
+                os.remove(p)          # 太老的，走了
+            else:
+                alive.append(p)
+        except OSError:               # 别人正占着 / 刚被别人删了，跳过
+            continue
+    if len(alive) <= keep:
+        return
+    try:
+        alive.sort(key=lambda p: os.path.getmtime(p))
+    except OSError:
+        return
+    for p in alive[:len(alive) - keep]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 def read_disk(out_dir: str, since_ms: int = 0) -> list:

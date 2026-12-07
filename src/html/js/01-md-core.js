@@ -114,6 +114,20 @@ function sanitizeText(text) {
   //      特征够硬，直接把尾巴砍掉（等收尾时后端会把它解析成真正的调用）。
   const rs = s.search(/<result\b[^>]*>\s*<name\b/i);
   if (rs >= 0 && !/<\/result\s*>/i.test(s.slice(rs))) s = s.slice(0, rs);
+  // 3.7) 模型把工具参数也写成标签（</conclusion> <next></next> <memory>…</memory>），
+  //      后端块正则只吃最外层，里层这些会漏在正文里。只在「确实像残片」时剥 ——
+  //      出现 </result> / </arguments> 这种闭合才认定是漏出来的调用尾巴，
+  //      正文里正常讲 <next> 这种词不动。
+  //      </name> 单独算一条触发线：<result> 块被上层规则吃掉了、只留下
+  //      `<name>finish_stage</name>` 的时候，前面两个闭合都不在，残片就露在屏上。
+  if (/<\/result\s*>|<\/arguments?\s*>|<\/name\s*>/i.test(s)) {
+    // `<name>工具名</name>` 和 `<parameter name="x">值</parameter>` 连内容一起删：
+    // 它们只承载工具名和参数值，留在正文里就是一串看不懂的碎片。普通剥壳正则
+    // 不吃属性，`<parameter name=…>` 的开标签靠它剥不掉，所以单独一条。
+    s = s.replace(/<name\b[^>]*>[\s\S]*?<\/name\s*>/gi, "");
+    s = s.replace(/<parameter\b[^>]*>[\s\S]*?<\/parameter\s*>/gi, "");
+    s = s.replace(/<\/?(?:result|arguments?|name|parameter|conclusion|next|memory|memory_weight)\s*>/gi, "");
+  }
   // 4) 开标签没闭合（模型输出到一半被截断）。只在这一种形态才砍尾巴：
   //    标记出现后，剩下的内容几乎全是标签/参数，或者标记就在末尾。
   //    不能无条件砍 —— 正文里正常解释「模型会写 <invoke name="x"> 这种格式」

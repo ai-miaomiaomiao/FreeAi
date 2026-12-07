@@ -9,6 +9,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import glob
 import os
@@ -19,7 +20,13 @@ import time
 from .._shared import adb         # adb 定位 / 多级路径查找
 from .._shared import device      # 设备列表解析（连了哪台车机）
 from .._shared import proc as _proc   # 可中断子进程（点停止能立刻掐断）
+from .._shared import wspath      # 相对路径的基准是工作区根，不是进程 cwd
 from . import _gradle             # Gradle 纯逻辑层
+
+try:
+    import ssh_workspace as _sshws   # 远程工作区：SFTP 读目录 / SSH 跑命令
+except Exception:          # noqa: BLE001 —— 单测 / 脱离服务跑时没有它
+    _sshws = None
 
 NAME = "gradle_tools"
 DESCRIPTION = "Gradle 任务：发现工程、列出全部任务、执行任务"
@@ -56,23 +63,63 @@ VIEWS = [
 # 前端资源（放 gradle_tools/web/ 下）
 WEB = {"js": ["gradle.js"]}
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "gradle",
+#         "description": (
+#             "操作 Gradle 工程。"
+#             "projects 找工程；tasks 列出可用任务；"
+#             "run 执行任务（如 assembleDebug、installDebug）；"
+#             "devices 顺带看一眼 adb 设备（installDebug 需要）。"
+#             "★ run 的 `task` 必须给**完整任务路径**，不是裸任务名 —— Android 工程里同名任务"
+#             "在几十个模块下各有一份（实测 5 万任务里 compileDebugKotlin 有 169 条），裸名对不上；"
+#             "形如 `模块:子模块:compileDebugKotlin`，不带前导冒号，根工程通常没有 compileKotlin。"
+#             "不确定就先 `action=tasks` 查。"
+#             "★ JDK 与设备参数**插件自动带**（传入值 > 本地记的选择 > 工程自带的 "
+#             "buildSrc/base/gradle/jbr17）：不用自己拼 -Dorg.gradle.java.home，"
+#             "也不要去 local.properties 里翻。"
+#             "★ 编译失败时诊断结论**顶在输出最前面**（不用自己在几千行日志里翻）。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["projects", "tasks", "run", "devices", "jdks", "command"],
+#                     "description": "要做的操作",
+#                 },
+#                 "project": {"type": "string",
+#                             "description": "工程根目录（含 gradlew 或 build.gradle），默认当前工作区"},
+#                 "task": {"type": "string",
+#                          "description": "run 时要执行的**完整任务路径**，如 "
+#                                         "`app:compileDebugKotlin`（不带前导冒号）；"
+#                                         "裸任务名在 Android 工程里会撞上几十个同名任务"},
+#                 "java_home": {"type": "string",
+#                               "description": "可选，指定 JDK 根目录。一般**不用传**："
+#                                              "不传就按 本地选择 / buildSrc/base/gradle/jbr17 自动选"},
+#                 "serial": {"type": "string",
+#                            "description": "可选，指定设备序列号。一般**不用传**："
+#                                           "installDebug 之类会自动挑在线设备"},
+#                 "args": {"type": "array", "items": {"type": "string"},
+#                          "description": "额外传给 gradle 的参数，如 [\"--info\"]"},
+#                 "group": {"type": "string", "description": "tasks 只看某个分组"},
+#                 "timeout": {"type": "integer",
+#                             "description": "超时秒数。不传就**不限时** —— "
+#                                            "Gradle 跑完为止（大工程 tasks --all 要几分钟）"},
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "gradle",
         "description": (
-            "操作 Gradle 工程。"
-            "projects 找工程；tasks 列出可用任务；"
-            "run 执行任务（如 assembleDebug、installDebug）；"
-            "devices 顺带看一眼 adb 设备（installDebug 需要）。"
-            "★ run 的 `task` 必须给**完整任务路径**，不是裸任务名 —— Android 工程里同名任务"
-            "在几十个模块下各有一份（实测 5 万任务里 compileDebugKotlin 有 169 条），裸名对不上；"
-            "形如 `模块:子模块:compileDebugKotlin`，不带前导冒号，根工程通常没有 compileKotlin。"
-            "不确定就先 `action=tasks` 查。"
-            "★ JDK 与设备参数**插件自动带**（传入值 > 本地记的选择 > 工程自带的 "
-            "buildSrc/base/gradle/jbr17）：不用自己拼 -Dorg.gradle.java.home，"
-            "也不要去 local.properties 里翻。"
-            "★ 编译失败时诊断结论**顶在输出最前面**（不用自己在几千行日志里翻）。"
+            "Work with a Gradle project. ★ run's `task` must be a **full task path**, not a bare task name — in an Android project same-named tasks exist under dozens of modules (measured: 169 of 50k tasks are compileDebugKotlin), so write `module:sub:compileDebugKotlin`; when unsure call action=tasks first. ★ JDK and serial params are **filled in by the plugin** (passed value > locally remembered choice > the project's buildSrc/base/gradle/jbr17): don't assemble -Dorg.gradle.java.home yourself, don't dig through local.properties. ★ On a failed build the diagnosis is **placed at the very top of the output**."
         ),
         "parameters": {
             "type": "object",
@@ -80,28 +127,30 @@ SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["projects", "tasks", "run", "devices", "jdks", "command"],
-                    "description": "要做的操作",
+                    "description": "projects = list modules; tasks = list tasks (as full paths); run = execute one task; devices = connected devices; jdks = available JDKs; command = a raw gradle command line.",
                 },
                 "project": {"type": "string",
-                            "description": "工程根目录（含 gradlew 或 build.gradle），默认当前工作区"},
+                            "description": "Project root (containing gradlew or build.gradle), default the "
+                                           "current workspace"},
                 "task": {"type": "string",
-                         "description": "run 时要执行的**完整任务路径**，如 "
-                                        "`app:compileDebugKotlin`（不带前导冒号）；"
-                                        "裸任务名在 Android 工程里会撞上几十个同名任务"},
+                         "description": "For run: the **full task path** to execute, e.g. "
+                                        "`app:compileDebugKotlin` (no leading colon); a bare task name "
+                                        "collides with dozens of same-named tasks in an Android project"},
                 "java_home": {"type": "string",
-                              "description": "可选，指定 JDK 根目录。一般**不用传**："
-                                             "不传就按 本地选择 / buildSrc/base/gradle/jbr17 自动选"},
+                              "description": "JDK root; **pass an empty string** and it "
+                                             "picks automatically from the local choice / "
+                                             "buildSrc/base/gradle/jbr17"},
                 "serial": {"type": "string",
-                           "description": "可选，指定设备序列号。一般**不用传**："
-                                          "installDebug 之类会自动挑在线设备"},
+                           "description": "device serial; **pass an empty string** and "
+                                          "installDebug and friends pick an online device automatically"},
                 "args": {"type": "array", "items": {"type": "string"},
-                         "description": "额外传给 gradle 的参数，如 [\"--info\"]"},
-                "group": {"type": "string", "description": "tasks 只看某个分组"},
+                         "description": "Extra args passed to gradle, e.g. [\"--info\"]"},
+                "group": {"type": "string", "description": "tasks: only one group"},
                 "timeout": {"type": "integer",
-                            "description": "超时秒数。不传就**不限时** —— "
-                                           "Gradle 跑完为止（大工程 tasks --all 要几分钟）"},
+                            "description": "Timeout seconds; **pass 0** = no limit — Gradle runs to "
+                                           "completion (tasks --all on a big project takes minutes)"},
             },
-            "required": ["action"],
+            "required": ["action", "project", "task", "java_home", "serial", "args", "group", "timeout"],
         },
     },
 }
@@ -297,7 +346,7 @@ def _no_window() -> int:
     开机自启），不传 CREATE_NO_WINDOW 的话每次构建都**弹一个黑框**，
     而且构建跑多久它就杵多久。输出本来就 capture 了，窗口纯属碍事。
     """
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return _plat.no_window()
 
 
 def _decode(raw: bytes) -> str:
@@ -342,7 +391,7 @@ def _port_env() -> dict:
 
     返回 `_gradle.port_plan()` 的结果；非 Windows 或全部命令失败返回 None。
     """
-    if os.name != "nt":
+    if not _plat.is_win():
         return None
     now = time.time()
     # at 非 0 就说明探测过；plan 为 None 也照样缓存，免得命令全失败时
@@ -402,8 +451,22 @@ def find_projects(root: str, limit: int = 20) -> list:
 
 
 def _gradle_cmd(project: str) -> list:
-    """优先用工程自带的 wrapper，保证 gradle 版本和工程一致。"""
-    if os.name == "nt":
+    """优先用工程自带的 wrapper，保证 gradle 版本和工程一致。
+
+    远程工作区（`ssh://`）返回的是**远端写法**的路径（Windows 远端给
+    `D:\\workspace\\jv\\gradlew.bat`）：本机有没有这个文件，跟那台机器上要跑
+    什么命令毫无关系。argv[0] 由 `_remote_cmdline` 拼进 cmd 命令行。
+    """
+    fs = _gradle.make_fs(project)
+    if fs.remote:
+        bat = _gradle.join_path(project, "gradlew.bat")
+        if fs.exists(bat):
+            return [_remote_exe(bat, fs)]
+        sh = _gradle.join_path(project, "gradlew")
+        if fs.exists(sh):
+            return [_gradle.plain_path(sh)]
+        return ["gradle"]
+    if _plat.is_win():
         bat = os.path.join(project, "gradlew.bat")
         if os.path.exists(bat):
             return [bat]
@@ -411,6 +474,14 @@ def _gradle_cmd(project: str) -> list:
     if os.path.exists(sh):
         return [sh]
     return ["gradle"]
+
+
+def _remote_exe(path: str, fs) -> str:
+    """远端可执行文件的写法：Windows 远端给 `D:\\...\\gradlew.bat`，其余给正斜杠路径。"""
+    p = _gradle.plain_path(path)
+    if getattr(fs, "platform", "") == "win32" and _sshws:
+        return _sshws.win_cmd_path(p)
+    return p
 
 
 def _resolve_project(args: dict, ctx: dict) -> str:
@@ -422,7 +493,7 @@ def _resolve_project(args: dict, ctx: dict) -> str:
     """
     p = str(args.get("project") or "").strip()
     if p:
-        return os.path.abspath(os.path.expanduser(p))
+        return wspath.abs_path(p, args, ctx)
     for src in (args.get("workspace"), (ctx or {}).get("workspace")):
         ws = str(src or "").strip()
         if ws:
@@ -430,14 +501,21 @@ def _resolve_project(args: dict, ctx: dict) -> str:
     for r in ((ctx or {}).get("roots") or []):
         if r and r != "*":
             return str(r)
-    return os.getcwd()
+    return wspath.base_of(args, ctx) or os.getcwd()
 
 
 def _missing_tool(project: str) -> str:
     """工程里没有 wrapper、系统也没装 gradle 时，给个明确的提示。"""
-    if os.path.exists(os.path.join(project, "gradlew.bat")) or \
-       os.path.exists(os.path.join(project, "gradlew")):
+    fs = _gradle.make_fs(project)
+    if fs.exists(_gradle.join_path(project, "gradlew.bat")) or \
+       fs.exists(_gradle.join_path(project, "gradlew")):
         return ""
+    if fs.remote:
+        # 远程不查那台机器的 PATH：装了没装要看得到才有意义，而这会多一次
+        # 往返、还可能是 `gradle` 不在非交互 shell 的 PATH 里（Windows 常见）。
+        # 报「远端没有 wrapper」比报「没装 gradle」准。
+        return ("远端工程里没有 gradlew / gradlew.bat。远程工作区不查服务器的 "
+                "PATH，确认工程根是不是选对了：%s" % project)
     from shutil import which
     if which("gradle"):
         return ""
@@ -481,6 +559,126 @@ BIND_RETRY_MAX = 3
 BIND_RETRY_WAIT = 1.0
 
 
+#: 远程构建的兜底时限（秒）。本地 `timeout=None` 是「不限时」，而 SSH 通道
+#: 必须给个数 —— 一天足够长，又不至于让连接永远挂着没人收。
+REMOTE_NO_LIMIT = 86400
+
+
+class _RemoteProc:
+    """远程执行的产物，形状对齐 `_proc.run_stoppable`，让调用方无感。"""
+
+    def __init__(self, rc, out="", err="", stopped=False, timed_out=False):
+        self.returncode = rc
+        self.stdout = (out or "").encode("utf-8", "replace")
+        self.stderr = (err or "").encode("utf-8", "replace")
+        self.stopped = stopped
+        self.timed_out = timed_out
+
+
+def _remote_cmdline(fs, cmd, project, env) -> str:
+    """把 argv 拼成远端能执行的一整行。
+
+    Windows 远端（jv 那台）走 cmd.exe：
+        cd /d "D:\\\\workspace\\\\jv" & set "JAVA_HOME=D:\\\\...\\\\jbr21" & "D:\\\\...\\\\gradlew.bat" tasks
+
+    · `cd /d` 才能跨盘符 —— 工作区在 D:，登录会话默认在 C:；
+    · `set` 后面一律用 `&` 而不是 `&&`：它不会失败，没必要短路；
+    · 远端环境变量**只能这么传**，本机这份 os.environ 跟那台机器无关。
+    """
+    parts = []
+    for key in ("JAVA_HOME", "ANDROID_HOME", "ANDROID_SERIAL"):
+        val = (env or {}).get(key)
+        if val:
+            parts.append('set "%s=%s"' % (key, val))
+    args = []
+    for i, a in enumerate(cmd):
+        a = str(a)
+        if i == 0 or re.search(r'[\s&()^<>|;,"]', a):
+            args.append('"%s"' % a)
+        else:
+            args.append(a)
+    parts.append(" ".join(args))
+
+    win = getattr(fs, "platform", "") == "win32"
+    workdir = _gradle.plain_path(project)
+    if win and _sshws:
+        workdir = _sshws.win_cmd_path(workdir)
+        return 'cd /d "%s" & %s' % (workdir, " & ".join(parts))
+    return 'cd "%s" && %s' % (workdir, " && ".join(parts))
+
+
+def _remote_command_line(fs, project: str, task: str, extra: str,
+                         jdk: dict, dev: dict) -> str:
+    r"""远程工作区里「填进终端」的整行命令（**远端写法**）。
+
+    为什么不能复用 `_gradle.task_command_line`：那一套按**本机**终端形态定引号，
+    mac 上 `is_posix_shell("")` 为 True，于是产出
+
+        JAVA_HOME=D:\workspace\jv\...\jbr21 gradle ... -Dorg.gradle.java.home='D:/...'
+
+    Windows cmd 不认前置赋值，把 `JAVA_HOME=D:\workspace\...` 当命令名执行，
+    报「系统找不到指定的路径 / 文件名、目录名或卷标语法不正确」（退出码 1）。
+    单引号也不会被 cmd 剥掉，JDK 参数同样失效。
+
+    这里统一成 cmd 语法，与 `_run_gradle_remote` 真正执行的命令行**逐字一致**
+    —— 终端里看到的必须是远端会跑的那条，否则贴过去还是错：
+
+        cd /d "D:\workspace\jv" & set "JAVA_HOME=D:\..." & "D:\...\gradlew.bat" 任务 --no-daemon ...
+    """
+    argv = list(_gradle_cmd(project))
+    argv.append(str(task or "").strip())
+    argv.append(_gradle.NO_DAEMON_ARG)
+    for piece in (extra,
+                  _gradle.device_arg(dev),
+                  _gradle.java_home_arg(jdk["path"], "cmd") if jdk.get("exists") else ""):
+        s = str(piece or "").strip()
+        if s:
+            argv.extend(s.split())
+
+    env = dict(_gradle.jdk_env(jdk))
+    if dev:
+        env.update(_gradle.device_env(dev))
+    return _remote_cmdline(fs, argv, project, env)
+
+
+def _run_gradle_remote(fs, cmd, project, timeout=None, env=None, ctx=None):
+    """远程工作区里跑一次 gradle。
+
+    返回 `(proc, bind_fails)` —— 形状与本地一致，do_tasks / do_run 一个字不用改。
+    远程**不做 bind 重试**：撞端口是那台机器的系统设置，在这儿重跑只是让用户
+    多等一轮，该由人照着提示去改 `netsh`。
+    """
+    cfg = fs.cfg()
+    if not cfg or not _sshws:
+        raise FileNotFoundError("连不上远程工作区：%s" % fs.ws)
+    rc, out, err = _sshws.run_stream(
+        cfg, _remote_cmdline(fs, cmd, project, env),
+        timeout=timeout or REMOTE_NO_LIMIT,
+        should_cancel=(ctx or {}).get("should_cancel"))
+    stopped = (rc == -2)
+    timed_out = (not stopped) and ("[超时" in (err or ""))
+    return _RemoteProc(rc, out, err, stopped=stopped, timed_out=timed_out), 0
+
+
+def _env_for(project: str, jdk: dict, dev: dict = None) -> dict:
+    """子进程 / 远端命令的环境变量。
+
+    本地：继承服务进程的 env 再叠加 JDK 和设备变量（Gradle 要靠 PATH 找 adb）。
+    远程：**只能**挑几个显式传给远端命令行 —— 本机这份 os.environ 跟那台机器
+    毫无关系，整份传过去只会互相污染（mac 的 PATH 进 Windows 的 cmd）。
+    远端实际只用得上 `_remote_cmdline` 挑的那三个键。
+    """
+    if _gradle.make_fs(project).remote:
+        env = dict(_gradle.jdk_env(jdk))
+        if dev:
+            env.update(_gradle.device_env(dev))
+        return env
+    env = dict(os.environ)
+    env.update(_gradle.merge_env(_gradle.jdk_env(jdk),
+                                 _gradle.device_env(dev) if dev else {}))
+    return env
+
+
 def _run_gradle(cmd, project, timeout=None, env=None, ctx=None):
     """跑一次 gradle，命中「随机端口撞车」时有界重试。
 
@@ -492,6 +690,9 @@ def _run_gradle(cmd, project, timeout=None, env=None, ctx=None):
     重跑只是再浪费十几分钟。
     """
     should_cancel = (ctx or {}).get("should_cancel")
+    fs = _gradle.make_fs(project)
+    if fs.remote:
+        return _run_gradle_remote(fs, cmd, project, timeout=timeout, env=env, ctx=ctx)
     attempt = 0
     bind_fails = 0
     while True:
@@ -531,8 +732,7 @@ def do_tasks(args: dict, ctx: dict) -> dict:
     jdk = _jdk_of(project, args)
     jdk_arg = _gradle.java_home_arg(jdk["path"], "argv") if jdk["exists"] else ""
 
-    env = dict(os.environ)
-    env.update(_gradle.jdk_env(jdk))
+    env = _env_for(project, jdk)
 
     # 一律 --no-daemon：见 _gradle.NO_DAEMON_ARG（daemon 启动时那个随机 UDP
     # 端口的 bind 会偶发失败，整个构建还没开始就挂）。
@@ -788,8 +988,7 @@ def do_run(args: dict, ctx: dict) -> dict:
     dev = _device_of(project, args)
     dev_arg = _gradle.device_arg(dev)
 
-    env = dict(os.environ)
-    env.update(_gradle.merge_env(_gradle.jdk_env(jdk), _gradle.device_env(dev)))
+    env = _env_for(project, jdk, dev)
 
     cmd = [*_gradle_cmd(project), task, _gradle.NO_DAEMON_ARG, "--console=plain",
            *extra]
@@ -1042,10 +1241,33 @@ def do_command(args: dict, ctx: dict) -> dict:
     if "--console" not in extra:
         extra = ("--console=rich " + extra).strip()
 
-    g = _gradle.resolve_gradle(project, str(args.get("gradle_command") or ""))
-    wrapper_exists = os.path.exists(os.path.join(project, "gradlew"))
     jdk = _jdk_of(project, args)
     dev = _device_of(project, args)
+
+    # 远程工作区走单独的拼法：这段命令要贴进**那台机器**的终端，本机是 mac
+    # 还是 Windows 跟它无关。本机分支原样留在下面，一个字不动。
+    fs = _gradle.make_fs(project)
+    if fs.remote:
+        line = _remote_command_line(fs, project, task, extra, jdk, dev)
+        win = getattr(fs, "platform", "") == "win32"
+        env = _gradle.merge_env(_gradle.jdk_env(jdk),
+                                _gradle.device_env(dev) if dev else {})
+        return {"ok": True, "summary": line, "content": line,
+                # cwd 保持 ssh:// 原串：前端的 runInTerminal 拿它建终端标签、
+                # 再原样发给 /api/exec，认的是工作区写法。换成 `D:\...` 会让
+                # 终端标签指到一个本机不存在的目录 —— 命令本身已经是远端写法，
+                # 该跑的地方由行首的 `cd /d` 决定，不靠这个字段。
+                "data": {"command": line, "cwd": project, "env": env,
+                         # 前缀已经并进 line 里了（cd + set 是一整串），
+                         # 再单独给一遍会让调用方拼两遍
+                         "prefix": "",
+                         "jdk": jdk, "device": dev,
+                         "warning": _gradle.device_warning(dev),
+                         "project": project,
+                         "shell": "cmd" if win else "posix"}}
+
+    g = _gradle.resolve_gradle(project, str(args.get("gradle_command") or ""))
+    wrapper_exists = os.path.exists(os.path.join(project, "gradlew"))
 
     # 引号模式跟着终端走：POSIX shell 里 JDK 路径的反斜杠会被当转义吃掉
     posix = _gradle.is_posix_shell(shell) if shell else (not _gradle.IS_WIN)

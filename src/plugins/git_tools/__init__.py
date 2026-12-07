@@ -29,6 +29,8 @@ import time
 from . import _exec
 from . import _git
 from .._shared import snap as _snapmod
+from .._shared import tri
+from .._shared import wspath      # 相对路径的基准是工作区根，不是进程 cwd
 
 NAME = "git_tools"
 DESCRIPTION = ("Git：status / diff / info / log / show / repo_roots / add / unstage / "
@@ -48,18 +50,91 @@ VIEWS = [
 
 WEB = {"js": ["git.js"]}
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "git",
+#         "description": (
+#             "执行 Git 操作。远程工作区（ssh://…）的命令发到服务器上跑。"
+#             "status 看本地改动（按仓库归拢）；diff 看差异；info 看分支/远端；"
+#             "log 看历史；show 看某版本的文件内容；add 暂存；unstage 取消暂存；"
+#             "discard 撤销工作区改动（不可恢复）；discard_all 整仓撤销；"
+#             "commit 提交；fetch / pull / push 同步远端；checkout 切分支；"
+#             "stash 藏起来；ignore 写 .gitignore；resolve 标记冲突已解决；"
+#             "repo_roots 列工作区下的仓库（工作区根不是仓库时要先调它）。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "action": {
+#                     "type": "string",
+#                     "enum": ["status", "diff", "info", "log", "show", "add",
+#                              "unstage", "discard", "discard_all", "commit",
+#                              "fetch", "pull", "push", "checkout", "stash",
+#                              "ignore", "resolve", "repo_roots",
+#                              "clean_scan", "clean_remove"],
+#                     "description": "要做的操作",
+#                 },
+#                 "path": {"type": "string",
+#                          "description": "目标路径（仓库内任意路径或仓库根），"
+#                                         "默认当前工作区"},
+#                 "targets": {
+#                     "type": "array", "items": {"type": "string"},
+#                     "description": "add / unstage / discard / commit 针对的具体路径，"
+#                                    "不填则整个 path",
+#                 },
+#                 "message": {"type": "string", "description": "commit 的提交说明"},
+#                 "rev": {"type": "string",
+#                         "description": "show / diff 用的版本，默认 HEAD"},
+#                 "branch": {"type": "string",
+#                            "description": "checkout / push 的分支名"},
+#                 "remote": {"type": "string",
+#                            "description": "pull / push 的远端名，默认 origin"},
+#                 "cached": {"type": "boolean",
+#                            "description": "diff 只看已暂存的改动（--cached）"},
+#                 "limit": {"type": "integer", "description": "log 取几条，默认 10"},
+#                 "name": {"type": "string",
+#                          "description": "ignore 要忽略的名字（不是完整路径）"},
+#                 "detach": {"type": "boolean",
+#                            "description": "ignore 时顺便 git rm --cached"
+#                                           "（已跟踪的光加忽略没用）"},
+#                 "all_workspaces": {
+#                     "type": "boolean",
+#                     "description": "discard_all 必须显式传 true（不可恢复）",
+#                 },
+#                 "recycle": {"type": "boolean",
+#                             "description": "clean_remove 本地默认只预览不删"
+#                                            "（git 没有回收站，传 false 才真删）；"
+#                                            "远程只能真删且不可恢复"},
+#                 "include_ignored": {"type": "boolean",
+#                                     "description": "status 是否包含被忽略的文件"},
+#                 "untracked": {"type": "boolean",
+#                               "description": "status 是否扫描未跟踪文件（默认 true）。"
+#                               "传 false 时只比 index，快一个数量级，"
+#                               "适合大仓库 / 多仓库工作区先出个首屏"},
+#                 "fresh": {"type": "boolean",
+#                           "description": "status 绕过后端内存快照、立刻重算。"
+#                           "写操作之后要看最新结果时传"},
+#                 "snap": {"type": "boolean",
+#                          "description": "status 使用内存快照（界面用）。"
+#                          "不传 = 现算，给出的是此刻的真实结果"},
+#                 "exclude_dirs": {
+#                     "type": "array", "items": {"type": "string"},
+#                     "description": "探测仓库根时跳过这些目录名",
+#                 },
+#             },
+#             "required": ["action"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "git",
         "description": (
-            "执行 Git 操作。远程工作区（ssh://…）的命令发到服务器上跑。"
-            "status 看本地改动（按仓库归拢）；diff 看差异；info 看分支/远端；"
-            "log 看历史；show 看某版本的文件内容；add 暂存；unstage 取消暂存；"
-            "discard 撤销工作区改动（不可恢复）；discard_all 整仓撤销；"
-            "commit 提交；fetch / pull / push 同步远端；checkout 切分支；"
-            "stash 藏起来；ignore 写 .gitignore；resolve 标记冲突已解决；"
-            "repo_roots 列工作区下的仓库（工作区根不是仓库时要先调它）。"
+            "Run Git operations; for a remote workspace (ssh://…) commands run on the server. The action param says what each one does — repo_roots is the one to call first when the workspace root is not a repo."
         ),
         "parameters": {
             "type": "object",
@@ -71,57 +146,52 @@ SCHEMA = {
                              "fetch", "pull", "push", "checkout", "stash",
                              "ignore", "resolve", "repo_roots",
                              "clean_scan", "clean_remove"],
-                    "description": "要做的操作",
+                    "description": "status = working tree status; diff = uncommitted diff; info = branch / remote / head; log = recent commits; show = one commit; add = stage paths; unstage = drop paths from the index; discard = throw away changes in paths; discard_all = throw away everything; commit = commit staged; fetch / pull / push = remote sync; checkout = switch branch or restore a path; stash = save / pop; ignore = append to .gitignore; resolve = pick a side for a conflict; repo_roots = list repos under the workspace; clean_scan / clean_remove = list / delete untracked files.",
                 },
                 "path": {"type": "string",
-                         "description": "目标路径（仓库内任意路径或仓库根），"
-                                        "默认当前工作区"},
+                         "description": "Target path (any path inside the repo or the repo root), default "
+                                        "the current workspace"},
                 "targets": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "add / unstage / discard / commit 针对的具体路径，"
-                                   "不填则整个 path",
+                    "description": "Specific paths for add / unstage / discard / commit; **pass an empty array** = the whole path",
                 },
-                "message": {"type": "string", "description": "commit 的提交说明"},
+                "message": {"type": "string", "description": "Commit message for commit"},
                 "rev": {"type": "string",
-                        "description": "show / diff 用的版本，默认 HEAD"},
+                        "description": "Revision for show / diff, default HEAD"},
                 "branch": {"type": "string",
-                           "description": "checkout / push 的分支名"},
+                           "description": "Branch name for checkout / push"},
                 "remote": {"type": "string",
-                           "description": "pull / push 的远端名，默认 origin"},
+                           "description": "Remote name for pull / push, default origin"},
                 "cached": {"type": "boolean",
-                           "description": "diff 只看已暂存的改动（--cached）"},
-                "limit": {"type": "integer", "description": "log 取几条，默认 10"},
+                           "description": "diff only staged changes (--cached)"},
+                "limit": {"type": "integer", "description": "log: how many entries, default 10"},
                 "name": {"type": "string",
-                         "description": "ignore 要忽略的名字（不是完整路径）"},
+                         "description": "ignore: the name to ignore (not a full path)"},
                 "detach": {"type": "boolean",
-                           "description": "ignore 时顺便 git rm --cached"
-                                          "（已跟踪的光加忽略没用）"},
+                           "description": "ignore also runs git rm --cached (ignoring an already tracked "
+                                          "file does nothing)"},
                 "all_workspaces": {
                     "type": "boolean",
-                    "description": "discard_all 必须显式传 true（不可恢复）",
+                    "description": "discard_all requires an explicit true (unrecoverable)",
                 },
-                "recycle": {"type": "boolean",
-                            "description": "clean_remove 本地默认只预览不删"
-                                           "（git 没有回收站，传 false 才真删）；"
-                                           "远程只能真删且不可恢复"},
-                "include_ignored": {"type": "boolean",
-                                    "description": "status 是否包含被忽略的文件"},
-                "untracked": {"type": "boolean",
-                              "description": "status 是否扫描未跟踪文件（默认 true）。"
-                              "传 false 时只比 index，快一个数量级，"
-                              "适合大仓库 / 多仓库工作区先出个首屏"},
+                "recycle": {"type": "string",
+                            "description": "\"\" = the default (clean_remove only previews: git has no recycle bin; remote can only really delete and it is unrecoverable); \"true\" / \"false\" override it"},
+                "include_ignored": {"type": "string",
+                                    "description": "status only; \"\" = off, \"true\" = also list ignored files"},
+                "untracked": {"type": "string",
+                              "description": "status only; \"\" = on (scan untracked files), \"false\" compares the index only — an order of magnitude faster, good for a big repo / multi-repo workspace's first screen"},
                 "fresh": {"type": "boolean",
-                          "description": "status 绕过后端内存快照、立刻重算。"
-                          "写操作之后要看最新结果时传"},
+                          "description": "status: bypass the backend snapshot and recompute now. Pass it "
+                                         "to see the latest result after a write"},
                 "snap": {"type": "boolean",
-                         "description": "status 使用内存快照（界面用）。"
-                         "不传 = 现算，给出的是此刻的真实结果"},
+                         "description": "status: use the in-memory snapshot (UI use); **pass an empty string** = compute "
+                                        "now, the true result at this moment"},
                 "exclude_dirs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "探测仓库根时跳过这些目录名",
+                    "description": "Directory names to skip when detecting repo roots",
                 },
             },
-            "required": ["action"],
+            "required": ["action", "path", "targets", "message", "rev", "branch", "remote", "cached", "limit", "name", "detach", "all_workspaces", "recycle", "include_ignored", "untracked", "fresh", "snap", "exclude_dirs"],
         },
     },
 }
@@ -165,6 +235,37 @@ FIND_SKIP = set(_git.SKIP_DIRS)
 
 _REPO_CACHE_NAME = "repos.json"
 
+#: 进程内的仓库清单缓存：`{key: [roots]}`，key 是持久文件路径；子路径查询
+#: 没有持久文件，就用 `"\0" + target` 当键。
+#: 为什么要这一层：`_cache_file` 只让**工作区根**的查询落盘（否则右键子仓库
+#: 会把根清单冲掉，见那里的 docstring），子路径查询就没了磁盘缓存 —— 没有
+#: 内存这层，右键菜单每次都要真扫一遍（jv 实测 os.walk 13.6 秒）。
+_REPO_CACHE: dict = {}
+_REPO_CACHE_LOCK = threading.Lock()
+#: 内存里最多留几份。AOSP 一个工作区下的子仓库可能几十个，但真正被反复问的
+#: 就那几个；超了从最早写入的开始丢。
+_REPO_CACHE_MAX = 32
+
+
+def _repo_cache_key(cf: str, target: str) -> str:
+    """内存缓存的键：有持久文件就用它，没有就用 target 自己。"""
+    return cf or ("\0" + target)
+
+
+def _repo_cache_get(cf: str, target: str):
+    """取内存里那份（没有就 `None`，和"空清单"区分开）。"""
+    with _REPO_CACHE_LOCK:
+        return _REPO_CACHE.get(_repo_cache_key(cf, target))
+
+
+def _repo_cache_put(cf: str, target: str, roots) -> None:
+    """存一份到内存，超上限先丢最早写入的。"""
+    k = _repo_cache_key(cf, target)
+    with _REPO_CACHE_LOCK:
+        _REPO_CACHE[k] = roots
+        while len(_REPO_CACHE) > _REPO_CACHE_MAX:
+            _REPO_CACHE.pop(next(iter(_REPO_CACHE)), None)
+
 # ---------------------------------------------------------------------------
 # 路径 / 上下文
 # ---------------------------------------------------------------------------
@@ -188,7 +289,7 @@ def _target(args: dict, ctx: dict) -> str:
         v = str((ctx or {}).get(key) or "").strip()
         if v:
             return v
-    return os.getcwd()
+    return wspath.base_of(args, ctx) or os.getcwd()
 
 
 def _runner(args: dict, ctx: dict, path: str):
@@ -294,14 +395,25 @@ def _rel_args(root: str, targets) -> list:
 # 仓库清单（持久化，右键菜单判断用）
 # ---------------------------------------------------------------------------
 
-def _cache_file(ctx) -> str:
+def _cache_file(ctx, target: str = "") -> str:
     """仓库清单缓存路径。
 
     放**当前工作区**的 `.ai` 下。不退回 `<path>/.ai` —— 那是"到处长 .ai"的
     根源（右键带的路径常常是某个子仓库根，于是每个模块里都冒一个）。
+
+    **子路径查询不落盘**：这份清单的语义是「这个工作区有哪些仓库」，而
+    `_all_repo_roots` 判断命中比的是清单里的 `target` 字段。所以拿子仓库路径
+    问一次（右键菜单就这么问）就会把工作区根那份覆盖成「target=子路径、
+    roots=[]」，下次切回工作区根对不上 → 整树重扫（jv 实测 13.6 秒）。
+    所以只有「问的就是工作区根」才读写那份持久清单，子路径的清单交给进程内
+    `_REPO_CACHE`，够用且不会互相污染。
     """
     ai = _ctx_ai(ctx)
     if not ai:
+        return ""
+    root = os.path.dirname(ai.rstrip("/\\"))
+    if target and os.path.normcase(os.path.normpath(target)) != \
+            os.path.normcase(os.path.normpath(root)):
         return ""
     d = os.path.join(ai, "temp", "git_tools")
     try:
@@ -380,18 +492,28 @@ def find_repo_roots(runner, target: str, depth: int = REPO_DEPTH,
 
 
 def _all_repo_roots(args: dict, ctx: dict, force: bool = False) -> list:
-    """带缓存地拿仓库清单。缓存命中就不扫盘（右键菜单每次切工作区都问）。"""
+    """带缓存地拿仓库清单。缓存命中就不扫盘（右键菜单每次切工作区都问）。
+
+    顺序是「内存 → 磁盘 → 真扫」。进程内那层专门给**子路径查询**兜底：它们的
+    持久文件被 `_cache_file` 掐掉了，没有内存缓存的话右键菜单每次都要真扫
+    一遍。`force=True`（用户点「重新扫描」）三层都跳过。
+    """
     target = _target(args, ctx)
-    cf = _cache_file(ctx)
+    cf = _cache_file(ctx, target)
     if not force:
+        hit = _repo_cache_get(cf, target)
+        if isinstance(hit, list):
+            return hit
         c = _load_cache(cf)
         if c and c.get("target") == target and isinstance(c.get("roots"), list):
+            _repo_cache_put(cf, target, c["roots"])
             return c["roots"]
     runner, path, err = _runner(args, ctx, target)
     if err or runner is None:
         return []
     roots = find_repo_roots(runner, path, REPO_DEPTH, args.get("exclude_dirs"))
     _save_cache(cf, target, roots)
+    _repo_cache_put(cf, target, roots)
     return roots
 
 
@@ -431,8 +553,8 @@ def _snap_key(target: str, args: dict) -> str:
     return "|".join([
         str((args or {}).get("ai_dir") or ""),
         str(target or ""),
-        "1" if args.get("untracked", True) else "0",
-        "1" if args.get("include_ignored") else "0",
+            "1" if tri(args.get("untracked"), True) else "0",
+            "1" if tri(args.get("include_ignored"), False) else "0",
         exk,
         rk,
     ])
@@ -561,10 +683,10 @@ def _status_compute(args: dict, ctx: dict) -> dict:
     runner, path, err = _runner(args, ctx, start)
     if err or runner is None:
         return _fail(err or "无法执行 git")
-    show_ignored = bool(args.get("include_ignored"))
+    show_ignored = tri(args.get("include_ignored"), False)
     # 未跟踪文件扫不扫：界面首屏传 false（只比 index，快得多），回来再补全量。
     # 默认 True —— 模型 / 其它调用方拿到的仍是完整清单，行为不变。
-    untracked = bool(args.get("untracked", True))
+    untracked = tri(args.get("untracked"), True)
     roots = args.get("repos") or None
     if not roots:
         root, rerr = _repo_root(runner, path)
@@ -1230,7 +1352,7 @@ def do_clean_remove(args: dict, ctx: dict) -> dict:
         rc, out, e = runner.run(["clean", "-f", "-d", "--", *rels], root, 180)
     else:
         argv = ["clean", "-f", "-d", "--", *rels]
-        if args.get("recycle", True):
+        if tri(args.get("recycle"), True):
             argv = ["clean", "-f", "-d", "-n", "--", *rels]
             rc, out, e = runner.run(argv, root, 180)
             if rc == 0:

@@ -19,9 +19,11 @@
     {"kind": "blank"}    空行
 """
 
+import platform_compat as _plat
 import json
 import os
 import re
+import shutil
 import threading
 import time
 
@@ -57,6 +59,33 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # 老 Android 的 ps 把进程名截断到 15 字符
 PS_NAME_MAX = 15
+
+# 归档：每次「覆盖 current.log 之前」把旧的复制成一份带时间戳的，
+# 保留 ARCHIVE_KEEP_DAYS 天（懒清理，见 FileSink.prune）。
+# 不直接轮转 current.log 本体 —— 「外面 tail -f 那个文件」是约定，
+# 换 inode 会让 tail 停在旧文件上，界面的日志面板也会跟着断。
+ARCHIVE_PREFIX = "logcat-"
+ARCHIVE_KEEP_DAYS = 3
+# 自动抓的独立份：`current-<设备>-<YYYYmmdd-HHMMSS>.log`。名字自带时间戳、
+# 只写一次，所以不进归档（归档是拿自己复制自己），清理时按天删。
+CURRENT_STAMP_PREFIX = "current-"
+# 两种带戳的名字里都塞一段设备号。不带的话，两台设备轮流抓一轮，
+# 事后看见五六个 logcat-*.log 根本分不清哪份是哪台的 —— 而「拿 A 的日志当 B 的」
+# 正是要修的那个毛病。设备号可能带冒号（`192.0.2.5:5555`）、点、下划线，
+# 进文件名前一律过 `safe_serial`；这里认 `[A-Za-z0-9._]`。
+RE_ARCHIVE = re.compile(
+    r"^(?:logcat|current)-(?:[A-Za-z0-9._]+-)?\d{8}-\d{6}(?:-\d+)?\.log$")
+
+
+def safe_serial(serial) -> str:
+    """把序列号变成能进文件名的一段。
+
+    `192.0.2.5:5555` 这种网络 adb 的序列号带冒号，Windows 上直接当文件名
+    根本开不了；换掉非法字符仍然能一眼认出来是哪台。截到 40 字符 —— 真序列号
+    没有这么长的，留长只是为了别在畸形输入上生成超长文件名。
+    """
+    s = re.sub(r"[^A-Za-z0-9._]", "_", str(serial or "").strip())
+    return s[:40]
 
 
 def strip_ansi(s) -> str:
@@ -622,14 +651,22 @@ class DataSink:
     故意不跟引擎耦合：引擎只管往里写，读文件走 HTTP 接口直接开。
     """
 
-    def __init__(self, workspace="", snapshot_dir="", save_to_file=True, log=None):
+    def __init__(self, workspace="", snapshot_dir="", save_to_file=True, log=None,
+                 subdir=""):
         self.workspace = workspace or ""
         self.snapshot_dir = snapshot_dir or ""
         self.save_to_file = bool(save_to_file)
         self.log = log or (lambda *a: None)
+        # 落盘子目录：**面板**和**AI** 各有一条独立的流，共用 current.log 会互踩
+        # （open_log 是 `"w"` 截断）。谁传了就各自一层：`<工作区>/.ai/temp/logcat/panel/`。
+        # 不带 = 老行为，直接落在 data_dir() 根上。
+        self.subdir = str(subdir or "").strip("/\\")
 
         self.error = ""
         self.log_file = ""
+        # 当前这份是**哪台设备**的（`safe_serial` 之后的形式）。归档名和自动抓的
+        # 名字都要用它，`latest_for` 按它挑文件；空串=不知道（老流 / 没指定设备）。
+        self.serial = ""
         self.received = 0            # 写进 current.log 的原始行数
         self.log_opened_at = 0
         self._file = None
@@ -644,8 +681,10 @@ class DataSink:
             return ""
         # 老的 `<工作区>/.ai/temp/logcat/` 里可能还有用户要留的历史，第一次取路径时搬过来
         # （"只搬一次 / 新目录有东西就不动"在 wsdata.migrate 里，这里可以随便调）
-        return wsdata.migrate(wsdata.data_dir(self.workspace, "logcat"),
-                              os.path.join(self.workspace, ".logcat"))
+        base = wsdata.migrate(wsdata.data_dir(self.workspace, "logcat"),
+                              os.path.join(wsdata.local_base(self.workspace), ".logcat"))
+        # 子目录只在这之后拼：迁移搬的是**老那一层的整份历史**，不该搬进 panel/
+        return os.path.join(base, self.subdir) if self.subdir else base
 
     def ensure_dir(self) -> str:
         d = self.data_dir()
@@ -690,16 +729,50 @@ class DataSink:
         return path
 
     # ------------------------------------------------------------ current.log
+    def _free_stamp_path(self, d) -> str:
+        """给自动抓的那份起个没人占的名字（同一秒抓两次就 -1 / -2）。
+
+        名字用 `current-<设备>-<YYYYmmdd-HHMMSS>.log`：既在目录里一眼看出是
+        「AI 自动抓的那几份」、抓的是哪台，又能被 `RE_ARCHIVE` 认出来按期清理。
+        """
+        mid = (self.serial + "-") if self.serial else ""
+        stem = "%s%s%s" % (CURRENT_STAMP_PREFIX, mid,
+                           time.strftime("%Y%m%d-%H%M%S", time.localtime()))
+        path = os.path.join(d, stem + ".log")
+        n = 1
+        while os.path.exists(path):
+            path = os.path.join(d, "%s-%d.log" % (stem, n))
+            n += 1
+        return path
+
     def open_log(self, cmdline="", serial="", buffers=None,
-                 dev_text="", dev_epoch=None) -> str:
-        """每次「启动」覆盖重建 current.log（对应原版 openFileSink）。
+                 dev_text="", dev_epoch=None, stamp=False) -> str:
+        """每次「启动」重建落盘文件（对应原版 openFileSink）。
+
+        `stamp=True` 用于「自动抓一段就搜」：文件名叫
+        `current-<设备>-<YYYYmmdd-HHMMSS>.log`，每份独立 —— 既不覆盖上一份，
+        也不被下一份覆盖。AI 连着抓两次不同场景的日志，第一次那份不会凭空消失，
+        而且事后能看出抓的是哪台。
+
+        其余情况（面板 / 手动 start）仍然写固定名 `current.log` 并覆盖重建：
+        「外面一直 `tail -f` 同一个路径」是这个文件的约定。
 
         `dev_text` / `dev_epoch` 由引擎起流前量好传进来（见 `device_clock`）：
         **第一行必须是「电脑时间 + 车机时间 + 时差」**，因为下面正文里的每行
         时间戳都是车机时钟，两边差着 8 小时的时候，没有这一行就没法判断
         「我点的那一下对应哪几条日志」。
         """
-        self.close_log()
+        if stamp:
+            # 独立的一份，不和任何人抢名字，也就没有「覆盖前先存档」这回事。
+            self.close_log()
+        else:
+            # 覆盖前先把上一轮那份非空的存档 —— 真正的丢失发生在这个 "w" 截断，
+            # 不是搜索。归档只在这里做（见 `_archive_previous`）。
+            # 顺序不能反：归档名里的设备号取的是**上一份**的设备（此刻的
+            # self.serial），下一行赋的已经是新这条流的了。
+            self._archive_previous()
+            self.close_log()
+        self.serial = safe_serial(serial)
         self.received = 0
         self.log_file = ""
         if not self.save_to_file:
@@ -709,7 +782,7 @@ class DataSink:
         d = self.ensure_dir()
         if not d:
             return ""
-        path = os.path.join(d, "current.log")
+        path = self._free_stamp_path(d) if stamp else os.path.join(d, "current.log")
         try:
             # 块缓冲（64KB）+ 写的时候按 LOG_FLUSH_INTERVAL 定时刷。
             # 原来用行缓冲（buffering=1）：每行一次 write/flush，而且就在
@@ -719,7 +792,7 @@ class DataSink:
                               newline="\n", buffering=64 * 1024)
         except OSError as e:
             self.error = str(e)
-            self.log("[file] 打不开 current.log：%s" % e)
+            self.log("[file] 打不开 %s：%s" % (os.path.basename(path), e))
             self._file = None
             return ""
 
@@ -728,9 +801,12 @@ class DataSink:
         # 第一行固定是「电脑时间 · 车机时间（时差）」—— 正文的时间戳全是车机的，
         # 两个基线不并排写出来，跨时钟核对就只能靠猜。原来的「# 启动」行
         # 记的是同一个电脑时间，已被这一行吸收，不再单独留。
+        head_note = ("# Logcat —— 原始日志（**未过滤**全量落盘；自动抓的独立一份，"
+                     "不覆盖历史）\n" if stamp else
+                     "# Logcat —— 原始日志（**未过滤**全量落盘；每次「启动」覆盖重建）\n")
         self._write(
             clock_head(self.log_opened_at / 1000.0, dev_text, dev_epoch) +
-            "# Logcat —— 原始日志（**未过滤**全量落盘；每次「启动」覆盖重建）\n"
+            head_note +
             "# 设备  : %s\n"
             "# 缓冲区: %s\n"
             "# 命令  : %s\n"
@@ -743,6 +819,176 @@ class DataSink:
         self._last_flush = time.time()
         self.log("[file] 原始日志写入 %s" % path)
         return path
+
+    # ------------------------------------------------------------ 归档
+    def _archive_previous(self) -> str:
+        """换文件之前，把上一轮那份非空的存成 `logcat-<设备>-<时间>.log`。
+
+        归档口径是「覆盖前存一份」，不是「每次搜索存一份」：搜索只读，什么都
+        不会毁；毁数据的是 `open_log` 的 `"w"` 截断，以及**换设备时把旧引擎
+        停掉**（`Sink` 跟着换新实例，新实例不知道旧文件在哪）。两个调用点：
+        `open_log` 和 `archive_current`（`_get_engine` 换设备前调）。
+
+        空文件不存：那种份只有文件头，白占一个名字。
+
+        `current-<设备>-<时间>.log` 自己不归档：它本来就叫带时间戳的名字，再存一份
+        等于拿自己复制自己。
+        """
+        src = self.log_file
+        if not src:
+            return ""
+        if os.path.basename(src).startswith(CURRENT_STAMP_PREFIX):
+            return ""
+        # 判空之前先落盘：写是攒块 + 200ms 定时刷（LOG_FLUSH_INTERVAL），切设备
+        # 那一瞬间最后一段还在用户态缓冲里，只看文件会把有内容的判成空文件、
+        # 于是整份日志没被归档，下一次 open("w") 直接抹掉。
+        self.flush()
+        try:
+            # 只读开头 4KB 判断「有没有正文」—— 文件头固定是 7 行 `# ...`，
+            # 只有头就等于这一轮什么都没抓到。用行数判而不是 self.received：
+            # 上一轮可能是别的进程（老版本重启前）留下的，那条路径不走这里。
+            with open(src, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(4096)
+        except OSError:
+            return ""
+        if not [ln for ln in head.splitlines()
+                if ln.strip() and not ln.startswith("#")]:
+            return ""
+        return self.archive()
+
+    def archive(self) -> str:
+        """把 current.log 复制成 `logcat-<设备>-<YYYYmmdd-HHMMSS>.log`，返回它的路径。
+
+        调用点：`_archive_previous`（下一次 start 覆盖 current.log 之前）和
+        `archive_current`（换设备、旧引擎被停掉之前）。这样模型过几轮再回来查，
+        上一轮那份全文还在，而且看得出是哪台设备的。
+
+        不搬 current.log 本体（理由见 ARCHIVE_PREFIX 那段注释）—— 面板、
+        `tail -f`、采集都盯着原路径。返回空串表示没落盘或复制失败，调用方
+        按「没有归档」继续，不报错。
+        """
+        self.flush()                     # 最近 200ms 还在缓冲里，不刷会少一截
+        src = self.log_file
+        if not src:
+            d = self.data_dir()
+            src = os.path.join(d, "current.log") if d else ""
+        if not src or not os.path.isfile(src):
+            return ""
+        d = os.path.dirname(src)
+        mid = (self.serial + "-") if self.serial else ""
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        path = os.path.join(d, "%s%s%s.log" % (ARCHIVE_PREFIX, mid, stamp))
+        n = 1
+        while os.path.exists(path):      # 同一秒内连存两份，别把上一份盖掉
+            path = os.path.join(d, "%s%s%s-%d.log"
+                                % (ARCHIVE_PREFIX, mid, stamp, n))
+            n += 1
+        try:
+            shutil.copyfile(src, path)
+        except OSError as e:
+            self.log("[file] 归档失败：%s" % e)
+            return ""
+        self.log("[file] 归档 %s" % path)
+        self.prune()
+        return path
+
+    def archive_current(self) -> str:
+        """外部（`_get_engine` 换设备前）要求存下当前这份；空文件照旧不存。
+
+        `Engine.stop()` 只关文件不归档 —— 换设备时旧引擎连同它的 `Sink` 一起被
+        丢掉，新建的 `Sink` 根本不知道旧文件在哪，于是下一次 `open("w")` 就把
+        另一台设备那份覆盖了。想让「a 的日志在切到 b 之后还找得到」，就得在
+        stop 之前从外面补这一刀。
+        """
+        return self._archive_previous()
+
+    def _head_serial(self, path) -> str:
+        """读文件头里的 `# 设备  : <序列号>`；认不出来返回空串。"""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(2048)
+        except OSError:
+            return ""
+        for ln in head.splitlines():
+            if not ln.startswith("# 设备"):
+                continue
+            return safe_serial(ln.split(":", 1)[1]) if ":" in ln else ""
+        return ""
+
+    def latest_for(self, serial="") -> str:
+        """找盘上**这台设备**最新的一份落盘日志，返回路径；没有就空串。
+
+        两条线索：文件名里的设备号（`logcat-<设备>-…` / `current-<设备>-…`），
+        文件名没有就读文件头 `# 设备`（老版本的归档、固定名的 `current.log`
+        都只有这条）。mtime 最新的那份胜出。
+
+        用途只有一个，但是关键：`logcat_search` 收到的是**另一台**设备的序列号时，
+        不能去重建引擎（那会把别人正在跑的那条流掐掉），也不能拿当前
+        `current.log` 充数（那是别的设备的日志）。按设备名找盘上那份，
+        语义才和「回看历史」对得上。
+        """
+        d = self.data_dir()
+        if not d:
+            return ""
+        want = safe_serial(serial)
+        mid = ("-" + want + "-") if want else ""
+        best, best_m = "", -1.0
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return ""
+        for name in names:
+            if not name.endswith(".log"):
+                continue
+            if name != "current.log" and not RE_ARCHIVE.match(name):
+                continue
+            p = os.path.join(d, name)
+            if want and not (mid and mid in name or self._head_serial(p) == want):
+                continue
+            try:
+                m = os.stat(p).st_mtime
+            except OSError:
+                continue
+            if m > best_m:
+                best, best_m = p, m
+        return best
+
+    def prune(self, days=ARCHIVE_KEEP_DAYS) -> list:
+        """删掉 mtime 超过 `days` 天的归档，返回删掉的文件名。
+
+        懒清理：不挂定时器（进程重启就丢），每次归档 / 起流时顺手扫一遍这个
+        目录。目录里最多几十个文件，扫一次是微秒级。
+
+        只认 `RE_ARCHIVE` 那种名字（`logcat-<设备?>-<时间>.log` 和
+        `current-<设备?>-<时间>.log`）—— current.log / ps.txt / snapshot.json
+        都不匹配，不会误删；正在写的那一份哪怕名字匹配也跳过。
+        """
+        d = self.data_dir()
+        if not d:
+            return []
+        limit = time.time() - days * 86400
+        gone = []
+        me = os.path.basename(self.log_file) if self.log_file else ""
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return []
+        for name in names:
+            if name == me:             # 正在往里写的那份，留着
+                continue
+            if not RE_ARCHIVE.match(name):
+                continue
+            p = os.path.join(d, name)
+            try:
+                if os.stat(p).st_mtime < limit:
+                    os.remove(p)
+                    gone.append(name)
+            except OSError:              # 别人正占着（Windows）就留到下次
+                continue
+        if gone:
+            self.log("[file] 清理 %d 天前的归档 %d 份：%s"
+                     % (days, len(gone), ", ".join(gone)))
+        return gone
 
     def _write(self, text) -> None:
         f = self._file
@@ -939,7 +1185,7 @@ class LogcatEngine:
                  extra="", max_lines=DEFAULT_MAX_LINES, follow=True,
                  on_entry=None, on_status=None, log=None,
                  workspace="", snapshot_dir="", save_to_file=True,
-                 ps_command="ps -e"):
+                 ps_command="ps -e", subdir=""):
         self.runner = runner
         self.serial = serial or ""
         self.fmt = fmt
@@ -982,11 +1228,12 @@ class LogcatEngine:
         # 只在「打开 Logcat 面板」时才清空一次（原版的行为，用户明确要的）。
         self.proc_list: dict = {}
 
-        # 落盘：环形缓冲只是「看的窗口」，历史在 <工作区>/.logcat/ 里
+        # 落盘：环形缓冲只是「看的窗口」，历史在 <工作区>/.ai/temp/logcat/ 里
         self.workspace = workspace or ""
         self.ps_command = ps_command or "ps -e"
         self.sink = DataSink(workspace=workspace, snapshot_dir=snapshot_dir,
-                             save_to_file=save_to_file, log=self.log)
+                             save_to_file=save_to_file, log=self.log,
+                             subdir=subdir)
         self.cmdline = ""
         # 上次起流量到的车机钟面时间（写进 current.log 第一行）；空串=没量到
         self.dev_clock_text = ""
@@ -1028,6 +1275,9 @@ class LogcatEngine:
                 # 落盘：缓冲只是"看的窗口"，历史在 data_dir 里
                 "data_dir": self.sink.data_dir(),
                 "log_file": self.sink.log_file,
+                # current.log 的开工时刻（毫秒）。日志搜索拿它当「这一窗从哪
+                # 开始」—— 复用别人起好的流时，窗口就是起流那一刻到现在。
+                "log_opened_at": self.sink.log_opened_at,
                 "received": self.sink.received,
                 "save_to_file": self.sink.save_to_file,
                 "file_error": self.sink.error,
@@ -1036,8 +1286,12 @@ class LogcatEngine:
                 "dev_clock": self.dev_clock_text,
             }
 
-    def start(self) -> dict:
-        """起常驻 `adb logcat`。已经在跑就直接返回。"""
+    def start(self, stamp=False) -> dict:
+        """起常驻 `adb logcat`。已经在跑就直接返回。
+
+        `stamp=True` 让这一份落成 `current-<时间>.log`（见 `open_log`）——
+        只有「自动抓一段就停」的调用方会传，面板 / 手动 start 一律 False。
+        """
         with self._lock:
             if self._proc is not None:
                 return self.status()
@@ -1061,7 +1315,8 @@ class LogcatEngine:
             # 设备缓冲里的旧日志就赶不上了（新连接的 logcat 会先吐一批）。
             self.sink.open_log(cmdline=self.cmdline, serial=self.serial,
                                buffers=self.buffers,
-                               dev_text=dev_text, dev_epoch=dev_epoch)
+                               dev_text=dev_text, dev_epoch=dev_epoch,
+                               stamp=stamp)
             thread = threading.Thread(
                 target=self._run_loop,
                 args=(full,),
@@ -1130,7 +1385,7 @@ class LogcatEngine:
         """
         import subprocess
 
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        flags = _plat.no_window()
         while not self._stopev.is_set():
             who = self.serial or "默认设备"
 

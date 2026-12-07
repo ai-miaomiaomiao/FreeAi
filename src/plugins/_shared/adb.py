@@ -14,17 +14,20 @@
 **要管的只有远端**。
 """
 
+import platform_compat as _plat
 import os
 import re
 import subprocess
 import threading
 import time
 
+from . import proc as _proc   # 可中断子进程：点了停止能立刻掐断
+
 MAX_BUFFER = 32 * 1024 * 1024
 DEFAULT_TIMEOUT = 15.0
 PUSH_TIMEOUT = 30 * 60.0          # 推大包（几百 MB）别被默认超时打断
 
-DEFAULT_ADB = "adb.exe" if os.name == "nt" else "adb"
+DEFAULT_ADB = _plat.exe("adb")
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +68,29 @@ def resolve_adb(root: str = "", explicit: str = "") -> dict:
                 or os.environ.get("ANDROID_SDK_ROOT") or "")
     if env_home:
         candidates.append((env_home, "环境变量 ANDROID_HOME"))
+    # `ADB` 环境变量直接指到可执行文件（scrcpy 也认这个名字，见 _scrcpy.build_env）。
+    # 这是唯一不用改界面设置、也不用把 adb 塞进 PATH 的旋钮 —— macOS 上 /usr/local/bin
+    # 属 root、brew 又只装 subversion 不装 android-platform-tools 时，就靠它。
+    env_adb = str(os.environ.get("ADB") or "").strip()
+    if env_adb and os.path.exists(env_adb):
+        return {"command": env_adb, "source": "环境变量 ADB"}
+    # 工作区自带的 portable platform-tools：<工作区>/.ai/tools/platform-tools/adb。
+    # 排在 local.properties 之前 —— 那份是 Android Studio 生成的，可能指着一个只在
+    # 某台机器上存在的 sdk.dir；工作区里现成的这份才是当下真能跑的。
+    # 沿祖先链找：工作区可能就是 `<仓库>/ats` 这种子目录，platform-tools 却在仓库根的
+    # `.ai/tools` 里。不往上走一层，同一台机器换个工作区就又"没有设备"了。
+    # 只在工作区之上四层内找 —— 再往上就是 `~/`、`/`，那是别人的地盘。
+    root_s = str(root or "").strip()
+    probe_roots, cur = [], root_s
+    while cur and len(probe_roots) < 5:
+        probe_roots.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur or parent in ("/", os.path.expanduser("~")):
+            break
+        cur = parent
+    for i, base_root in enumerate(probe_roots):
+        candidates.append((os.path.join(base_root, ".ai", "tools"),
+                           "工作区 .ai/tools" if i == 0 else "上级目录 .ai/tools"))
     local = sdk_dir_from_local_properties(root)
     if local:
         candidates.append((local, "local.properties 的 sdk.dir"))
@@ -191,41 +217,42 @@ class AdbError(Exception):
     pass
 
 
-def exec_capture(command, args, timeout=DEFAULT_TIMEOUT, max_buffer=MAX_BUFFER):
+def exec_capture(command, args, timeout=DEFAULT_TIMEOUT, max_buffer=MAX_BUFFER,
+                 should_cancel=None):
     """跑一条 adb 命令，把输出收全。
 
     返回 {"code", "stdout", "stderr", "killed", "error"}；**不抛异常**，失败也返回。
+
+    ``should_cancel``：可调用，返回 True 立刻掐掉子进程（用户点了停止）。
+    走 `proc.run_stoppable` 而不是裸 `subprocess.run` —— 后者是一整个阻塞调用，
+    中间没有任何检查点，30s 的命令点了停止也得等满，界面就一直挂着「运行中」。
     """
     timeout = max(1.0, float(timeout or DEFAULT_TIMEOUT))
     try:
-        p = subprocess.run(
+        r = _proc.run_stoppable(
             [command, *[str(a) for a in args]],
-            capture_output=True,
-            timeout=timeout,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+            timeout=timeout, should_cancel=should_cancel,
+            creationflags=(_plat.no_window()),
         )
     except FileNotFoundError:
         return {"code": 1, "stdout": "", "stderr": "",
                 "killed": False, "error": "找不到 adb 可执行文件：%s" % command}
-    except subprocess.TimeoutExpired as e:
-        out = _as_text(e.stdout)
-        err = _as_text(e.stderr)
-        return {"code": 124, "stdout": out, "stderr": err,
-                "killed": True,
-                "error": "超时（%ds）" % int(round(timeout))}
     except OSError as e:
         return {"code": 1, "stdout": "", "stderr": str(e),
                 "killed": False, "error": str(e)}
 
-    raw_out = p.stdout or b""
-    raw_err = p.stderr or b""
-    if len(raw_out) > max_buffer:
-        raw_out = raw_out[:max_buffer]
-    if len(raw_err) > max_buffer:
-        raw_err = raw_err[:max_buffer]
+    if r.stopped:
+        return {"code": 130, "stdout": _decode(r.stdout), "stderr": _decode(r.stderr),
+                "killed": True, "error": "已停止"}
+    if r.timed_out:
+        return {"code": 124, "stdout": _decode(r.stdout), "stderr": _decode(r.stderr),
+                "killed": True,
+                "error": "超时（%ds）" % int(round(timeout))}
 
-    return {"code": p.returncode, "stdout": _decode(raw_out),
-            "stderr": _decode(raw_err), "killed": False, "error": None}
+    return {"code": r.returncode,
+            "stdout": _decode((r.stdout or b"")[:max_buffer]),
+            "stderr": _decode((r.stderr or b"")[:max_buffer]),
+            "killed": False, "error": None}
 
 
 def _as_text(v):
@@ -249,11 +276,16 @@ def _decode(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
-def run_streaming(command, args, on_line=None, timeout=PUSH_TIMEOUT):
+def run_streaming(command, args, on_line=None, timeout=PUSH_TIMEOUT,
+                  should_cancel=None):
     """边跑边读（push / pull 用）：把 stdout+stderr 按行喂给 on_line。
 
     on_line(text, stream)，stream 是 "stdout" / "stderr"。
-    返回 {"code", "stdout", "stderr", "killed", "command"}。
+    返回 {"code", "stdout", "stderr", "killed", "cancelled", "command"}。
+
+    ``should_cancel``：原来 ``proc.wait(timeout=整段)`` 是一整个阻塞调用，
+    中间没有检查点 —— push 一个大包时点停止，得等它推完才轮得到上层看停止位。
+    改成 0.5 秒一轮的轮询，命中就杀掉进程树并回 ``cancelled``。
     """
     cmdline = command + " " + " ".join(
         ('"%s"' % a) if " " in str(a) else str(a) for a in args)
@@ -263,7 +295,7 @@ def run_streaming(command, args, on_line=None, timeout=PUSH_TIMEOUT):
             [command, *[str(a) for a in args]],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, bufsize=0,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+            creationflags=(_plat.no_window()),
         )
     except (OSError, FileNotFoundError) as e:
         return {"code": 1, "stdout": "", "stderr": str(e),
@@ -309,11 +341,27 @@ def run_streaming(command, args, on_line=None, timeout=PUSH_TIMEOUT):
         threads.append(t)
 
     killed = False
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        killed = True
-        _kill_tree(proc)
+    cancelled = False
+    deadline = time.time() + max(1.0, float(timeout or PUSH_TIMEOUT))
+    while True:
+        try:
+            proc.wait(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if should_cancel is not None:
+            try:
+                if should_cancel():
+                    cancelled = True
+                    _kill_tree(proc)
+                    break
+            except Exception:
+                pass
+        if time.time() >= deadline:
+            killed = True
+            _kill_tree(proc)
+            break
+    if cancelled or killed:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -328,12 +376,13 @@ def run_streaming(command, args, on_line=None, timeout=PUSH_TIMEOUT):
 
     return {"code": proc.returncode if proc.returncode is not None else 1,
             "stdout": out, "stderr": err, "killed": killed,
+            "cancelled": cancelled,
             "command": cmdline, "error": None}
 
 
 def _kill_tree(proc):
     """Windows 下 taskkill /T 杀整棵树，否则只杀外壳、里面的 adb 还在跑。"""
-    if os.name == "nt":
+    if _plat.is_win():
         try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -359,7 +408,7 @@ def serial_args(serial) -> list:
 # 常用命令
 # ---------------------------------------------------------------------------
 
-def make_runner(root="", explicit_adb=""):
+def make_runner(root="", explicit_adb="", should_cancel=None):
     """返回一个绑好 adb 路径的 runner，省得每次调用都重新解析。
 
     用法：
@@ -373,11 +422,17 @@ def make_runner(root="", explicit_adb=""):
     class Runner:
         adb = command
         source = resolved["source"]
+        # 停止位：建 runner 时传进来（ctx["should_cancel"]），下面每条命令都会
+        # 带上。不带的话点了停止只是「记了个标记」，adb 照样跑满自己那 15~30
+        # 秒 —— 界面就一直挂着「运行中」。
+        stop = None
 
         def capture(self, args, **kw):
+            kw.setdefault("should_cancel", self.stop)
             return exec_capture(self.adb, args, **kw)
 
         def streaming(self, args, on_line=None, **kw):
+            kw.setdefault("should_cancel", self.stop)
             return run_streaming(self.adb, args, on_line, **kw)
 
         def devices(self, **kw):
@@ -400,9 +455,13 @@ def make_runner(root="", explicit_adb=""):
     return Runner()
 
 
-def probe() -> dict:
-    """诊断信息：adb 在哪、什么版本（给 /api 或命令行调试用）。"""
-    info = resolve_adb()
+def probe(root: str = "") -> dict:
+    """诊断信息：adb 在哪、什么版本（给 /api 或命令行调试用）。
+
+    `root` 要传工作区 —— 早先这里写死空串，于是 probe 永远看不见工作区自带的那份
+    platform-tools，诊断结果和真实调用对不上（查出来 source=PATH，实际调用却能找到）。
+    """
+    info = resolve_adb(root)
     r = exec_capture(info["command"], ["version"], timeout=8)
     return {"command": info["command"], "source": info["source"],
             "ok": r["code"] == 0,

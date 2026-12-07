@@ -11,6 +11,8 @@ git reset --hard、svn revert …）要求显式确认；其余放行。每条�
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import os
 import re
@@ -18,10 +20,23 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+import platform_compat as _plat   # 平台差异：进程 flags / 可执行名 / 杀进程树
+
+try:
+    import ssh_workspace as _ssh_ws
+except Exception:                    # noqa: BLE001  单独跑测试脚本时可能不在 sys.path
+    _ssh_ws = None
 
 LIST_LIMIT = 800
 MAX_READ_BYTES = 512 * 1024
+# edit_file 做 old_str 匹配时要读**整个文件**，所以它自己的上限和 MAX_READ_BYTES
+# 是两件事：512KB 那个管的是「一次往上下文里塞多少字节」，不是「能不能编辑」。
+# 拿读取上限去卡编辑能力，结果是同一个文件走本地路径被拒、走 ssh:// 能改
+# （远程 `_rmt_edit` 本来就不限），而且本仓库自己的 web_agent.py 早就过了 512KB。
+MAX_EDIT_BYTES = 32 * 1024 * 1024
 # 首屏分片的下限：小于这个字节数就直接整份读（多一次 HTTP 往返是纯亏）。
 # 64KB 在一份 UTF-8 源码里大约是 1000~1500 行，比首屏要的 200 行宽裕得多；
 # 大过它的文件才值得"先给前 200 行，全文随后补"。
@@ -58,6 +73,17 @@ def is_unrestricted(roots) -> bool:
     return UNRESTRICTED in (roots or [])
 
 
+def remote_join(ws: str, rel: str) -> str:
+    """`ssh://user@host:port/root` + 相对路径 → 远程标识。
+
+    `ssh_workspace` 不在 sys.path 上（单独跑测试脚本）时按同样格式手拼，
+    免得为了一个拼接引入硬依赖。
+    """
+    if _ssh_ws is not None:
+        return _ssh_ws.join(ws, rel)
+    return str(ws or "").rstrip("/") + "/" + str(rel or "").replace("\\", "/").lstrip("/")
+
+
 def resolve(path: str, roots: list, base: str = "") -> str:
     """把路径解析成绝对路径，并确认它在允许的范围内。
 
@@ -68,11 +94,21 @@ def resolve(path: str, roots: list, base: str = "") -> str:
     `src/`（`python src/web_agent.py` 的副作用）—— 于是模型说"读 md/x.md"
     会被解析到 `src/md/x.md`：要么报不存在，要么（更糟）写到别的目录去。
     多工作区并行时这就是典型的"串号"：A 工作区的会话把文件写进了进程目录。
+
+    `base` 是远程工作区标识（`ssh://`）时，相对路径拼成远程的绝对标识原样
+    返回：那边的"绝对路径"由服务器自己解释，本机的 abspath 和 fs_roots
+    校验都无从谈起（路径在远端）。
     """
     if not path:
         raise ToolError("路径不能为空")
 
     raw = os.path.expanduser(str(path))
+    if str(raw).startswith("ssh://"):
+        # 远程标识本身就是绝对路径（由服务器解释）。在此之前它会被当成
+        # 相对路径拼到 base 后面，得到一个 `C:\ws\ssh:\dev@host\...` 的怪东西。
+        return str(raw)
+    if base and str(base).startswith("ssh://") and not os.path.isabs(raw):
+        return remote_join(str(base), raw)
     if base and not os.path.isabs(raw):
         # 基准目录本身也必须先过一遍范围校验，否则可以用
         # base="C:\\Windows" 绕开 fs_roots。这里直接内联校验，
@@ -109,7 +145,7 @@ def resolve(path: str, roots: list, base: str = "") -> str:
 def list_drives() -> dict:
     """不限制范围时，目录选择器的起点是盘符列表。"""
     drives = []
-    if os.name == "nt":
+    if _plat.is_win():
         import string
         for letter in string.ascii_uppercase:
             root = f"{letter}:\\"
@@ -248,7 +284,9 @@ def list_dir(path: str, roots: list, show_hidden: bool = False,
 
     p = resolve(path, roots, base)
     if not os.path.isdir(p):
-        raise ToolError("不是目录")
+        raise ToolError("不是目录：%s 是文件。要看它的内容用 read_file，"
+                        "要列它所在目录用 list_dir(path=%r)"
+                        % (p, os.path.dirname(p)))
 
     entries = []
     try:
@@ -399,9 +437,10 @@ def read_file(path: str, roots: list, max_bytes: int = MAX_READ_BYTES,
               base: str = "", first_lines: int = 0) -> dict:
     p = resolve(path, roots, base)
     if os.path.isdir(p):
-        raise ToolError("这是一个目录")
+        raise ToolError(f"这是一个目录：{p}；要看里面有什么，用 list_dir(path={p})")
     if not os.path.exists(p):
-        raise ToolError("文件不存在")
+        raise ToolError(f"文件不存在：{p}（先 list_dir 看一眼所在目录里有没有它，"
+                        f"或确认路径有没有写错）")
 
     size = os.path.getsize(p)
     # 首屏分片：调用方只要前几行时，别把整个文件读进内存再解码一遍。
@@ -631,7 +670,7 @@ def activate_file_manager(settle: float = 0.0) -> dict:
     进程起来了，窗口还没建完，立刻 EnumWindows 会一个都抓不到。
     真实调用点传 0.25 秒左右；不传就立刻就提（给已经开着的窗口用）。
     """
-    if os.name != "nt":
+    if not _plat.is_win():
         return {"activated": False, "windows": 0, "reason": "not-windows"}
     if settle > 0:
         time.sleep(settle)
@@ -668,7 +707,7 @@ def reveal_in_file_manager(path: str, roots: list, settle: float = 0.3) -> dict:
 
     is_file = os.path.isfile(p)
     try:
-        if os.name == "nt":
+        if _plat.is_win():
             # 三点都别动，动了就失效：
             # ① `/select,` 和路径之间**不能有空格**，`explorer /select, "C:\a b"` 会被
             #    explorer 当成两个参数，然后默默什么都不做。
@@ -724,7 +763,7 @@ def copy_path_to_clipboard(path: str, roots: list) -> dict:
     if not os.path.exists(p):
         raise ToolError("文件或目录不存在")
 
-    if os.name != "nt":
+    if not _plat.is_win():
         raise ToolError("当前系统不支持把文件/目录放进剪贴板，请用「下载到本机」")
 
     # -STA：PowerShell 默认 MTA 线程碰剪贴板会静默失败（返回 0 却不生效）
@@ -842,7 +881,7 @@ def delete_path(path: str, roots: list, protect=None, protect_tree=None,
             if key == gk or key.startswith(gk + os.sep):
                 raise ToolError("这是程序的元数据目录，不能通过界面删除")
 
-    if os.name == "nt" and not force:
+    if _plat.is_win() and not force:
         ok, why = recycle_windows(p)
         if not ok:
             raise ToolError(f"移到回收站失败（{why}）。没有替你永久删除 —— "
@@ -860,7 +899,7 @@ def delete_path(path: str, roots: list, protect=None, protect_tree=None,
 
     try:
         if os.path.isdir(p):
-            if os.name == "nt":
+            if _plat.is_win():
                 shutil.rmtree(p, onerror=_fix_readonly)
             else:
                 shutil.rmtree(p)
@@ -875,6 +914,17 @@ def delete_path(path: str, roots: list, protect=None, protect_tree=None,
     return {"path": p, "recycled": False}
 
 
+#: 这几个后缀由 cmd.exe / 老式 Windows 工具按 CRLF 逐行解析。带裸 LF 时
+#: cmd 会把标签行、多行 for/if 块切错位置，报出来的错跟换行毫无关系
+#:（「命令语法不正确」「此时不应有 xxx」），是排一整天的坑。
+_CRLF_ONLY_EXTS = (".bat", ".cmd")
+
+
+def bare_lf_count(text: str) -> int:
+    """文本里「裸 LF」（前一个字符不是 \\r 的 \\n）的数量。0 = 全是 CRLF 或没有换行。"""
+    return text.count("\n") - text.count("\r\n")
+
+
 def write_file(path: str, text: str, roots: list, eol: str = "lf",
                base: str = "", encoding: str = "utf-8") -> dict:
     """写文件（整体覆盖）。返回 {path, size}。
@@ -883,6 +933,9 @@ def write_file(path: str, text: str, roots: list, eol: str = "lf",
     文本在内存里一律是 \\n，落盘时再还原成 crlf，这样既保证
     编辑器里字符偏移一致，又不会把别人的 CRLF 文件改成 LF。
 
+    `.bat` / `.cmd` 不管 eol 传什么，落盘一律转成 CRLF —— 这两种文件的换行
+    没有第二种正确答案，理由见 _CRLF_ONLY_EXTS。
+
     newline="" 是为了不做换行转换，否则 CRLF 会被反复加成 \\r\\r\\n。
     """
     if text is None:
@@ -890,12 +943,20 @@ def write_file(path: str, text: str, roots: list, eol: str = "lf",
 
     p = resolve(path, roots, base)
     if os.path.isdir(p):
-        raise ToolError("这是一个目录")
+        raise ToolError(f"这是一个目录：{p}；write_file 要指到具体文件名，"
+                        f"只想看目录里有什么用 list_dir")
 
     if eol == "crlf":
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
     elif eol == "cr":
         text = text.replace("\r\n", "\n").replace("\n", "\r")
+
+    if os.path.splitext(p)[1].lower() in _CRLF_ONLY_EXTS:
+        # .bat/.cmd 的换行只有一种正确答案，不让调用方选：统一成 CRLF。
+        # 报错逼它改是死路 —— write_file / edit_file 的 schema 里根本没有 eol
+        # 参数，拦下来只会让模型改用 run_command 绕过去，写坏的东西照旧写坏。
+        # 顺带的效果：存量的 LF 版 bat 在下次被 edit 时自动修好。
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
 
     enc = str(encoding or "utf-8").lower()
     if enc == "utf-8-bom":
@@ -917,7 +978,8 @@ def write_file(path: str, text: str, roots: list, eol: str = "lf",
         with open(p, "wb") as f:
             f.write(data)
     except OSError as e:
-        raise ToolError(f"写入失败：{e}")
+        raise ToolError(f"写入失败：{e}（文件可能正被别的程序占用，或没有写权限 —— "
+                        f"关掉打开它的编辑器再试）")
 
     return {"path": p, "size": os.path.getsize(p)}
 
@@ -982,7 +1044,7 @@ def resolve_cd(cmd, cwd, roots, user_shell: bool = False) -> dict:
     if _CD_BREAK_RE.search(arg):
         return {"is_cd": False}
 
-    if os.name == "nt":
+    if _plat.is_win():
         # cmd.exe 的 `cd /d <path>` 里 `/d` 是"连盘符一起切"的开关，不是路径。
         # 不剥掉的话 `/d` 会被当成"当前盘的根目录 \d"。
         arg = _CD_FLAG_RE.sub("", arg).strip()
@@ -1059,12 +1121,9 @@ def _shell_invocation(cmd: str, user_shell: bool):
     `-l` 还能把用户 profile 里的 PATH（nvm、~/.local/bin 这些）带进来。
     找不到 bash 就退回原来的 `shell=True`，行为不变。
     """
-    if not user_shell or os.name == "nt":
-        return cmd, True
-    bash = shutil.which("bash")
-    if not bash:
-        return cmd, True
-    return [bash, "-lc", cmd], False
+    # 具体怎么起 shell 交给平台对象：Windows 上没有 `bash -lc` 这套语义，
+    # 拼进去只会得到"找不到命令"。见 platform_compat.Platform.shell_argv。
+    return _plat.local().shell_argv(cmd, user_shell)
 
 
 # ---------------------------------------------------------------------------
@@ -1228,7 +1287,7 @@ def _terminate(proc) -> None:
     if proc.poll() is not None:
         return
 
-    if os.name != "nt" and getattr(proc, "_term_own_group", False):
+    if not _plat.is_win() and getattr(proc, "_term_own_group", False):
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
@@ -1248,7 +1307,7 @@ def _terminate(proc) -> None:
             pass
         return
 
-    if os.name == "nt":
+    if _plat.is_win():
         try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1507,10 +1566,10 @@ def run_command(cmd: str, cwd: str | None, roots: list, confirmed: bool = False,
     # 用户终端走 bash -lc（见 _shell_invocation）；模型那条路保持 /bin/sh。
     argv, use_shell = _shell_invocation(cmd, user_shell)
     popen_kw = {}
-    if user_shell and os.name != "nt":
+    if user_shell and not _plat.is_win():
         # 用户终端单独一个会话/进程组：点「停止」时要能整组杀掉。
         popen_kw["start_new_session"] = True
-    if os.name == "nt":
+    if _plat.is_win():
         # 后端是 pythonw（**没有控制台**）起的，Windows 会给每个 console 子进程
         # 新开一个黑框 —— 模型每跑一条命令桌面上就闪一个窗口，就是这里漏的。
         # 输出本来走管道 capture，窗口纯属碍事。
@@ -1528,7 +1587,7 @@ def run_command(cmd: str, cwd: str | None, roots: list, confirmed: bool = False,
         color_env["CLICOLOR_FORCE"] = "1"
         color_env["FORCE_COLOR"] = "1"
         color_env["PY_COLORS"] = "1"
-        if os.name != "nt":
+        if not _plat.is_win():
             color_env.setdefault("TERM", "xterm-256color")
         popen_kw["env"] = color_env
 
@@ -1746,34 +1805,661 @@ def write_global_memory(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 初始化模板（全局）
+# AI 记忆：<宿主根>/free/ai_memory/<名字>.md
 # ---------------------------------------------------------------------------
-# 让 AI 自动整理工作区记忆时用的**输出骨架**：可以整段写记忆模板
-# （`#` 开头的章节行之后都算模板），也可以只写几句叮嘱
-# （"重点关注 Kotlin 模块划分"）。拆分规则见 web_agent.split_template。
-#
-# 跟着人走、不跟着项目走，所以和全局记忆放同一个目录。
-# 文件名保留「初始化关键词」是为了兼容已经存过的内容 —— 它现在就是模板。
-INIT_PROMPT_FILE = "初始化关键词.md"
+# 和前两份记忆的区别：那两份是**人**写的（用户亲手编辑，写坏影响全部对话，
+# 所以 AI 只能读、不能改）。这份反过来 —— 只有 AI 写，用 memory_save 一条条
+# 追加，用户不看也不维护。
+# 为什么不直接写 ~/.web_ai/记忆.md：那是用户的主场，AI 往里写等于改主人的
+# 笔记本；分开存，写坏了删文件就行，不会连累人工记忆。
+# 为什么落在 free/ 下：和「经验候选」「待办」同一层，宿主根由代码位置推
+# （src/agent_tools/core.py 往上三层），换工程也带得走。
+# 一份 per 工作区（文件名取工作区目录名）+ 一份全局：工作区那份记"这个工程的
+# 坑"，全局记"这台机器 / 这套工具的坑"。混成一份的话，甲工程的经验会刷屏到
+# 乙工程的检索里，越攒越糊。
+
+AI_MEMORY_DIR_REL = ("free", "ai_memory")
+#: 全局那份的文件名 —— 不带任何工作区的记忆都落这里
+AI_MEMORY_GLOBAL_NAME = "AI记忆.md"
+#: 宿主根覆盖变量，和 agent_settle.NOTE_HOME_ENV 同一个约定（测试和换机用）
+AI_MEMORY_ENV = "WEB_AI_MEMORY_HOME"
+#: 单条正文上限：一条记忆就该是一句话。20 字还装不下，说明这条本来就不该记这么细
+AI_MEMORY_MAX_LEN = 20
+#: 每份最多留几条。满了**不删、用新条目顶掉权重最低的那条**（见 append_ai_memory）：
+#: 条目带 `[w:NN]` 自评权重，AI 写的时候按泛用性打 0-100，框架只管挑最低的走。
+AI_MEMORY_MAX_ITEMS = 50
+#: 权重缺省值：AI 没给、或老条目没有 `[w:NN]` 段时按这个算（中性 50 分）
+AI_MEMORY_WEIGHT_DEFAULT = 50
+#: 交付步（finish_stage 的 memory 参数）落盘的缺省权重。和上面那个分开是因为
+#: DEFAULT 还兼着「解析老条目时的回落值」，改它会动历史条目的排序；而交付这条
+#: 路径此前一律落 50，实测 21 条里最近 5 条全是 w:50 —— 排序分只剩命中次数和
+#: 新旧在起作用，淘汰退化成按时间 FIFO。取 60 落在「单工程常用 50-70」的中位。
+AI_MEMORY_DELIVER_WEIGHT = 60
+AI_MEMORY_WEIGHT_MAX = 100
+AI_MEMORY_HEADER = """# AI 记忆（全局）
+
+> AI 在会话里用 memory_save 自动追加，不需要人工维护；最近的在最下面。
+> 只该记「下次还用得上、且跟哪个工程无关」的经验：工具用法、环境坑、本机固定事实。
+> 跟某个工程绑定的经验记在对应的 <工作区名>.md 里。
+
+"""
+
+_AI_MEMORY_LOCK = threading.Lock()
+
+#: 条目行 `- [时间] [tag] 正文`：正文之前的前缀段全由 group(1) 吃掉，
+#: 以后再加字段（重排、来源）不用动这条正则。group(2) 才是正文。
+#: 历史文件里的 `[hit:N]` 段也落在 group(1)，不清理也不影响去重和读取。
+_AI_MEMORY_RE = re.compile(r"^- ((?:\[[^\]]*\]\s*)*)(.*)$")
+#: 条目权重段 `[w:70]`：只在前缀里找，不碰正文
+_AI_MEMORY_WEIGHT_RE = re.compile(r"\[w:(\d{1,3})\]")
+#: 条目命中次数段 `[hit:N]`：检索命中一次 +1，直接算进淘汰排序分
+_AI_MEMORY_HIT_RE = re.compile(r"\[hit:(\d{1,6})\]")
+#: 归档文件名后缀：满 50 条时分数最低的那条挪进 `<名字>_old.md`，不是删掉
+AI_MEMORY_OLD_SUFFIX = "_old"
+#: 新鲜期：十天内写入的条目在淘汰排序时额外加 FRESH_BONUS 分
+AI_MEMORY_FRESH_DAYS = 10
+AI_MEMORY_FRESH_BONUS = 10
+#: 同一条（文件 + 正文）在这个窗口内只加一次命中分，免得一次检索把分数刷爆
+AI_MEMORY_HIT_DEBOUNCE = 60.0
+#: 命中去抖表：{(文件路径, 正文): 上次加分时刻}
+_ai_memory_bump_seen = {}
+#: 文件名里不能出现的字符；空白也一起换掉，免得生成「a b.md」这种要转义的
+_AI_MEMORY_BAD_NAME_RE = re.compile(r'[\\/:*?"<>|\s]+')
 
 
-def init_prompt_path() -> str:
-    return os.path.join(global_memory_dir(), INIT_PROMPT_FILE)
+def ai_memory_home() -> str:
+    """AI 记忆的宿主根：默认 <web>，可用 WEB_AI_MEMORY_HOME 覆盖。"""
+    env = os.environ.get(AI_MEMORY_ENV)
+    if env:
+        return env
+    return os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
 
 
-def read_init_prompt() -> str:
-    """读用户自定义的初始化关键词；没有就是空串（不产生副作用）。"""
+def ai_memory_dir() -> str:
+    """AI 记忆目录：<宿主根>/free/ai_memory。"""
+    return os.path.join(ai_memory_home(), *AI_MEMORY_DIR_REL)
+
+
+def ai_memory_name(workspace: str = "") -> str:
+    """工作区对应的记忆文件名：取目录名，清洗掉文件名非法字符。
+
+    只留 basename 不看盘符 —— 靠文件名认出是哪个工程比区分同名目录更要紧；
+    不同盘的同名目录会共用一份，文件头里写了绝对路径兜底。
+    """
+    raw = ""
+    if workspace:
+        raw = os.path.basename(str(workspace).replace("\\", "/").rstrip("/"))
+    name = _AI_MEMORY_BAD_NAME_RE.sub("_", raw).strip("._") or "工作区"
+    if name == os.path.splitext(AI_MEMORY_GLOBAL_NAME)[0]:
+        name += "_ws"                  # 别跟全局那份撞名
+    return name + ".md"
+
+
+def ai_memory_path(workspace: str = "") -> str:
+    """某个工作区的记忆文件；workspace 为空就是全局那份。"""
+    if not workspace:
+        return os.path.join(ai_memory_dir(), AI_MEMORY_GLOBAL_NAME)
+    return os.path.join(ai_memory_dir(), ai_memory_name(workspace))
+
+
+def ai_memory_paths(workspace: str = "") -> list:
+    """要检索的文件，顺序 [工作区那份, 全局那份]；没有工作区就只剩全局。"""
+    out = []
+    for p in (([ai_memory_path(workspace)] if workspace else [])
+              + [ai_memory_path()]):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _ai_memory_old_path_of(path: str) -> str:
+    """某个记忆文件对应的归档文件：`<stem>_old.md`，同目录。"""
+    stem, ext = os.path.splitext(path)
+    return stem + AI_MEMORY_OLD_SUFFIX + ext
+
+
+def ai_memory_old_path(workspace: str = "") -> str:
+    """归档文件路径：满 50 条时分数最低的条目挪到这里。"""
+    return _ai_memory_old_path_of(ai_memory_path(workspace))
+
+
+def ai_memory_owned_paths(workspace: str = "") -> list:
+    """AI 自己会写的文件：工作区那份 / 全局那份，以及它们各自的 `_old.md`。
+
+    只有这里面的文件在检索命中时才加命中分 —— 目录里别的 `.md`（`经验候选.md`
+    是 settle 写的）只读不动。
+    """
+    out = []
+    for p in ai_memory_paths(workspace):
+        for q in (p, _ai_memory_old_path_of(p)):
+            if q not in out:
+                out.append(q)
+    return out
+
+
+def _ai_memory_file_header(workspace: str = "") -> str:
+    """新文件的头部。工作区那份写明来源绝对路径，人工翻文件时认得出是谁。"""
+    if not workspace:
+        return AI_MEMORY_HEADER
+    name = ai_memory_name(workspace)
+    if name.endswith(".md"):
+        name = name[:-3]
+    return ("# AI 记忆（工作区：%s）\n\n"
+            "> 来源路径：`%s`\n"
+            "> AI 用 memory_save 自动追加，不需要人工维护；最近的在最下面。\n"
+            "> 这里只该记**这个工程**用得上的经验；跨工程通用的记到 `%s`。\n\n"
+            % (name, workspace, AI_MEMORY_GLOBAL_NAME))
+
+
+def _ai_memory_body(line: str) -> str:
+    """取条目行的正文（剥掉时间戳 / 权重 / 命中次数 / 标签），用于去重比对。"""
+    m = _AI_MEMORY_RE.match(line or "")
+    return (m.group(2) if m else (line or "")).strip()
+
+
+def _ai_memory_weight(line: str) -> int:
+    """取条目自评权重 0-100：没有 / 解析不出来都回落中性 50。"""
+    m = _AI_MEMORY_RE.match(line or "")
+    w = _AI_MEMORY_WEIGHT_RE.search((m.group(1) if m else "") or "")
+    if not w:
+        return AI_MEMORY_WEIGHT_DEFAULT
     try:
-        return read_memory(init_prompt_path())
-    except ToolError:
+        return max(0, min(AI_MEMORY_WEIGHT_MAX, int(w.group(1))))
+    except (TypeError, ValueError):
+        return AI_MEMORY_WEIGHT_DEFAULT
+
+
+def _ai_memory_hits(line: str) -> int:
+    """取条目命中次数：没有 `[hit:N]` 段按 0 算（老条目天然兼容）。"""
+    m = _AI_MEMORY_RE.match(line or "")
+    h = _AI_MEMORY_HIT_RE.search((m.group(1) if m else "") or "")
+    if not h:
+        return 0
+    try:
+        return max(0, int(h.group(1)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _ai_memory_written_at(line: str) -> float:
+    """条目写入时刻（epoch 秒）；解析不出来给 0.0，按「不新鲜」算。"""
+    m = _AI_MEMORY_RE.match(line or "")
+    prefix = (m.group(1) if m else "") or ""
+    for seg in re.findall(r"\[([^\]]*)\]", prefix):
+        try:
+            return time.mktime(time.strptime(seg.strip()[:16],
+                                             "%Y-%m-%d %H:%M"))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return 0.0
+
+
+def _ai_memory_score(line: str, now: float = 0.0) -> int:
+    """淘汰排序分 = 自评权重 + 命中次数 + 十天内新写的 10 分。
+
+    只判上界不判下界：时钟回拨 / 手改出来的「未来」时间戳一律当新鲜（宁可多留），
+    否则机器时间一错就先把刚记的挪走。
+    """
+    now = now or time.time()
+    score = _ai_memory_weight(line) + _ai_memory_hits(line)
+    ts = _ai_memory_written_at(line)
+    if ts and (now - ts) <= AI_MEMORY_FRESH_DAYS * 86400:
+        score += AI_MEMORY_FRESH_BONUS
+    return score
+
+
+def _ai_memory_set_hit(line: str, hits: int) -> str:
+    """把条目行的命中次数改成 hits：已有 `[hit:N]` 就地替换，没有就插在时间戳后面。"""
+    m = _AI_MEMORY_RE.match(line or "")
+    if not m:
+        return line
+    prefix, body = m.group(1), m.group(2)
+    seg = "[hit:%d]" % max(0, int(hits))
+    if _AI_MEMORY_HIT_RE.search(prefix):
+        prefix = _AI_MEMORY_HIT_RE.sub(seg, prefix, count=1)
+    else:
+        first = re.match(r"^(\[[^\]]*\]\s*)", prefix)
+        if first:
+            prefix = first.group(1) + seg + " " + prefix[first.end():]
+        else:
+            prefix = seg + " " + prefix
+    return "- " + prefix + body
+
+
+def _ai_memory_append_old(path: str, lines: list, workspace: str = "") -> None:
+    """把挪出来的条目追加进归档文件（保留归档里已有的内容）。"""
+    head, items = _ai_memory_split(path, workspace)
+    items.extend(lines)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(head + "\n".join(items) + "\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        raise ToolError("无法写 AI 记忆归档 %s：%s" % (path, e))
+
+
+def _ai_memory_split(path: str = "", workspace: str = "") -> tuple:
+    """拆成 (头部文本, 条目行列表)。文件不存在给默认头 + 空列表。
+
+    保留原头部是有意的：人可能在里面手写了说明，整份重写会把它抹掉。
+    """
+    path = path or ai_memory_path(workspace)
+    default = _ai_memory_file_header(workspace)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return default, []
+
+    items, head = [], []
+    seen_item = False
+    for ln in raw.splitlines():
+        if ln.startswith("- "):
+            seen_item = True
+            items.append(ln)
+        elif not seen_item:
+            head.append(ln)
+    text = "\n".join(head).strip("\n")
+    if not text.strip():
+        text = default.rstrip("\n")
+    return text + "\n\n", items
+
+
+#: 喂给模型的记忆条目上限（每份文件各算）。写了上限 50 条、单条 20 字，
+#: 两份全量也就一千字上下 —— 每轮都带上并不贵，所以不再等到交付步才喂，
+#: 而是每轮拼进 user 消息（见 agent_llm.build_payload 的 ai_memory）。
+DELIVER_MEMORY_SHOWN = 50
+
+#: 记忆尾部附带的「常用脚本」条数，run_script 与 free 各取这么多
+#: （见 `_script_freq_digest` / `_free_freq_digest`）。
+SCRIPT_FREQ_SHOWN = 10
+
+
+def is_remote_ws(ws) -> bool:
+    """工作区是不是 ssh:// 形态。
+
+    只认前缀，与 launcher 写历史时的口径一致（`_remember` 判 `path` 开头、
+    `_history_path` 判 `wspath.is_remote`）。用 `ssh_workspace.is_remote` 会
+    多一道「能不能解析」，解析不通过而 launcher 照写，就成了「写进去了读不到」。
+    """
+    return str(ws or "").strip().lower().startswith("ssh://")
+
+
+def _remote_key(ws: str) -> str:
+    """ssh:// 工作区在本地磁盘上的目录名：`主机_端口_工程末段_<sha1 前 6 位>`。
+
+    与 `plugins/launcher/__init__.py` 的 `_remote_key` **逐字同算法** —— launcher
+    负责写、这里负责读，两边算出来不一致就是读空文件。约定若改，两处一起改。
+    """
+    u = re.sub(r"^ssh://", "", str(ws or "").strip(), flags=re.I).rstrip("/").lower()
+    host, _, rest = u.partition("/")
+    tail = rest.rsplit("/", 1)[-1] if rest else ""
+    shown = "%s_%s" % (host.split("@")[-1].replace(":", "_"), tail or "root")
+    shown = re.sub(r"[^0-9a-z._-]+", "_", shown) or "remote"
+    return "%s_%s" % (shown, hashlib.sha1(u.encode("utf-8")).hexdigest()[:6])
+
+
+def _remote_host(path: str) -> str:
+    """`ssh://user@host:port/...` → `host:port`；解析不着返回空串。
+
+    带上端口：已登记的远程工作区里有三个共用 example.com，只写 host 分不清
+    是 gp 还是 demo。
+    """
+    u = re.sub(r"^ssh://", "", str(path or "").strip(), flags=re.I)
+    host = u.split("/", 1)[0].split("@")[-1]
+    return host
+
+
+def _launcher_scripts_path(workspace: str) -> str:
+    """run_script 的运行历史文件（`count` 累加在这份里）。
+
+    本地工作区是 `<工作区>/.ai/temp/launcher/scripts.json`（路径约定见
+    `plugins/_shared/wsdata.py` 的 `data_dir()`）；ssh:// 工作区没有本地目录，
+    launcher 按工程各存一份在 `~/.ai/temp/launcher/remote/<key>/scripts.json`，
+    这里跟着改，否则远程会话下这行永远是空的。
+
+    两处都**直接拼**而不 import `wsdata` / launcher：core 属 agent_tools 包，
+    plugins 反过来依赖 agent_tools，引过去就是循环依赖。约定若改，两处一起改。
+    """
+    ws = str(workspace or "").strip()
+    if not ws:
         return ""
+    if is_remote_ws(ws):
+        return os.path.join(os.path.expanduser("~"), ".ai", "temp", "launcher",
+                            "remote", _remote_key(ws), "scripts.json")
+    return os.path.join(ws, ".ai", "temp", "launcher", "scripts.json")
 
 
-def write_init_prompt(text: str) -> str:
-    path = init_prompt_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    write_memory(path, text)
-    return path
+def _free_stats_path() -> str:
+    """`<web根>/.ai/temp/free_tools/stats.json` —— free 脚本的累计次数，本机唯一一份。
+
+    **与工作区无关**，这点和 `_launcher_scripts_path` 正好相反：launcher 的脚本在目标
+    机上跑（本地或 ssh:// 远程都有），历史得跟着工作区走；`free/src` 是一个**本机**
+    脚本库（插件里 `ROOT` 由 `__file__` 算出，与 workspace 无关），执行也是本地子进程
+    —— 同一批脚本被不同工作区反复用，次数合在一份里才有意义。按工作区拆的后果是：
+    ssh:// 工作区拼出 `ssh://….ai/temp/free_tools/stats.json` 这种非法本地路径，读写
+    **都静默落空**，远程会话下每个脚本永远显示「未跑过」。
+
+    直接拼路径、不 import plugins：agent_tools ↔ plugins 循环依赖，所以按 `__file__`
+    上溯 3 层取 web 根（`src/agent_tools/core.py` → `src/agent_tools` → `src` → web）。
+    约定若改，两处一起改（另一处 `plugins/free_tools/__init__.py` 的 `_stats_file`）。
+    """
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), ".ai", "temp", "free_tools", "stats.json")
+
+
+def _script_freq_digest(workspace: str = "", limit: int = SCRIPT_FREQ_SHOWN) -> str:
+    """最常用的前 N 个脚本：run_script 一行、free 一行，各自按次数降序。
+
+    两套脚本分开列，因为落点和执行器都不同（`.ai/auto` 走 `run_script`、
+    `free/src` 走 `free`），混成一行模型分不清该调哪个。只给名字不给路径：
+    需要的是「该调哪个」，路径让它自己 `run_script(action="recent")` 或
+    `free(action="list")` 看。run_script 那边一条记录都没有、free 那边连
+    脚本都没有，才返回空串（free 这条不看跑没跑过，库里有就列）。
+    """
+    return "\n".join(x for x in (_run_script_freq(workspace, limit),
+                                 _free_freq_digest(limit)) if x)
+
+
+def _run_script_freq(workspace: str = "", limit: int = SCRIPT_FREQ_SHOWN) -> str:
+    """run_script 那行：读 launcher 的 scripts.json（`count` 由 `_remember` 累加）。
+
+    `count <= 0` 的条目要滤掉 —— 加 `count` 之前写下的历史记录没有这个
+    字段，会显示成 `名字×0`，是脏数据。
+
+    远程脚本拼成 `名字×N@host:port`，本地仍是 `名字×N`。不带来源的话，两台
+    服务器上各跑过一次的同名脚本会显示成两个一模一样的 `名字×1`。
+    """
+    path = _launcher_scripts_path(workspace)
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return ""
+    items = data.get("scripts") if isinstance(data, dict) else data
+    rows = [x for x in (items or [])
+            if isinstance(x, dict) and x.get("name") and (x.get("count") or 0) > 0]
+    if not rows:
+        return ""
+    rows.sort(key=lambda x: (-(x.get("count") or 0), -(x.get("lastRun") or 0)))
+    parts = []
+    for x in rows[:max(1, int(limit))]:
+        head = "%s×%d" % (x["name"], x.get("count") or 0)
+        # 存量记录可能没有 remote 字段，按 path 前缀补判（launcher 的
+        # `_load_history` 同规则）。
+        remote = x.get("remote")
+        if remote is None:
+            remote = str(x.get("path") or "").startswith("ssh://")
+        host = _remote_host(x.get("path")) if remote else ""
+        if host:
+            head += "@" + host
+        parts.append(head)
+    return "常用脚本（累计运行次数）：" + "、".join(parts)
+
+
+def _free_scripts() -> list:
+    """列 `free/src` 下的脚本，返回 `[(stats 键, 绝对路径, 文件名)]`。
+
+    规则与 `free_tools._scripts()` 一致：递归、跳过 `_` 开头的目录/文件和
+    `__pycache__`。键是相对 web 根的正斜杠路径（`free/src/xxx.py`），与
+    `stats.json` 里的一致。这里不去 import 插件（plugins 依赖 agent_tools，
+    引过去就循环依赖），两处规则要一起改。
+    """
+    web = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    root = os.path.join(web, "free", "src")
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if not d.startswith("_") and d != "__pycache__"]
+        for name in sorted(filenames):
+            if name.endswith(".py") and not name.startswith("_"):
+                full = os.path.join(dirpath, name)
+                key = os.path.relpath(full, web).replace(os.sep, "/")
+                out.append((key, full, name))
+    out.sort()
+    return out
+
+
+def _script_brief(full: str) -> str:
+    """脚本 docstring 的首行（一句话说明）。读不到 / 解析失败返回空串，不抛。"""
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            doc = ast.get_docstring(ast.parse(f.read())) or ""
+    except Exception:
+        return ""
+    doc = doc.strip()
+    return doc.splitlines()[0].strip() if doc else ""
+
+
+def _free_freq_digest(limit: int = SCRIPT_FREQ_SHOWN) -> str:
+    """free 那行：**库里全部**脚本逐个列，带首行说明 + 累计次数。
+
+    没跑过的也列（标「未跑过」）、stats.json 不存在也列 —— 「库里有什么、
+    每个干什么」比「跑过几次」更需要模型知道，否则它只会一直复跑已经跑过的
+    那一个、或者新建一个近似的。次数读 stats.json（`runs.jsonl` 只留最近
+    `LOG_KEEP=200` 行，窗口外的会跑丢）。
+
+    **不看工作区**：脚本库和执行都在本机，次数是全机累计，见 `_free_stats_path`。
+    """
+    scripts = _free_scripts()
+    if not scripts:
+        return ""
+    stats = {}
+    try:
+        with open(_free_stats_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        data = None
+    if isinstance(data, dict):
+        stats = data
+    rows = []
+    for key, full, name in scripts:
+        v = stats.get(key)
+        count = (v.get("count") or 0) if isinstance(v, dict) else 0
+        rows.append((count, name, _script_brief(full)))
+    rows.sort(key=lambda x: (-x[0], x[1]))
+    parts = []
+    for count, name, brief in rows[:max(1, int(limit))]:
+        head = "%s×%d" % (name, count) if count > 0 else "%s 未跑过" % name
+        parts.append("  " + head + (" —— %s" % brief if brief else ""))
+    return "常用 free 脚本（累计运行次数）：\n" + "\n".join(parts)
+
+
+def ai_memory_digest(workspace: str = "") -> str:
+    """现有 AI 记忆的摘要：文件名 + 完整路径 + 条数 + 条目原文。
+
+    每轮都拼进 user 消息（不进 system：内容每轮都可能变，塞进 system 会把后面
+    整段历史的前缀缓存全部作废）。两个用处：一是模型平时就能看见「已经记过
+    什么」，不必等写的时候才补课；二是交付步写 `finish_stage` 的 `memory` 参数
+    时不会盲写 —— 那一步工具表是空的，模型没有别的办法看记忆。
+
+    两份（工作区 / 全局）都空、且没有脚本运行记录时返回空串，调用方据此整段
+    不拼（不白付 token）。尾部那段「常用脚本」独立成立：记忆全空也照拼。
+    """
+    global_path = ai_memory_path()
+    blocks = []
+    for path in ai_memory_paths(workspace):
+        items = _ai_memory_split(path)[1]
+        if not items:
+            continue
+        title = os.path.basename(path)
+        if path == global_path:
+            title += "（全局）"
+        tail = ""
+        if len(items) > DELIVER_MEMORY_SHOWN:
+            tail = "\n（更早的 %d 条已省略）" % (len(items) - DELIVER_MEMORY_SHOWN)
+            items = items[-DELIVER_MEMORY_SHOWN:]
+        blocks.append("【%s】%s（现有 %d 条）\n%s%s"
+                      % (title, path, len(items), "\n".join(items), tail))
+    text = "\n\n".join(blocks)
+    freq = _script_freq_digest(workspace)
+    if freq:
+        text = (text + "\n\n" + freq) if text else freq
+    return text
+
+
+def append_ai_memory(text: str, tag: str = "", workspace: str = "",
+                     weight: int = AI_MEMORY_WEIGHT_DEFAULT) -> dict:
+    """追加一条 AI 记忆：有 workspace 就写该工作区那份，否则写全局那份。
+
+    返回 {"path", "added", "duplicate", "replaced", "replaced_weight",
+    "archived", "archived_path", "weight", "count"}。
+    正文重复（忽略时间戳 / 权重 / 标签）就不再写 —— 模型很容易在几个会话里反复
+    总结同一件事，不去重的话这份文件几天就变成复读机。
+    去重和 50 条上限都**按文件各算各的**，互不影响。已经满 50 条时不是删一条，
+    而是把**排序分最低的那条挪进 `<名字>_old.md` 归档**（总数仍然是 50）：分数 =
+    weight（AI 写入时按泛用性自评 0-100）+ 检索命中次数 + 十天内新写的 10 分；
+    同分挪最旧的，新写入的这条也参与排序。「该留谁」交给写的人判断，框架只负责
+    排序 —— 日志 / 临时结论这类自然被打 20-40 分、跨工程通用的打法 70-90 分，
+    先走的就该是前者。归档不删除：翻文件时还查得到，检索也搜得到。
+    """
+    body = " ".join(str(text or "").split())
+    if not body:
+        raise ToolError("记忆内容为空")
+    if len(body) > AI_MEMORY_MAX_LEN:
+        # 留一位给省略号，截完仍然是一条 20 字以内的记忆
+        body = body[:AI_MEMORY_MAX_LEN - 1] + "…"
+    tag = " ".join(str(tag or "").split())[:24]
+    try:
+        w = max(0, min(AI_MEMORY_WEIGHT_MAX, int(weight)))
+    except (TypeError, ValueError):
+        w = AI_MEMORY_WEIGHT_DEFAULT
+    line = "- [%s] [w:%d]%s %s" % (time.strftime("%Y-%m-%d %H:%M"), w,
+                                   (" [%s]" % tag) if tag else "", body)
+
+    path = ai_memory_path(workspace)
+    with _AI_MEMORY_LOCK:
+        head, items = _ai_memory_split(path, workspace)
+        for it in items:
+            if _ai_memory_body(it) == body:
+                return {"path": path, "added": False, "duplicate": True,
+                        "replaced": "", "replaced_weight": 0, "archived": "",
+                        "archived_path": "", "weight": w,
+                        "count": len(items)}
+        archived, archived_path, archived_score = "", "", 0
+        if len(items) >= AI_MEMORY_MAX_ITEMS:
+            # 分数最低的先挪走，同分挑最旧的（行序靠前的）；新条目也参与排序
+            now = time.time()
+            items.append(line)
+            moved = []
+            while len(items) > AI_MEMORY_MAX_ITEMS:
+                idx = min(range(len(items)),
+                          key=lambda i: (_ai_memory_score(items[i], now), i))
+                moved.append(items.pop(idx))
+            if moved:
+                archived = "；".join(_ai_memory_body(m) for m in moved)
+                archived_score = _ai_memory_score(moved[0], now)
+                archived_path = _ai_memory_old_path_of(path)
+                _ai_memory_append_old(archived_path, moved, workspace)
+        else:
+            items.append(line)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(head + "\n".join(items) + "\n")
+            os.replace(tmp, path)
+        except OSError as e:
+            raise ToolError("无法写 AI 记忆 %s：%s" % (path, e))
+    return {"path": path, "added": True, "duplicate": False,
+            "replaced": archived, "replaced_weight": archived_score,
+            "archived": archived, "archived_path": archived_path,
+            "weight": w, "count": len(items)}
+
+
+def _ai_memory_bump(pairs: list) -> int:
+    """给命中的条目加一次命中分并写回，返回改了几个文件。
+
+    pairs 是 [(文件路径, 条目行)]；同一份文件只读改写一次。60 秒内同一条
+    （文件 + 正文）只加一次 —— 一次检索往往把同一条命中好几回，不去抖的话
+    分数几下就失真了。写失败一律吞掉：没加上分比让检索报错强。
+    """
+    by_path = {}
+    for path, line in (pairs or []):
+        if path and line:
+            by_path.setdefault(path, []).append(_ai_memory_body(line))
+    now = time.time()
+    changed = 0
+    with _AI_MEMORY_LOCK:
+        for k, t in list(_ai_memory_bump_seen.items()):
+            if now - t > AI_MEMORY_HIT_DEBOUNCE:
+                _ai_memory_bump_seen.pop(k, None)
+        for path, bodies in by_path.items():
+            head, items = _ai_memory_split(path)
+            out, dirty = [], False
+            for ln in items:
+                body = _ai_memory_body(ln)
+                if body in bodies:
+                    key = (path, body)
+                    if now - _ai_memory_bump_seen.get(key, 0.0) >= \
+                            AI_MEMORY_HIT_DEBOUNCE:
+                        _ai_memory_bump_seen[key] = now
+                        ln = _ai_memory_set_hit(ln, _ai_memory_hits(ln) + 1)
+                        dirty = True
+                out.append(ln)
+            if not dirty:
+                continue
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(head + "\n".join(out) + "\n")
+                os.replace(tmp, path)
+                changed += 1
+            except OSError:
+                continue
+    return changed
+
+
+def search_ai_memory(keyword: str = "", workspace: str = "",
+                     limit: int = 20) -> str:
+    """按关键词翻 AI 记忆目录下的全部 `.md`，返回按文件分组的命中文本。
+
+    搜的是整个 `<宿主根>/free/ai_memory/`：每轮注入只看工作区 + 全局那两份的
+    最近 50 条，被挪进 `_old.md` 的、以及 settle 写的 `经验候选.md` 只有这里能
+    捞到 —— 「写过的就一定找得回来」。只有 AI 自己写的那几份（见
+    ai_memory_owned_paths）会计命中分，别人的文件只读不动。
+    keyword 为空或没命中都返回空串。
+    """
+    kw = " ".join(str(keyword or "").split()).lower()
+    if not kw:
+        return ""
+    try:
+        n = max(1, min(50, int(limit)))
+    except (TypeError, ValueError):
+        n = 20
+    root = ai_memory_dir()
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return ""
+    owned = set(ai_memory_owned_paths(workspace))
+    global_path = ai_memory_path()
+    blocks, pairs = [], []
+    for name in names:
+        if not name.lower().endswith(".md"):
+            continue
+        path = os.path.join(root, name)
+        items = _ai_memory_split(path)[1]
+        hits = [ln for ln in items if kw in ln.lower()]
+        if not hits:
+            continue
+        title = name + ("（全局）" if path == global_path else "")
+        blocks.append("【%s】%s（命中 %d 条）\n%s"
+                      % (title, path, len(hits), "\n".join(hits[-n:])))
+        if path in owned:
+            pairs.extend((path, ln) for ln in hits[-n:])
+    if not blocks:
+        return ""
+    _ai_memory_bump(pairs)
+    return "\n\n".join(blocks)
 
 
 def ensure_workspace_ai(workspace: str, roots: list) -> dict:

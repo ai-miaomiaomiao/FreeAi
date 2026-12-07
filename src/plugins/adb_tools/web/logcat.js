@@ -169,7 +169,12 @@ function logStreamFilters() {
  * 后端已经修掉那个误判了；这里再统一带上，让这类事没机会再发生。
  */
 function logArgs(extra) {
-  return Object.assign({ serial: LOGSTREAM.serial || "" }, extra || {});
+  // `origin: "panel"` 是**槽位**标记（后端 `_engine_slot`）：面板这条流和 AI
+  // 起的那条是两个独立引擎，落盘各占一层目录（`.ai/temp/logcat/` 与
+  // `.ai/temp/logcat/panel/`）。不带它，面板的 poll / stop 会落到 ai 槽，
+  // 等于去操作别人那条流。
+  return Object.assign({ serial: LOGSTREAM.serial || "", origin: "panel" },
+                       extra || {});
 }
 
 /** 打字去抖：停手 260ms 才重筛（原版 uiIntervalMs 那套的意图 —— 别每敲一个键算一遍）。 */
@@ -497,6 +502,9 @@ function logDeviceMenu(ev, d) {
   }, d.state !== "device");
   ctx.appendChild(Object.assign(document.createElement("div"), { className: "sep" }));
   item("投屏（scrcpy）…", () => devScrcpy(d.serial));
+  // 副屏要的那一个包，从 platforms/ 里自动认，省掉每次挑文件
+  item("安装 spacedesk apk", () => devSpacedeskInstall(d.serial),
+       d.state !== "device");
   item("提权（adb root + remount）", () => devRootRemount(d.serial), d.state !== "device");
   // 无线调试：切一次就能拔线（端口固定 5555，重启也保持）
   item("固定 TCP/IP 5555（无线 adb）", () => devFixTcpip(d.serial),
@@ -860,6 +868,17 @@ async function logForceStop(procName) {
   } catch (e) { toast("失败：" + e.message, true); }
 }
 
+/** 日志列表里当前划选的文本；没划选、或选区不在列表里就返回空串。 */
+function logPickedText() {
+  const s = window.getSelection();
+  if (!s || s.isCollapsed || !s.rangeCount) return "";
+  const box = $("logList");
+  const node = s.anchorNode;
+  const host = node && (node.nodeType === 1 ? node : node.parentNode);
+  if (!box || !host || !box.contains(host)) return "";
+  return String(s.toString() || "").trim();
+}
+
 /** 日志行的右键菜单。 */
 function logItemMenu(ev, e) {
   ev.preventDefault();
@@ -917,7 +936,10 @@ function logItemMenu(ev, e) {
   });
 
   sep();
-  item("复制这一行", () => copyText(logTextOf(e)));
+  // 划选了就复制选区（右键这一下先把文本记下来 —— 点菜单项时选区已经被点没了）；
+  // 没划选还是整行。选区只认落在日志列表里的，别把别处的选中文字顺手带出去。
+  const picked = logPickedText();
+  item("复制这一行", () => copyText(picked || logTextOf(e)));
   if (pid) item("复制 PID", () => copyText(pid));
   if (proc) item("复制进程名", () => copyText(proc));
 

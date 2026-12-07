@@ -88,6 +88,9 @@ COLOR_IDLE = (0x8A, 0x90, 0x99)    # 灰
 #: 否则用户只看得到"红"，看不到"为什么红"，只能来问人。
 WATCHDOG_LOG = os.path.join(ROOT_DIR, ".ai", "watchdog.log")
 
+#: 看门狗脚本。「重启服务」靠派一次 `--once` 完成（它只拉起、不杀进程）。
+WATCHDOG_SCRIPT = os.path.join(SRC_DIR, "watchdog.py")
+
 #: 摘失败原因缓存的秒数。悬停提示每 2 秒刷一次，每次都读文件没必要，
 #: 但也不能一直缓存 —— 否则用户修好问题后还看着旧原因。
 REASON_TTL = 10.0
@@ -97,14 +100,13 @@ def _last_failure_reason() -> str:
     """从看门狗日志尾部找一条「能说明为什么起不来」的行。
 
     分两级找，因为两类行的信息量不同：
-      · 一级 = 看门狗自己写的摘要（拉起失败 / 退出码 / 未就绪 / PID 锁 /
-        端口不一致）—— 一看就知道死在哪一步，优先。
+      · 一级 = 看门狗自己写的摘要（服务无响应 / 拉起失败 / 端口不一致 /
+        PID 锁）—— 一看就知道死在哪一步，优先。
       · 二级 = `Traceback` 这种子进程原文 —— 只有摘不到一级时才退而求其次。
     取最后一条命中；都取不到就返回空串（宁可不显示，
     也不要在托盘上挂一句猜测）。
     """
-    primary = ("拉起服务失败", "退出码", "仍未就绪", "PID 锁",
-               "端口不一致", "连续启动失败", "旧实例没清干净")
+    primary = ("服务无响应", "拉起失败", "端口不一致", "PID 锁")
     secondary = ("Traceback", "Error:", "error:")
     try:
         with open(WATCHDOG_LOG, "r", encoding="utf-8", errors="replace") as f:
@@ -213,6 +215,20 @@ def _ps_lines(script: str, timeout: float = 20.0):
         return None
 
 
+#: 取进程列表的 PowerShell 前缀（探测后用）。
+#: Windows 7 自带 PowerShell **2.0**，`Get-CimInstance` 是 PS3 才加的 —— 直接写它会抛
+#: CommandNotFoundException，而 `_ps_lines` 只读 stdout，于是"查不到"被静默当成
+#: "一个都没有"：实测表现是托盘恒显示 `实例:0`（服务明明在跑），
+#: 菜单里的「重启服务」也杀了进程没人拉起（2026-11-23 在 Win7 上踩到）。
+#: 所以先探一次再调用，PS2（Get-WmiObject）和 PS3+（Get-CimInstance）都能跑。
+_PS_PROC_QUERY = (
+    "$q = 'Get-WmiObject'; "
+    "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) "
+    "{ $q = 'Get-CimInstance' }; "
+    "& $q Win32_Process "
+)
+
+
 def _count_instances(script_name: str):
     """数一下有几个真正在跑的 `script_name` 进程；查不到返回 None。
 
@@ -227,11 +243,11 @@ def _count_instances(script_name: str):
     别把它当成"一个都没有"去刷灰。
     """
     ps = (
-        "$n = '%s'; "
-        "Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" | "
+        "$n = '%s'; " % script_name +
+        _PS_PROC_QUERY +
+        "-Filter \"name='python.exe' OR name='pythonw.exe'\" | "
         "Where-Object { $_.CommandLine -like ('*' + $n + '*') } | "
         "ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)\" }"
-        % script_name
     )
     rows = _ps_lines(ps)
     if rows is None:
@@ -787,23 +803,40 @@ def _open_app_mode() -> None:
 
 
 def _restart_service() -> None:
-    """杀掉服务进程，交给看门狗拉起来。
+    """杀掉服务进程，再派一次 `watchdog.py --once` 把它拉起来。
 
-    为什么不在这里自己启动：
-      看门狗每 4 秒探一次端口，连续 2 次失败就重启。托盘自己再启一个，
-      会和看门狗抢，最后可能两个实例。让看门狗当唯一的启动者，托盘只负责
-      "杀"，职责干净，也不会出现"托盘重启了、看门狗以为它还活着"这种矛盾。
+    为什么拉的动作交给 `--once` 而不是在这里 Popen web_agent.py：
+      "等端口监听 / 失败时把子进程日志摘进 watchdog.log"这些事 watchdog 里
+      已经写好了，托盘再抄一份只会两边跑偏。
+
+    为什么不是"杀了就走人"（原来靠看门狗自动重启 4~8 秒内回来）：
+      看门狗现在只观察不重启（2026-11-28 它把被压慢的服务当死掉强杀，在途
+      stream 全断），所以「重启服务」这个菜单自己负责把服务拉回来。
     """
-    if _watchdog_alive() is False:
-        _log("警告：守护进程不在，杀掉服务后没人会拉起它！仍按用户要求执行。")
-
     ps = (
-        "Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" | "
+        _PS_PROC_QUERY +
+        "-Filter \"name='python.exe' OR name='pythonw.exe'\" | "
         "Where-Object { $_.CommandLine -like '*web_agent.py*' } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
     _ps_lines(ps)
-    _log("已请求重启服务：进程已杀，等看门狗在 4~8 秒内拉起")
+
+    # 强杀之后端口不会立刻释放；这时马上跑 `--once` 会探到"还在监听"，
+    # 于是只记一句"服务在运行"就退出，服务反而起不来。等它真的让出来。
+    end = time.time() + 10
+    while time.time() < end and _port_listening():
+        time.sleep(0.3)
+
+    try:
+        subprocess.Popen(
+            [sys.executable, WATCHDOG_SCRIPT, "--once"],
+            cwd=ROOT_DIR,
+            close_fds=True,
+            creationflags=0x08000000,        # CREATE_NO_WINDOW：别闪黑框
+        )
+        _log("已重启服务：旧进程已杀，`--once` 已派出（几秒后端口应恢复监听）")
+    except Exception as e:
+        _log("重启服务失败（派不出 --once）：%r，之后手动跑 start.bat" % (e,))
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1126,13 @@ def run() -> int:
     _GUARD = _acquire_guard()
     if _GUARD is None:
         _log("已有托盘在运行（单实例互斥体已存在），本进程退出。")
+        # pythonw 没有控制台，_log 只落文件 —— 用户看到的只是"点了没反应"。
+        # 启动器（start.bat / 快捷方式）是 cmd 起的，这里的输出会显示出来。
+        # 注意 pythonw.exe 下 sys.stdout 是 None，直接 print 会抛 AttributeError，
+        # 所以先判一下再写。
+        if sys.stdout is not None:
+            print("托盘已经在运行了（托盘区应该有一个圆点图标，可能收在 ^ 里）。")
+            print("看不到图标：先看 %s ；要重来请先退出旧托盘。" % LOG_FILE)
         return 0
 
     # 结构体大小自检：64 位下 NOTIFYICONDATAW 应该是 976 字节。

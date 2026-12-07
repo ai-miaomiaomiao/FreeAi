@@ -290,13 +290,15 @@ _ENUM_CTX_TMPL = (r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*" + _W +
 _ENUM_PLAIN_TMPL = r"^\s*" + _W + r"\s*(?:\([^)]*\))?\s*[,;)]?\s*$"
 
 
-def is_decl_line_strict(text, word, enum_ctx=False) -> bool:
-    r"""这一行是不是 word 的**定义行**（类型 / 变量 / 方法 / 函数的声明）。
+def _is_decl_one(text, word, enum_ctx=False) -> bool:
+    r"""**单形态**判定：只认 `word` 这个写法本身在这行算不算声明。
 
-    这就是"结果过滤"用的组合匹配串：注释、字符串、import、普通调用/使用 →
-    不是定义 → 丢掉。判定优先级：
+    注释、字符串、import、普通调用/使用 → 不是定义 → 丢掉。判定优先级：
 
         类型声明 → 函数/方法声明 → 变量/字段声明 → 修饰符+类型+名字 → 枚举常量
+
+    跨语言的 getter/setter ↔ 属性名映射**不在这里**做，见对外的
+    `is_decl_line_strict`。
     """
     if not text or not word:
         return False
@@ -342,6 +344,46 @@ def is_decl_line_strict(text, word, enum_ctx=False) -> bool:
             re.match(tmpl(_ENUM_PLAIN_TMPL), t, _ASCII):
         return True
 
+    return False
+
+
+def is_decl_line_strict(text, word, enum_ctx=False) -> bool:
+    r"""这一行是不是 word 的**定义行**（含跨语言的同义写法）。
+
+    先按 word 本身判（`_is_decl_one`）；不成立时再拿 `name_variants(word)` 里
+    **本行确实出现过**的形态判一次 —— Java / Kotlin 混编工程里必须这一层才
+    对得上：
+
+        Java `.setOpenConnectScreen(x)`  ←→  Kotlin `var openConnectScreen`
+        Java `.getOpenConnectScreen()`   ←→  同上
+        Kotlin `canAccept`               ←→  Java `setCanAccept(…)` / `isCanAccept()`
+
+    少了这一层，从 Java 的 setter 上按 Ctrl 得到「定义 0 条」：粗筛用
+    `build_patterns(word, True)` 带变体能选中 Kotlin 那一行，但到这里拿原词判
+    `_VAR_DECL_TMPL`（要求 `var <原词>`）必然 False，于是被当成"不是定义"丢掉。
+
+    只对**本行确实出现**的变体判定，两个作用：省掉无谓的正则；避免拿
+    `getFoo` 去判一行压根没有 `Foo` 的代码 —— 那种情况下 `_ENUM_PLAIN_TMPL`
+    这类宽松模板可能误判成定义。
+    """
+    if not text or not word:
+        return False
+    if _is_decl_one(text, word, enum_ctx):
+        return True
+    try:
+        vs = name_variants(word)
+    except Exception:                 # noqa: BLE001  变体算不出来不该影响判定
+        return False
+    if not vs:
+        return False
+    t = _LINE_COMMENT_RE.sub("", str(text))
+    for v in vs:
+        if v == word:
+            continue
+        if not re.search(r"(?<![\w$])" + escape_re(v) + r"(?![\w$])", t, _ASCII):
+            continue
+        if _is_decl_one(text, v, enum_ctx):
+            return True
     return False
 
 

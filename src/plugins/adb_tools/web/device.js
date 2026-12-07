@@ -37,6 +37,9 @@ function initDeviceView() {
     item("固定 TCP/IP 5555（无线 adb）", () => devFixTcpip(serial), !serial);
     sep();
     item("投屏（scrcpy）…", () => devScrcpy(serial), !serial);
+    item("安装 APK…", () => devApkPick(serial), !serial);
+    item("副屏（spacedesk）…", () => devSecondary(serial), !serial);
+    item("断开副屏", () => devSecondaryOff(serial), !serial);
     item("提权（adb root + remount）", () => devRootRemount(serial), !serial);
     sep();
     item("刷新设备列表", () => refreshDevices());
@@ -464,6 +467,147 @@ async function devCall(fn, payload, okMsg) {
     toast("失败：" + e.message, true);
     return null;
   }
+}
+
+/** 装 apk 到这台设备。失败要把 adb install 的原文摆出来 ——
+ *  "Failure [INSTALL_FAILED_...]" 才是要看的那一行，只留「安装失败」等于没说。 */
+async function devApkInstall(serial, local) {
+  const name = local.split(/[\\/]/).pop();
+  toast("正在安装 " + name + " …");
+  try {
+    // 后端 install 的超时是 300s，这里别用默认的 15s 把它掐断
+    const r = await api("/api/plugin/adb_tools/install", { serial, local },
+                        { timeout: 300000 });
+    const res = r.result || {};
+    if (res.ok) { toast("已安装 " + name); return; }
+    infoBox("安装失败", (res.summary ? res.summary + "\n\n" : "") +
+                        (res.content || "（没有输出）"));
+  } catch (e) {
+    toast("安装失败：" + e.message, true);
+  }
+}
+
+/** 「安装 APK…」：前端拿不到本地磁盘，所以先问后端要 platforms/ 里有哪些包，
+ *  点一个就装；包不在那儿就走底部「手输路径」。 */
+async function devApkPick(serial) {
+  if (!serial) { toast("先选一个设备", true); return; }
+
+  let dir = "";
+  let list = [];
+  try {
+    const r = await api("/api/plugin/adb_tools/apks", {});
+    const res = r.result || {};
+    if (!res.ok) { toast(res.summary || "列不出 apk", true); return; }
+    dir = (res.data && res.data.dir) || "";
+    list = (res.data && res.data.apks) || [];
+  } catch (e) {
+    toast("列不出 apk：" + e.message, true);
+    return;
+  }
+
+  const body = document.createElement("div");
+  const hint = document.createElement("div");
+  hint.style.cssText = "font-size:12px;color:var(--muted);margin-bottom:8px;" +
+    "white-space:pre-wrap;word-break:break-all";
+  hint.textContent = list.length
+    ? "点一个，装到 " + serial + "\n目录：" + dir
+    : "目录里没有 apk：" + dir + "\n用下面的「手输路径…」。";
+  body.appendChild(hint);
+
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "display:flex;flex-direction:column;gap:6px;" +
+    "max-height:330px;overflow:auto";
+  list.forEach((a) => {
+    const b = document.createElement("button");
+    b.className = "tbtn";
+    b.style.cssText = "text-align:left";
+    b.textContent = a.name + "   " + (a.size / 1048576).toFixed(1) + " MB";
+    b.title = a.path;
+    b.addEventListener("click", () => {
+      closeModal();
+      devApkInstall(serial, a.path);
+    });
+    wrap.appendChild(b);
+  });
+  body.appendChild(wrap);
+
+  const foot = document.createElement("div");
+  const sp = document.createElement("span");
+  sp.className = "spacer";
+  const manual = document.createElement("button");
+  manual.className = "tbtn";
+  manual.textContent = "手输路径…";
+  manual.addEventListener("click", async () => {
+    closeModal();
+    const p = await devAsk("安装 APK", "apk 的本地路径：", "");
+    if (p) devApkInstall(serial, p.trim());
+  });
+  const close = document.createElement("button");
+  close.className = "tbtn";
+  close.textContent = "关闭";
+  close.addEventListener("click", closeModal);
+  foot.appendChild(sp);
+  foot.appendChild(manual);
+  foot.appendChild(close);
+
+  openModal("安装 APK", body, foot);
+}
+
+/** 「安装 spacedesk apk」：直接找 platforms/ 里的 spacedesk 包装上去，
+ *  不用再在整堆 apk 里挑一次 —— 副屏要的就是这一个。
+ *
+ *  按名字模糊匹配而不是写死版本号：将来换 2.1.41 只替换文件，不改代码。
+ *  目录里没有就摊开目录路径，而不是装一个不相干的包。 */
+async function devSpacedeskInstall(serial) {
+  if (!serial) { toast("先选一个设备", true); return; }
+
+  let dir = "";
+  let list = [];
+  try {
+    const r = await api("/api/plugin/adb_tools/apks", {});
+    const res = r.result || {};
+    if (!res.ok) { toast(res.summary || "列不出 apk", true); return; }
+    dir = (res.data && res.data.dir) || "";
+    list = (res.data && res.data.apks) || [];
+  } catch (e) {
+    toast("列不出 apk：" + e.message, true);
+    return;
+  }
+
+  // 后端按 mtime 降序返回，同名多个版本时拿到的就是最新的那个
+  const hit = list.find((a) => /spacedesk/i.test(a.name));
+  if (!hit) {
+    infoBox("没找到 spacedesk 包",
+            "这个目录里没有名字含 spacedesk 的 apk / xapk：\n" + dir +
+            "\n\n把包丢进该目录后再点一次。");
+    return;
+  }
+  await devApkInstall(serial, hit.path);
+}
+
+/** 副屏（spacedesk）：后端建 reverse 通道 + 拉起 viewer。
+ *  服务器地址只能手填，所以把要填的那一行摆在弹窗最上面 —— 那才是用户要看的。 */
+async function devSecondary(serial) {
+  if (!serial) { toast("先选一个设备", true); return; }
+  toast("正在建立副屏通道 …");
+  try {
+    const r = await api("/api/plugin/adb_tools/secondary", { serial });
+    const res = r.result || {};
+    const d = res.data || {};
+    const head = res.ok
+      ? "viewer 里点右上角 + ，服务器地址填：127.0.0.1\n（端口 " + d.port + "）\n\n"
+      : "";
+    infoBox(res.ok ? "副屏通道已建" : "副屏通道没建成",
+            head + (res.content || res.summary || "（没有输出）"));
+  } catch (e) {
+    toast("建立副屏通道失败：" + e.message, true);
+  }
+}
+
+async function devSecondaryOff(serial) {
+  if (!serial) { toast("先选一个设备", true); return; }
+  const res = await devCall("secondary_off", { serial }, "已断开副屏通道");
+  if (res) infoBox("断开副屏通道", res.content || res.summary || "（没有输出）");
 }
 
 async function devNewFolder(serial, dir) {

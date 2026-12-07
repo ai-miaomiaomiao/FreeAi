@@ -22,6 +22,11 @@ import threading
 import time
 import traceback
 
+try:                                  # 单独跑测试脚本时可能不在 sys.path
+    import ssh_workspace as _ssh
+except Exception:                     # noqa: BLE001
+    _ssh = None
+
 #: 单文件上限。超过就改成 agent.log.1（先删旧的那份，只留一代）
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -46,12 +51,28 @@ def configure(path_provider) -> None:
     _path_provider = path_provider
 
 
+def _local_base(ws: str) -> str:
+    """远程工作区 → 本地镜像目录（`<应用根>/remote/<名>`）；本地 → 原样。
+
+    日志路径也要过这一层：`ssh://u@h/D:/workspace/jv` 是协议串不是路径，
+    直接 join 会在应用根下建出 `ssh:/user@host:22/…/.ai/agent.log` 的残骸。
+    """
+    ws = str(ws or "")
+    if not ws or _ssh is None:
+        return ws
+    try:
+        return _ssh.local_base(ws)
+    except Exception:                 # noqa: BLE001  判不出来就按原样
+        return ws
+
+
 def log_path(base: str = "") -> str:
     """日志文件路径。base 给了就写那个工作区，否则用注入的"当前工作区"。
 
     显式 base 是给并行工作区用的：A 的会话报错时页面可能停在 B 上，
     按"当前工作区"落盘就写错地方了。
     """
+    base = _local_base(base)
     if base and os.path.isdir(base):
         return os.path.join(base, ".ai", "agent.log")
     root = ""
@@ -62,7 +83,7 @@ def log_path(base: str = "") -> str:
             root = ""
     if not root or not os.path.isdir(root):
         root = os.getcwd()
-    return os.path.join(root, ".ai", "agent.log")
+    return os.path.join(_local_base(root), ".ai", "agent.log")
 
 
 def _rotate(path: str) -> None:

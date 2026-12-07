@@ -9,6 +9,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import fnmatch
 import functools
@@ -21,6 +22,8 @@ import subprocess
 import threading
 import time
 
+from .._shared import wspath      # 相对路径的基准是工作区根，不是进程 cwd
+from .._shared import tri
 from . import _search             # 符号搜索纯逻辑层
 from . import _deps               # Gradle 依赖图（分级搜索用）
 from . import _layers             # 非 Gradle 工程的目录分层表（同样用于分级）
@@ -80,50 +83,98 @@ def _ssh_candidates(info, scope, needle, include, exclude, regex, ignore_case):
 NAME = "code_search"
 DESCRIPTION = "代码符号搜索：跨文件找定义与引用（零索引、按需扫描）"
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "find_symbol",
+#         "description": (
+#             "在工程里查找某个符号的定义或引用（纯文本匹配，不需要语言服务）。"
+#             "适合跨文件定位「这个类是哪个文件定义的」「谁在用这个方法」。"
+#             "★ 找代码**优先用它**：大工程上比 findstr / grep -r 快得多，而且会把"
+#             "结果分成「定义」和「引用」；工作区在远程共享（\\\\主机\\...）时会自动"
+#             "走 SSH 在服务器本机遍历，只把命中行传回来。"
+#             "一次只查一个符号，多个关键词分几次调用 —— 不要退回 run_command 跑 findstr。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "symbol": {"type": "string", "description": "要查的符号名"},
+#                 "mode": {
+#                     "type": "string",
+#                     "enum": ["definitions", "references", "both"],
+#                     "description": "查定义、查引用，还是都要（默认 both）",
+#                 },
+#                 "scope": {
+#                     "type": "string",
+#                     "description": "搜索根目录，默认当前工作区",
+#                 },
+#                 "max_results": {"type": "integer",
+#                                 "description": "最多返回多少条，默认 40"},
+#                 "case_sensitive": {"type": "boolean", "description": "区分大小写"},
+#                 "use_variants": {
+#                     "type": "boolean",
+#                     "description": "把 getter/setter 形态一起搜（Kotlin 的 `val canAccept` "
+#                                    "在 Java 侧是 `getCanAccept()`），默认 true",
+#                 },
+#                 "include": {"type": "string",
+#                             "description": "只搜这些文件，逗号分隔（多个是「或」）：*.kt,device。"
+#                                            "要「某个目录里的某种文件」写成一个 glob：device/**/*.kt"},
+#                 "exclude": {"type": "string",
+#                             "description": "不搜这些文件/目录，逗号分隔：*.c,out,vendor"},
+#                 "regex": {"type": "boolean",
+#                           "description": "把 symbol 当正则表达式（默认当符号名，会展开 getter/setter 变体）"},
+#                 "whole_word": {"type": "boolean",
+#                                "description": "整词匹配，默认 true；关掉后 *.kt 这类片段也能命中"},
+#             },
+#             "required": ["symbol"],
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "find_symbol",
         "description": (
-            "在工程里查找某个符号的定义或引用（纯文本匹配，不需要语言服务）。"
-            "适合跨文件定位「这个类是哪个文件定义的」「谁在用这个方法」。"
-            "★ 找代码**优先用它**：大工程上比 findstr / grep -r 快得多，而且会把"
-            "结果分成「定义」和「引用」；工作区在远程共享（\\\\主机\\...）时会自动"
-            "走 SSH 在服务器本机遍历，只把命中行传回来。"
-            "一次只查一个符号，多个关键词分几次调用 —— 不要退回 run_command 跑 findstr。"
+            "Find a symbol's definition or references inside the project (plain text matching, no language service). ★ **Prefer it for finding code**: much faster than findstr / grep -r on large projects, and it splits the result into \"definitions\" and \"references\"; on a remote workspace it traverses over SSH on the server."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "symbol": {"type": "string", "description": "要查的符号名"},
+                "symbol": {"type": "string", "description": "The symbol name to look up"},
                 "mode": {
                     "type": "string",
                     "enum": ["definitions", "references", "both"],
-                    "description": "查定义、查引用，还是都要（默认 both）",
+                    "description": "Definitions, references, or both (default both)",
                 },
                 "scope": {
                     "type": "string",
-                    "description": "搜索根目录，默认当前工作区",
+                    "description": "Search root directory, default the current workspace",
                 },
                 "max_results": {"type": "integer",
-                                "description": "最多返回多少条，默认 40"},
-                "case_sensitive": {"type": "boolean", "description": "区分大小写"},
+                                "description": "Max results, default 40"},
+                "case_sensitive": {"type": "boolean", "description": "Case-sensitive"},
                 "use_variants": {
-                    "type": "boolean",
-                    "description": "把 getter/setter 形态一起搜（Kotlin 的 `val canAccept` "
-                                   "在 Java 侧是 `getCanAccept()`），默认 true",
+                    "type": "string",
+                    "description": "Also search getter/setter forms (Kotlin's "
+                                   "`val canAccept` is `getCanAccept()` on the Java side); \"\" = on, "
+                                   "\"false\" turns it off",
                 },
                 "include": {"type": "string",
-                            "description": "只搜这些文件，逗号分隔（多个是「或」）：*.kt,device。"
-                                           "要「某个目录里的某种文件」写成一个 glob：device/**/*.kt"},
+                            "description": "Search only these files, comma separated (several means OR): "
+                                           "*.kt,device. For \"a file type inside a directory\" write one "
+                                           "glob: device/**/*.kt"},
                 "exclude": {"type": "string",
-                            "description": "不搜这些文件/目录，逗号分隔：*.c,out,vendor"},
+                            "description": "Skip these files/dirs, comma separated: *.c,out,vendor"},
                 "regex": {"type": "boolean",
-                          "description": "把 symbol 当正则表达式（默认当符号名，会展开 getter/setter 变体）"},
-                "whole_word": {"type": "boolean",
-                               "description": "整词匹配，默认 true；关掉后 *.kt 这类片段也能命中"},
+                          "description": "Treat symbol as a regex (default treats it as a symbol name and "
+                                         "expands getter/setter variants)"},
+                "whole_word": {"type": "string",
+                               "description": "Whole-word match; \"\" = on, \"false\" "
+                                              "lets fragments like *.kt hit"},
             },
-            "required": ["symbol"],
+            "required": ["symbol", "mode", "scope", "max_results", "case_sensitive", "use_variants", "include", "exclude", "regex", "whole_word"],
         },
     },
 }
@@ -410,21 +461,17 @@ def _resolve_scope(args: dict, ctx: dict) -> str:
     """
     scope = str(args.get("scope") or "").strip()
     if scope:
-        # ssh:// 是远程工作区的标识，不是本地路径。abspath 会把它拼成
-        # `C:\...\ssh:\dev@host\home\...`，后面 os.path.isdir 必然为假，
-        # 搜索就变成"目录不存在" —— 远程分支根本走不到。
-        if scope.startswith("ssh://"):
-            return scope
-        return os.path.abspath(os.path.expanduser(scope))
+        # 相对路径的基准是工作区根 —— 以前是 abspath，基准是服务进程的 cwd
+        # （`python src/web_agent.py` 的副作用），于是"在 md 里搜"搜的是 src/md。
+        # ssh:// 那个分支同理不能被 abspath 碰，wspath 里两种都处理了。
+        return wspath.abs_path(scope, args, ctx)
 
     # 「在此文件夹中（再）搜索」传的是 folder：比工作区窄一级。同样不能 abspath ——
     # 远程工作区里它是 `ssh://…` 标识，拍成本地路径后搜的是空气。以前这里只认
     # scope，于是右键目录搜索被**静默忽略**，跑的仍是整棵工作区。
     folder = str(args.get("folder") or "").strip()
     if folder:
-        if folder.startswith("ssh://"):
-            return folder
-        return os.path.abspath(os.path.expanduser(folder))
+        return wspath.abs_path(folder, args, ctx)
 
     for src in (args.get("workspace"), (ctx or {}).get("workspace")):
         ws = str(src or "").strip()
@@ -434,7 +481,7 @@ def _resolve_scope(args: dict, ctx: dict) -> str:
     for r in ((ctx or {}).get("roots") or []):
         if r and r != "*":
             return str(r)
-    return os.getcwd()
+    return wspath.base_of(args, ctx) or os.getcwd()
 
 
 # 「转到定义」的近邻搜索用：一个目录里有这些东西，基本就是模块根。
@@ -864,11 +911,12 @@ def _find_rg() -> str:
         base = os.path.dirname(base)
     # Windows 先认 `.exe`：ripgrep/ 里同时放着 Linux 版 `rg`（ELF），
     # 只看 isfile 会挑中它，Popen 永远起不来（见 agent_rg._WIN_EXE 的说明）。
-    names = ("rg.exe", "rg") if os.name == "nt" else ("rg", "rg.exe")
+    names = ("rg.exe", "rg") if _plat.is_win() else ("rg", "rg.exe")
     for name in names:
         p = os.path.join(base, "ripgrep", name)
-        ok = os.path.isfile(p) and (p.lower().endswith((".exe", ".bat", ".cmd", ".com"))
-                                    if os.name == "nt" else os.access(p, os.X_OK))
+        ok = os.path.isfile(p) and (
+            p.lower().endswith((".exe", ".bat", ".cmd", ".com"))
+            if _plat.is_win() else _plat.exec_ok(p))
         if ok:
             return p
     return shutil.which("rg") or ""
@@ -971,8 +1019,7 @@ def _rg_candidates(root, needle, include, exclude, ignore_case, regex,
         # 以前 rg 因为挑错二进制根本没跑起来，这个雷一直没炸；修好 rg 之后必现。
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, cwd=root,
-                                creationflags=(subprocess.CREATE_NO_WINDOW
-                                               if os.name == "nt" else 0))
+                                creationflags=(_plat.no_window()))
     except OSError as e:
         return None, [], "rg 起不来（%s）：%s" % (rg, e)
 
@@ -1079,8 +1126,7 @@ def _rg_candidates_multi(roots, needle, ignore_case, regex, job=None, deadline=N
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL,
-                                    creationflags=(subprocess.CREATE_NO_WINDOW
-                                                   if os.name == "nt" else 0))
+                                    creationflags=(_plat.no_window()))
         except OSError as e:
             return None, [], "rg 起不来（%s）：%s" % (rg, e)
         stopped = False
@@ -1578,6 +1624,8 @@ def scan(symbol: str, scope: str, mode: str = "both",
                     # 词在这一行里的起始列（0-based）。前端跳过去要选中它，
                     # 只给行号的话只能整行选中 —— VS Code 是精确落在符号上
                     "col": m.start(),
+                    # col 相对原始行，stripped 已去掉左侧空白，高亮用这个
+                    "colText": max(0, m.start() - (len(line) - len(line.lstrip()))),
                     "text": stripped,
                     "word": hit_word,
                     "scope": sc,
@@ -1685,11 +1733,11 @@ def run(args: dict, ctx: dict) -> dict:
     try:
         res = scan(symbol, scope, mode, limit,
                    bool(args.get("case_sensitive")),
-                   bool(args.get("use_variants", True)),
+                   tri(args.get("use_variants"), True),
                    str(args.get("include") or ""),
                    str(args.get("exclude") or ""),
                    bool(args.get("regex")),
-                   bool(args.get("whole_word", True)))
+                   tri(args.get("whole_word"), True))
     except ValueError as e:
         return {"ok": False, "summary": str(e), "content": str(e)}
     except OSError as e:
@@ -1800,11 +1848,11 @@ def search(payload: dict) -> dict:
     try:
         res = scan(sym, scope, str(args.get("mode") or "both"), limit,
                    bool(args.get("case_sensitive")),
-                   bool(args.get("use_variants", True)),
+                   tri(args.get("use_variants"), True),
                    str(args.get("include") or ""),
                    str(args.get("exclude") or ""),
                    bool(args.get("regex")),
-                   bool(args.get("whole_word", True)),
+                   tri(args.get("whole_word"), True),
                    str(args.get("job") or ""))
     except ValueError as e:
         return {"ok": False, "error": str(e)}
@@ -2000,6 +2048,306 @@ def _ws_levels(file_abs: str, cfg, root: str, level: int) -> dict:
     return {"key": "远程根(L3)", "roots": [r], "dirs": 1}
 
 
+def _remote_plat(cfg):
+    """远端平台对象（决定命令怎么拼）。探不出来就退回 POSIX 默认实现。
+
+    `platform_compat.probe_remote` 内部有缓存，不会每次多一次 SSH 往返。
+    它本身可能抛（cfg 不全 / 首探连不上），这里吞掉 —— 搜索不该因为
+    「平台判定失败」整个挂掉，退回 POSIX 拼法至少和改动前一样。
+    """
+    try:
+        p = _plat.probe_remote(cfg)
+        if p is not None:
+            return p
+    except Exception:                 # noqa: BLE001
+        pass
+    try:
+        return _plat.Platform()
+    except Exception:                 # noqa: BLE001
+        return None
+
+
+def _ws_grep_win(cfg, roots, needles, include, exclude, regex, ignore_case,
+                 timeout=120) -> list:
+    """Windows 远端的符号粗筛：`findstr /s /m` 代替 `grep -rlI`。
+
+    为什么必须分叉：远端是 Windows + OpenSSH 时，`ssh_workspace.run_stream`
+    把命令交给 **cmd.exe** 执行，而这里原来拼的是 POSIX 命令 ——
+    `[ -x "$RG" ]`、`2>/dev/null`、单引号路径全都不认（实测 cmd 报
+    「此时不应有 -x」）。失败又被当成「没有候选文件」，界面于是永远显示
+    「没找到定义」，且不报任何错。
+
+    已知限制（都实测过，不要当成新 bug 再查一遍）：
+      · findstr **没有 --exclude-dir**，`out/` 这类巨目录照走，慢；
+        所以在输出侧按 SKIP_DIRS 过滤，至少不把 out 里的文件读回来。
+      · findstr 按 **ANSI 代码页**读文件，搜中文注释会漏；英文标识符正常。
+      · `regex=True` 时用的是 findstr 自己的正则方言（`|`/`()` 可用，
+        `\\b`/`(?i)` 不支持），可能与 Python 侧不一致 —— 命中行返回后还会
+        被 `rx` 复核，所以只会少、不会多。
+    """
+    plat = _remote_plat(cfg)
+    if plat is None:
+        return []
+    pats = [n for n in (needles or []) if n]
+    if not pats:
+        return []
+    exts = sorted(SOURCE_EXT)
+    specs, seen_spec = [], set()
+
+    def _add(spec):
+        if spec not in seen_spec:
+            seen_spec.add(spec)
+            specs.append(spec)
+
+    for r in roots:
+        base = str(r or "").replace("/", "\\").strip("\\")
+        if not base:
+            continue
+        for ext in exts:
+            _add(base + "\\*" + ext)
+    # 用户 include 里带通配符的（`*.c` / `*.h`）直接叠一个文件规格；
+    # 裸目录名（`frameworks`）在这里不做收窄 —— findstr 没有 cwd 相对
+    # 通配那套，塞进去只会得到 `frameworks\*.c` 这种不存在的规格。
+    for raw in str(include or "").split(","):
+        p = raw.strip().replace("/", "\\")
+        if not p or ("*" not in p and "?" not in p):
+            continue
+        for r in roots:
+            base = str(r or "").replace("/", "\\").strip("\\")
+            if base:
+                _add(base + "\\" + p.lstrip("\\"))
+    if not specs:
+        return []
+
+    argv = ["findstr", "/s", "/m"]      # /s 递归、/m 只列文件名
+    if ignore_case:
+        argv.append("/i")
+    argv.append("/r" if regex else "/l")
+    for n in pats:
+        argv.append("/c:" + plat.quote(n))
+    cmd = " ".join(argv + [plat.quote(s) for s in specs]) + " 2>nul"
+
+    try:
+        _rc, stdout, _err = ssh_workspace.run_stream(cfg, cmd, timeout=timeout)
+    except Exception:                 # noqa: BLE001
+        return []
+
+    skip = set(d.lower() for d in SKIP_DIRS)
+    out, seen = [], set()
+    for line in (stdout or "").splitlines():
+        full = line.strip().strip('"').replace("\\", "/")
+        if not re.match(r"^[A-Za-z]:/", full):
+            continue
+        if posixpath.splitext(full)[1].lower() not in SOURCE_EXT:
+            continue
+        if any(part.lower() in skip for part in full.split("/")[:-1]):
+            continue
+        if full not in seen:
+            seen.add(full)
+            out.append(full)
+    return out
+
+
+def _win_findstr_cmd(plat, root, query, inc_dirs, inc_globs,
+                     use_regex, case_sensitive, whole_word) -> str:
+    """Windows 远端的内容搜索命令：`findstr /s /n` 代替 `grep -rn`。
+
+    返回一条完整 cmd 命令行，由调用方交给 `run_stream` 执行。
+    `whole_word` 在这里**不做**：findstr 没有整词开关，交给下游 `rx`
+    对命中行二次过滤（`_ssh_search_text` 本来就会逐行复核）。
+    """
+    # `strip("\\")` 不能写成 `rstrip("\\")`：ssh:// 场景下 root 是 `/D:/work/jv`
+    # （带前导斜杠的统一写法），换成分隔符后成了 `\D:\work\jv` —— 前导反斜杠
+    # 会让 findstr 的文件规格变成非法路径，全部回"找不到文件"（rc=1），
+    # 又被上层当成"没命中"，表现就是永远 0 命中。
+    base = str(root or "").replace("/", "\\").strip("\\") or str(root or "")
+    exts = sorted(SOURCE_EXT)
+    specs, seen_spec = [], set()
+
+    def _add(spec):
+        if spec not in seen_spec:
+            seen_spec.add(spec)
+            specs.append(spec)
+
+    dirs = ([base + "\\" + str(d).replace("/", "\\") for d in inc_dirs]
+            if inc_dirs else [base])
+    # include 里给了 glob（`*.c`）时**只**用这些通配 —— 不能叠加全部 SOURCE_EXT：
+    # 叠加出来是并集，等于「填了 include 却没收窄」，与 POSIX 的 --include 语义不符。
+    files = ([str(g).replace("/", "\\").lstrip("\\") for g in inc_globs]
+             if inc_globs else ["*" + ext for ext in exts])
+    for d in dirs:
+        for f in files:
+            _add(d + "\\" + f)
+    if not specs:
+        _add(base)
+
+    argv = ["findstr", "/s", "/n"]      # /s 递归、/n 带行号
+    if not case_sensitive:
+        argv.append("/i")
+    argv.append("/r" if use_regex else "/l")
+    # findstr 的正则**不支持 `|`**（不是 OR，会被当字面量匹配），多个 /c:
+    # 才是 OR。用户写 `a|b` 时按顶层竖线拆开分别给一个 /c:；拆不了
+    # （含字符类 `[]`）就原样交给 findstr —— 那种会少命中，但不会假命中
+    # （命中行返回后还要过 Python 的 rx 复核）。
+    pats = [query]
+    if use_regex and "|" in query and "[" not in query:
+        pats = [p for p in query.split("|") if p] or [query]
+    for _p in pats:
+        argv.append("/c:" + plat.quote(_p))
+    findstr = " ".join(argv + [plat.quote(s) for s in specs]) + " 2>nul"
+    # 目录不存在时必须让 rc=9 冒上来（走上层「远程目录不存在」那条提示）：
+    # findstr 对不存在的路径只回 rc=1（"找不到文件"），和「没命中」分不开。
+    return "if exist %s (%s) else (exit 9)" % (plat.quote(base), findstr)
+
+
+def _win_rg_cmd(plat, rg, root, query, inc_dirs, inc_globs, ex_dirs, ex_globs,
+                use_regex, case_sensitive, whole_word) -> str:
+    """Windows 远端内容搜索：**优先用远端 ripgrep**（`cfg["rg"]`）。
+
+    rg 的参数在 Windows / POSIX 上完全一致，输出同样是 `path:line:text`
+    （只是路径带盘符），所以命中行的解析可以和 POSIX 那套共用。findstr /
+    PowerShell 只是「远端没装 rg」时的兜底 —— findstr 的正则方言不同 + 按
+    ANSI 代码页读文件（中文搜不到），PowerShell 每次要起进程，都是不得已。
+
+    `--max-count 10` 限制的是**每个文件**的命中行数，不是总数：否则在一个
+    几万行的文件里搜常见词会把输出撑爆（POSIX 那侧是用 `| head` 截的，
+    cmd 没有可用管道，只能从这一步收）。
+    """
+    base = str(root or "").replace("/", "\\").strip("\\") or str(root or "")
+    argv = [plat.quote(rg), "--no-messages", "--color", "never",
+            "--no-ignore", "--hidden",
+            plat.quote("--glob=!**/.git/**"),
+            plat.quote("--glob=!**/.svn/**"),
+            "--line-number", "--no-heading", "--max-columns", "300",
+            "--max-columns-preview", "--max-count", "10"]
+    if not case_sensitive:
+        argv.append("-i")
+    if not use_regex:
+        argv.append("-F")
+    if whole_word:
+        argv.append("-w")
+    for g in (inc_globs or []):
+        argv.append("--glob=" + plat.quote(g))
+    for d in (ex_dirs or []):
+        argv.append("--glob=" + plat.quote("!" + str(d).strip("/") + "/**"))
+    for g in (ex_globs or []):
+        argv.append("--glob=" + plat.quote("!" + g))
+    argv += ["-e", plat.quote(query)]
+    paths = ([base + "\\" + str(d).replace("/", "\\") for d in (inc_dirs or [])]
+             or [base])
+    argv += [plat.quote(p) for p in paths]
+    return " ".join(argv)
+
+
+def _ws_grep_win_rg(cfg, plat, rg, roots, needles, include, exclude, regex,
+                    ignore_case, timeout=120) -> list:
+    """Windows 远端的符号粗筛（rg 版）：`--files-with-matches`。
+
+    和 `_ws_grep_win`（findstr）返回同一种东西 —— 候选文件的绝对路径列表，
+    只是换 rg 遍历：快一个数量级、正则方言一致、UTF-8 不出问题。
+    """
+    base_roots = []
+    for r in roots:
+        b = str(r or "").replace("/", "\\").strip("\\")
+        if b:
+            base_roots.append(b)
+    if not base_roots:
+        return []
+    argv = [plat.quote(rg), "--files-with-matches", "--no-messages",
+            "--color", "never", "--no-ignore", "--hidden",
+            plat.quote("--glob=!**/.git/**"),
+            plat.quote("--glob=!**/.svn/**")]
+    if ignore_case:
+        argv.append("-i")
+    if not regex:
+        argv.append("-F")
+    for g in [q.strip() for q in str(include or "").split(",") if q.strip()]:
+        if "*" in g or "?" in g:
+            argv.append("--glob=" + plat.quote(g))
+    for d in [q.strip().strip("/") for q in str(exclude or "").split(",")
+              if q.strip()]:
+        argv.append("--glob=" + plat.quote("!" + d + "/**"))
+    for n in [x for x in (needles or []) if x]:
+        argv += ["-e", plat.quote(n)]
+    argv += [plat.quote(b) for b in base_roots]
+    cmd = " ".join(argv)
+
+    try:
+        _rc, stdout, _err = ssh_workspace.run_stream(cfg, cmd, timeout=timeout)
+    except Exception:                 # noqa: BLE001
+        return []
+
+    skip = set(d.lower() for d in SKIP_DIRS)
+    out, seen = [], set()
+    for line in (stdout or "").splitlines():
+        full = line.strip().strip('"').replace("\\", "/")
+        if not re.match(r"^[A-Za-z]:/", full):
+            continue
+        if posixpath.splitext(full)[1].lower() not in SOURCE_EXT:
+            continue
+        if any(part.lower() in skip for part in full.split("/")[:-1]):
+            continue
+        if full not in seen:
+            seen.add(full)
+            out.append(full)
+    return out
+
+
+def _ps_quote(s) -> str:
+    """PowerShell 单引号字面量（内部 `'` 写两遍）。"""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _win_ps_cmd(plat, root, query, inc_dirs, inc_globs, ex_dirs, ex_globs,
+                use_regex, case_sensitive) -> str:
+    """非 ASCII 关键词：改走 PowerShell `Select-String`（UTF-8 读文件）。
+
+    为什么要这个分支：findstr 按 **ANSI 代码页** 读文件，UTF-8 的中文注释
+    一条都匹配不上（实测在 jv 搜「冷启动」0 命中，而文件里明明有）。本工程
+    中文注释占大半，不换引擎等于「中文永远搜不到」，而用户分不清这是代码
+    没有还是工具不支持。
+
+    命令用 `-EncodedCommand`（UTF-16LE → base64）传：cmd.exe 那条 SSH 通道
+    的引号转义太脆，base64 里没有任何特殊字符，彻底绕开。
+
+    代价：每次起一个 powershell 进程（~400ms 起步）+ Get-ChildItem 遍历，
+    比 findstr 慢一档 —— 所以只对「查询词含非 ASCII」时才走这里。
+    """
+    import base64
+
+    base = str(root or "").replace("/", "\\").strip("\\") or str(root or "")
+    exts = sorted(SOURCE_EXT)
+    files = ([str(g).replace("/", "\\").lstrip("\\") for g in (inc_globs or [])]
+             or ["*" + e for e in exts])
+    dirs = ([base + "\\" + str(d).replace("/", "\\") for d in (inc_dirs or [])]
+            or [base])
+    opt = []
+    if not use_regex:
+        opt.append("-SimpleMatch")
+    if case_sensitive:
+        opt.append("-CaseSensitive")
+    opt_s = " ".join(opt)
+
+    ps = ["[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+          "$ErrorActionPreference='SilentlyContinue'",
+          "$inc=@(%s)" % ",".join(_ps_quote(f) for f in files),
+          "$exd=@(%s)" % ",".join(_ps_quote(d) for d in (ex_dirs or [])),
+          "$pat=%s" % _ps_quote(query)]
+    for d in dirs:
+        # -Include 只对 -Path 的末段生效，所以要用 `-Path <root>\*`，
+        # 直接 -LiteralPath + -Include 会一个文件都不匹配（PowerShell 老坑）。
+        ps.append(
+            "Get-ChildItem -LiteralPath %s -Recurse -File -Include $inc | "
+            "Where-Object { $p=$_.FullName; $s=$false; "
+            "foreach($e in $exd){if($p -match ('\\\\'+[regex]::Escape($e)+'\\\\')){$s=$true}}; "
+            "-not $s } | Select-String -Pattern $pat %s | "
+            "ForEach-Object { \"$($_.Path):$($_.LineNumber):$($_.Line)\" }"
+            % (_ps_quote(d), opt_s))
+    script = "\n".join(ps)
+    b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return "powershell -NoProfile -NonInteractive -EncodedCommand " + b64
+
+
 def _ws_grep(cfg, roots, needles, include, exclude, regex, ignore_case,
              timeout=120) -> list:
     """远程粗筛：返回**含任一 needle 的候选文件**（服务器上的绝对路径）。
@@ -2017,6 +2365,19 @@ def _ws_grep(cfg, roots, needles, include, exclude, regex, ignore_case,
     """
     if not roots:
         return []
+    if not [n for n in (needles or []) if n]:
+        return []
+    # 远端是 Windows 时，下面那套 grep 开关 + 单引号路径 + `2>/dev/null`
+    # 一条都跑不起来（cmd.exe 报「此时不应有 -x」），失败还被当成"没有候选"，
+    # 于是界面永远显示"没找到定义"。必须换 findstr 那一套。
+    _p = _remote_plat(cfg)
+    if _p is not None and getattr(_p, "is_win", False):
+        _rg = str((cfg or {}).get("rg") or "").strip()
+        if _rg:
+            return _ws_grep_win_rg(cfg, _p, _rg, roots, needles, include,
+                                   exclude, regex, ignore_case, timeout)
+        return _ws_grep_win(cfg, roots, needles, include, exclude, regex,
+                            ignore_case, timeout)
     parts = ["-rlI"]
     if ignore_case:
         parts.append("-i")
@@ -2162,7 +2523,7 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
 
     use_regex = bool(args.get("regex"))
     case_sensitive = bool(args.get("case_sensitive"))
-    whole_word = bool(args.get("whole_word"))
+    whole_word = tri(args.get("whole_word"), False)
     try:
         limit = int(args.get("max_results") or 0)
     except (TypeError, ValueError):
@@ -2191,12 +2552,14 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     # 包含=frameworks 时 0 命中，去掉包含立刻有命中）。要让"只搜某个目录"真正
     # 生效，只能把它当 grep 的**搜索目标** —— grep 支持多个目录，语义正好是"或"。
     inc_dirs = []
+    inc_globs = []          # Windows 分支用：`*.c` 这种直接当文件规格叠上去
     for raw in str(args.get("include") or "").split(","):
         p = raw.strip().replace("\\", "/")
         if not p:
             continue
         if "*" in p or "?" in p:
             parts.append("--include=" + shlex.quote(p))
+            inc_globs.append(p)
         else:
             d = p.strip("/")
             while d.startswith("./"):
@@ -2208,20 +2571,44 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     root_last = posixpath.basename(root.rstrip("/")) if root != "/" else ""
     if root_last:
         inc_dirs = [d for d in inc_dirs if d != root_last]
+    # Windows 分支用：findstr 没有 --exclude-dir / --exclude，只能在输出侧按
+    # 路径过滤（见解析循环）。不收着就等于「排除填了也不生效」。
+    ex_dirs, ex_globs = [], []
     for raw in str(args.get("exclude") or "").split(","):
         p = raw.strip().replace("\\", "/").rstrip("/")
         if not p:
             continue
         if "*" in p or "?" in p:
             parts.append("--exclude=" + shlex.quote(p))
+            ex_globs.append(p)
         else:
             parts.append("--exclude-dir=" + shlex.quote(p))
+            ex_dirs.append(p.strip("/"))
 
     # 不限条数时不要 head：交给用户自己点停止。有限制时放宽 4 倍，
     # 因为命中行在本地还要再过一遍 rx（整词 / 正则差异），按 limit 直接截
     # 会把"看起来命中、实际不满足"的行也算掉。
     head = " | head -n %d" % (limit * 4) if limit is not None else ""
-    if inc_dirs:
+    # 远端是 Windows 时 cmd.exe 不认 grep / 单引号 / 2>/dev/null，也不认
+    # `| head`，整条换成 findstr；条数由下面的 limit 在 Python 侧截。
+    plat = _remote_plat(cfg)
+    win = bool(plat is not None and getattr(plat, "is_win", False))
+    # 远端 ripgrep 的绝对路径（cfg["rg"]）。提到 if 外面是为了下面 note 也能用。
+    _rg = str((cfg or {}).get("rg") or "").strip()
+    if win:
+        # 远端装了 rg 就用它：参数与 POSIX 一致、正则同源、UTF-8 无坑；
+        # findstr / PowerShell 只是没装 rg 时的兜底。
+        if _rg:
+            cmd = _win_rg_cmd(plat, _rg, root, query, inc_dirs, inc_globs,
+                              ex_dirs, ex_globs, use_regex, case_sensitive,
+                              whole_word)
+        elif any(ord(ch) > 127 for ch in query):
+            cmd = _win_ps_cmd(plat, root, query, inc_dirs, inc_globs,
+                              ex_dirs, ex_globs, use_regex, case_sensitive)
+        else:
+            cmd = _win_findstr_cmd(plat, root, query, inc_dirs, inc_globs,
+                                   use_regex, case_sensitive, whole_word)
+    elif inc_dirs:
         # 不存在的目录不能直接丢给 grep：那样 grep 打 rc=2、out 为空，下游既
         # 拿不到命中又不算错误，用户看到的还是"扫了 0 个文件"。所以先 `[ -d ]`
         # 过一遍，落空的目录名从 stderr 报回去，好在 note 里点名。
@@ -2259,16 +2646,64 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     if rc == 9:
         _job_end(job)
         return {"ok": False, "error": "远程目录不存在：%s" % root}
+    # 原来只把 rc == 9 当错误，其余非 0 一律当"没搜到"——而 Windows 远端
+    # 每条命令都非 0（cmd.exe 报「此时不应有 -x」），于是永远 0 命中、不报错，
+    # 用户只看到"没找到"。grep / findstr 都是「1 = 没命中」，2 以上才是出错。
+    if rc not in (0, 1) and not (out or "").strip():
+        _job_end(job)
+        detail = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
+        return {"ok": False,
+                "error": "远端搜索命令执行失败（rc=%d）：%s"
+                         % (rc, " / ".join(detail[:3])[:300] or "无任何输出")}
 
     groups: dict = {}
     hits = 0
     files = 0
     truncated = False
+    # Windows 远端的命中行是 `D:\a\b.c:12:text` —— 路径里的盘符冒号会让
+    # split(":", 2) 把 `D` 当成文件名。必须按「盘符 + 不含冒号的路径」整段匹配
+    # （Windows 文件名里不允许冒号，所以 [^:]* 是安全的）。
+    _win_hit = re.compile(r"^([A-Za-z]:[\\/][^:]*):(\d+):(.*)$")
+    _root_slash = str(root or "").replace("\\", "/").rstrip("/")
+    # rg 分支已经在 --glob 里排掉 .svn/.git；findstr / PowerShell 兜底没有 glob
+    # （PowerShell 有 $exd 但只含用户填的），只能在这儿按 SKIP_DIRS 再滤一次。
+    # 少了这步，`.svn/pristine/` 里的历史副本会把结果淹掉 —— 实测 13 个"文件"
+    # 里 8 个是副本，同一条内容能出现十几遍。
+    _skip_low = set(str(d).lower() for d in SKIP_DIRS)
     for raw in (out or "").splitlines():
-        seg = raw.split(":", 2)
-        if len(seg) < 3:
-            continue
-        rel, no, text = seg
+        if win:
+            m2 = _win_hit.match(raw)
+            if not m2:
+                continue
+            rel, no, text = m2.group(1), m2.group(2), m2.group(3)
+            rel = rel.replace("\\", "/")
+            # findstr 回的是绝对路径，要换算成相对 root（下面拼 remote_abs 用）。
+            # 比之前先把两边的前缀斜杠一起剥掉：ssh:// 的 root 是 `/D:/work/jv`
+            # （带前导斜杠的统一写法），而 findstr 回的是 `D:/work/jv/...`，
+            # 直接 startswith 永远 False → rel 保持绝对路径 → remote_abs 会拼成
+            # `/D:/work/jv/D:/work/jv/...` 这种重复路径。
+            _rc_root = _root_slash.lstrip("/")
+            _rc_rel = rel.lstrip("/")
+            if _rc_root and _rc_rel.lower().startswith(_rc_root.lower() + "/"):
+                rel = _rc_rel[len(_rc_root) + 1:]
+            elif root == "/":
+                rel = rel.lstrip("/")
+            _segs = rel.split("/")
+            if any(s.lower() in _skip_low for s in _segs[:-1]):
+                continue
+            # findstr 没有 --exclude-dir / --exclude，排除项只能在拿到路径之后
+            # 过滤（POSIX 分支是交给 grep 自己跳过的，所以这里只在 win 才做）。
+            if ex_dirs or ex_globs:
+                _segs = rel.split("/")
+                if any(d in _segs[:-1] or d in _segs for d in ex_dirs):
+                    continue
+                if any(fnmatch.fnmatch(_segs[-1], g) for g in ex_globs):
+                    continue
+        else:
+            seg = raw.split(":", 2)
+            if len(seg) < 3:
+                continue
+            rel, no, text = seg
         if rel.startswith("./"):
             rel = rel[2:]
         if not rel:
@@ -2293,6 +2728,9 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
             g["files"][full] = f
             files += 1
         f["hits"].append({"line": line_no, "col": m.start(),
+                          # col 是相对原始行的偏移，text 却 strip 过左空白；
+                          # 前端要高亮得用扣掉缩进后的偏移，两个都留着各取所需
+                          "colText": max(0, m.start() - (len(line) - len(line.lstrip()))),
                           "len": max(1, m.end() - m.start()),
                           "text": line.strip()[:300]})
         hits += 1
@@ -2312,7 +2750,13 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
             "hits": sum(len(f["hits"]) for f in file_list),
         })
 
-    note = "远程搜索：grep 在服务器上执行，只回传命中行"
+    if win and _rg:
+        note = "远程搜索：ripgrep 在服务器上执行，只回传命中行"
+    elif win:
+        note = ("远程搜索：findstr / PowerShell 在服务器上执行（远端没配 rg 时的兜底，"
+                "findstr 按 ANSI 代码页匹配、中文关键词可能漏），只回传命中行")
+    else:
+        note = "远程搜索：grep 在服务器上执行，只回传命中行"
     # 「包含」里的目录名在服务器上一个都没落地时必须说出来 —— 否则「0 个文件」
     # 会被当成"确实没有"，这正是原来不提示时最误导人的地方。
     miss = [ln.split(" ", 1)[1].strip() for ln in (err or "").splitlines()
@@ -2365,7 +2809,7 @@ def search_text_job(payload: dict) -> dict:
     try:
         rx = _make_matcher(query, use_regex,
                            bool(args.get("case_sensitive")),
-                           bool(args.get("whole_word")))
+                           tri(args.get("whole_word"), False))
     except re.error as e:
         return {"ok": False, "error": "正则写错了：%s" % e}
 
@@ -2445,6 +2889,8 @@ def search_text_job(payload: dict) -> dict:
             per_file.append({
                 "line": no,
                 "col": m.start(),
+                # 同 scan：col 相对原始行，text 已 strip，高亮要用这个
+                "colText": max(0, m.start() - (len(line) - len(line.lstrip()))),
                 "len": max(1, m.end() - m.start()),
                 "text": line.strip()[:300],
             })
@@ -2823,7 +3269,8 @@ def sdk(payload: dict) -> dict:
     if not root or not os.path.isdir(root):
         # 远程工作区 / 没选工作区：SDK 是**本机**的东西，拿进程 cwd 找
         # `local.properties` 没意义，但仍要能看/设置状态，所以退回 cwd。
-        root = os.getcwd() if not str(scope).startswith("ssh://") else ""
+        root = "" if str(scope).startswith("ssh://") else (
+            wspath.base_of(args, None) or os.getcwd())
 
     _sdk.ensure_fs(ai_dir, root)
 
@@ -3028,7 +3475,12 @@ def _member_via_receiver(path, lines, line_text, col, word, scope, graph, ai_dir
                 f, word, None, limit, _search.name_variants(word))
             if hits:
                 fl = _search.file_lines(f)
-                return [_mk_def_item(f, h["line"], h["col"], h["text"], word, scope, fl)
+                return [_mk_def_item(f, h["line"], h["col"],
+                                     # text 必须和 col 同口径：col 相对原始行，
+                                     # 传 strip 过的行会让高亮左移缩进那么多格
+                                     (fl[h["line"] - 1]
+                                      if 0 <= h["line"] - 1 < len(fl) else h["text"]),
+                                     word, scope, fl)
                         for h in hits[:limit]]
     return None
 
@@ -3323,8 +3775,7 @@ def _files_by_fqn(scope: str, pkg: str, simple: str, limit: int = 6) -> list:
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, cwd=scope,
-                                creationflags=(subprocess.CREATE_NO_WINDOW
-                                               if os.name == "nt" else 0))
+                                creationflags=(_plat.no_window()))
     except OSError:
         return []
     out = []
@@ -3749,7 +4200,7 @@ def at_cursor(payload: dict) -> dict:
     # 点击时后台正在扫）或全落空时，退化成按路径猜的 _near_roots。
     # 查引用不走这条路：引用天生散落在整个工程里，局部结果没有意义。
     cs = bool(args.get("case_sensitive"))
-    uv = bool(args.get("use_variants", True))
+    uv = tri(args.get("use_variants"), True)
     near_where = ""
     res = None
     #: 接收者类型推不出来（A2 的触发条件）—— 此时名字级命中的那条只是候选之一

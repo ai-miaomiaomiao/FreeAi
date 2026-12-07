@@ -10,6 +10,7 @@ import hashlib
 import html
 import json
 import os
+import platform
 import posixpath
 import queue
 import re
@@ -690,6 +691,73 @@ def _post_with_retry(cfg: dict, body: dict, should_stop=None,
     raise last if last is not None else RuntimeError("上游调用失败")
 
 
+# ---------------------------------------------------------------------------
+# 前缀指纹（隐式前缀缓存的诊断手段）
+# ---------------------------------------------------------------------------
+#: 前缀缓存由上游**自动**做，客户端指定不了断点：Anthropic 那套
+#: `{"cache_control": {"type": "ephemeral"}}` 在 compatible-mode 上实测被
+#: 整个忽略 —— 同一段 1354 token 的前缀，带标记与不带标记连发两次，
+#: `cached_tokens` 都是 1280，且响应里从不出现 `cache_creation_input_tokens`。
+#: （换成只认显式断点的上游时才需要把标记加回来。）
+#:
+#: 于是客户端能做的只剩两件：让前缀别变（工具表 / system 拼装顺序）、
+#: 以及查它变没变 —— 就是下面这个指纹。
+
+#: 上一次请求的 (tools 指纹, system 指纹, system 字符数)。只用来判断前缀变没变。
+_LAST_PREFIX = None
+
+
+def _prefix_of(body: dict):
+    """(tools 指纹, system 指纹, system 字符数)。
+
+    前缀缓存只认「从第一个 token 起逐字节相同」：tools 数组和 system 消息是排在
+    最前的两块，这两块任何一个变了，后面几万 token 的历史就整段按原价重算 ——
+    历史中段的改动反而只影响改动点之后。日志里只留 8 位 sha1，目的是比对前后
+    是否一致，不是存内容。
+    """
+    tools = body.get("tools") or []
+    names = ",".join(str(((t or {}).get("function") or {}).get("name") or "")
+                     for t in tools)
+    msgs = body.get("messages") or []
+    sys_text = ""
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        if not isinstance(c, str):
+            c = json.dumps(c, ensure_ascii=False, sort_keys=True)
+        sys_text = c or ""
+    return (hashlib.sha1(names.encode("utf-8")).hexdigest()[:8],
+            hashlib.sha1(sys_text.encode("utf-8")).hexdigest()[:8],
+            len(sys_text))
+
+
+
+
+
+def _log_prefix_fingerprint(body: dict) -> None:
+    """发请求前比对一次 (tools, system) 指纹，变了就在日志里点出来。
+
+    只读不改：`messages[0]["content"]` 全链路都当字符串用（`web_agent` 的微信
+    分支还在它后面拼 `+ "\\n\\n" + extra`），碰它等于给自己埋 TypeError。
+
+    为什么非记不可：上游不说「前缀从第几位开始不同」，命中率掉了只能靠这条
+    日志分辨是工具表换了、system 变了，还是模型侧的事。隐式缓存按**整个请求
+    前缀**自动命中，前缀一变，后面几十万 token 就全部按原价重算。
+    """
+    global _LAST_PREFIX
+    fp = _prefix_of(body)
+    if fp == _LAST_PREFIX:
+        return
+    if _LAST_PREFIX is None:
+        print("[cache] 前缀基线 tools=%s system=%s(%d 字符)"
+              % (fp[0], fp[1], fp[2]), flush=True)
+    else:
+        print("[cache] 前缀变了 tools %s→%s  system %s→%s(%d 字符)"
+              " → 之前的缓存全部作废"
+              % (_LAST_PREFIX[0], fp[0], _LAST_PREFIX[1], fp[1], fp[2]),
+              flush=True)
+    _LAST_PREFIX = fp
+
+
 def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None,
                  no_brake: bool = False):
     """一次上游调用。
@@ -757,6 +825,10 @@ def _stream_once(messages: list, cfg: dict, tools=None, should_stop=None,
              and "tool_calls" in m and "reasoning_content" not in m else m)
             for m in body["messages"]
         ]
+
+    # 所有对 messages / tools 的改动都在上面做完了，这里是全流程唯一一次
+    # 「发出去长什么样」的快照。
+    _log_prefix_fingerprint(body)
 
     resp = _post_with_retry(cfg, body, should_stop, no_brake=no_brake)
 
@@ -894,14 +966,28 @@ def _normalize_usage(raw) -> dict:
     ptd = raw.get("prompt_tokens_details") or {}
     ctd = raw.get("completion_tokens_details") or {}
     try:
+        prompt_tokens = int(raw.get("prompt_tokens") or 0)
+        cache_hit = int(raw.get("prompt_cache_hit_tokens")
+                        or ptd.get("cached_tokens") or 0)
+        # 部分上游把「新建缓存」的 token 单列在 cache_creation_input_tokens：
+        # 它既不是命中也不是 miss，按 1.25 倍计费。不认这个字段的话，那部分
+        # 会全部落进 miss，界面命中率凭空变差 —— 看着像缓存坏了，其实在命中。
+        cache_write = int(raw.get("prompt_cache_write_tokens")
+                          or ptd.get("cache_creation_input_tokens") or 0)
+        # 缺 prompt_cache_miss_tokens 时必须用差值兜底，**不能只在有命中的时候
+        # 才兜**：一次都没命中的请求（hit=0、write=0）会算出 miss=0，于是总账
+        # 里 hit 和 miss 都不加，命中率恒等于 100%，账单上却全是「未命中」——
+        # 界面与账单对不上就是这么来的。
+        cache_miss = int(raw.get("prompt_cache_miss_tokens") or 0)
+        if not cache_miss:
+            cache_miss = max(prompt_tokens - cache_hit - cache_write, 0)
         return {
-            "prompt_tokens": int(raw.get("prompt_tokens") or 0),
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": int(raw.get("completion_tokens") or 0),
             "total_tokens": int(raw.get("total_tokens") or 0),
-            "cache_hit": int(raw.get("prompt_cache_hit_tokens")
-                             or ptd.get("cached_tokens") or 0),
-            "cache_miss": int(raw.get("prompt_cache_miss_tokens") or 0),
-            "cache_write": int(raw.get("prompt_cache_write_tokens") or 0),
+            "cache_hit": cache_hit,
+            "cache_miss": cache_miss,
+            "cache_write": cache_write,
             "reasoning_tokens": int(raw.get("completion_thinking_tokens")
                                     or ctd.get("reasoning_tokens") or 0),
             "credit": float(raw.get("credit") or 0),
@@ -1153,8 +1239,34 @@ _PASSTHROUGH_ARGS = {"run_command": {"_confirmed", "timeout"}}
 _BOOL_WORDS = {"true": True, "false": False}
 
 
+#: 字面转义还原的门槛：`\n` 出现这么多才算"模型在用它代换行"。
+#: 单个 `\n` 可能只是正文里正常提一句，还原了反而错。
+_LITERAL_NL_MIN = 2
+
+
+def _unescape_literal(value: str) -> str:
+    """把模型写在 XML 参数里的字面 `\\n` 还原成真换行。
+
+    为什么需要：模型有时把整段结论压成一行，用 `\\n` 两个字面代表换行
+    （`…结论\\n\\n1. 改了…`）。XML 是非转义文本，后端原样保留，到前端
+    mdToHtml 按真换行切行 —— 切不出来，整篇缩成一个段落，`###`、`1.`
+    全部退化成普通文字（用户看到的"显示很乱"就是这个）。
+
+    保守条件：**一个真换行都没有**、且 `\\n` 字面 ≥ `_LITERAL_NL_MIN` 个才还原。
+    正常多行内容必然带真换行，走不进来；只提一句 `\\n` 的也走不进来。
+
+    只处理 `\\n`：`\\t` 同样少见且会误伤代码片段里的字面；`\\"` 更常见于
+    `old_str` 这类要精确匹配的代码内容，还原反而把匹配目标改掉。
+    """
+    if "\n" in value or "\\n" not in value:
+        return value
+    if value.count("\\n") < _LITERAL_NL_MIN:
+        return value
+    return value.replace("\\n", "\n")
+
+
 def _xml_scalar(value):
-    """XML 里解析出来的参数全是字符串，顺手把 true / false 还原成布尔。
+    """XML 里解析出来的参数全是字符串，还原字面转义、把 true / false 变布尔。
 
     原生 tool_calls 走的是 JSON，类型本来就是对的；但正文格式里
     `<recursive>false</recursive>` 取到的是字符串 `"false"`，而执行器写的是
@@ -1162,6 +1274,7 @@ def _xml_scalar(value):
     （以前这个键根本到不了执行器，所以问题被"参数全丢"盖住了。）
     """
     if isinstance(value, str):
+        value = _unescape_literal(value)
         word = value.strip().lower()
         if word in _BOOL_WORDS:
             return _BOOL_WORDS[word]
@@ -1338,6 +1451,11 @@ def strip_text_tool_calls(text: str, known=None) -> str:
     low = text.lower()
     if ("DSML" not in text and "<invoke" not in low and "<tool" not in low
             and "<parameters" not in low and "<result" not in low
+            # 这类残片里只剩闭合标签（</result> / </arguments>），开标签早被上面
+            # 的块正则吃掉 —— 快判漏掉它们就直接原样返回，后面改多少都白改。
+            and "</result" not in low and "</arguments" not in low
+            and "<conclusion" not in low and "<next" not in low
+            and "<memory" not in low
             and not _has_tool_tag(low, known)):
         return text.strip()
     norm = _normalize_markup(text)
@@ -1369,6 +1487,28 @@ def strip_text_tool_calls(text: str, known=None) -> str:
         recognized = True
     norm = stripped
 
+    # 模型有时把工具参数也写成 XML（`<conclusion>…</conclusion><next></next>`），
+    # 上面的块正则只吃最外层，里层这些标签会一路漏到正文里 —— 用户看到的就是
+    # 「一段正常结论 + 一串 </arguments> </result>」。只在「确实识别出过调用块」
+    # 时才剥，正文里讲解这套语法的照旧不动。
+    if re.search(r"</arguments?>|</result\s*>", norm, re.I):
+        # 判定用「有没有调用闭合标签」，而不是 recognized：这类残片往往一个完整
+        # 块都没匹配上（参数值里带了 </result>，非贪婪在它那里就收尾了），
+        # recognized 反而是 False，靠它整段会漏过去。
+        # 代价是正文里若真写出 </result> 字面，这个标签会被剥掉 —— 只剥壳不删字，
+        # 比让它漏进气泡可接受。
+        recognized = True
+        head = norm.lstrip()
+        if head.startswith("<"):
+            # 整段以标签开头 = 前面一个字正文都没有，全是调用残渣（参数值也在里面）。
+            # 只剥壳的话会剩下「共 22 条 60」这种孤立碎片，照样是噪音。
+            norm = ""
+        else:
+            # 前面有正文：只剥壳、留字，正文照常显示。
+            norm = re.sub(
+                r"</?(?:result|arguments?|conclusion|next|memory|memory_weight)\s*>",
+                "", norm, flags=re.I)
+
     # 最后一道闸：剥完还残留标记，说明结构没被完整识别（模型自创了写法）。
     # 这时**不能**把残留原样返回 —— 上游会把它当正文回填进气泡，
     # 用户看到的就是「AI 说了句话 + 一大段 XML」，而且它还会被下一轮当成
@@ -1389,7 +1529,12 @@ def _residual_markup_text(text: str) -> bool:
     return bool(re.search(
         r"<\|*\s*DSML|<invokes?\b|<parameters?\b|<tool[_-]?\w+\b|</tool"
         # <result> 必须紧跟 <name> 才算 —— 正文里单独提一句 <result> 不该被砍
-        r"|<result\b[^>]*>\s*<name\b",
+        r"|<result\b[^>]*>\s*<name\b"
+        # 模型把工具参数也写成 XML 标签时（<conclusion>…</conclusion><next></next>
+        # <memory>…</memory><memory_weight>60</memory_weight>），块正则只剥最外层，
+        # 里层这些会漏到正文里。按「工具参数名」认 —— 正常正文不会把它们当标签用。
+        r"|</arguments?>|</result>|<conclusion\s*>|<next\s*>|<memory\s*>"
+        r"|<memory_weight\s*>",
         text, re.I))
 
 
@@ -1467,18 +1612,20 @@ def _looks_cut(raw: str, err: Exception) -> bool:
     """参数是「被长度截断」的，还是「本来就写坏了」。
 
     为什么需要：网关不一定老实给 finish_reason=length（有的直接给 stop），
-    这时只能看 JSON 解错的位置 —— `Unterminated string starting at ...`
-    且出错点在字符串末尾，说明最后那个字符串还没收尾就被切了。真正的
-    格式错误（少了逗号、括号不配对）出错位置通常在中间。
+    这时只能看 JSON 解错的形态 —— 报「字符串没有收尾」说明最后那个字符串
+    写到一半就断了；真正的格式错误（少逗号、括号不配对）不会报这个。
     判成截断时不要回「参数不是合法 JSON」：模型会以为自己手滑，原样重试。
+
+    不能拿 err.pos 和文本长度比：CPython 对这种错是
+    `raise JSONDecodeError("Unterminated string starting at", s, begin)`，
+    pos 是**字符串起点**（长参数里往往只有几十），永远追不上文本末尾，
+    判据会恒为 False，截断被当成"写坏了"报出去，模型原样重试。
+    漏转义（正文里的英文双引号）也会落到这里的同一句话，而它的正确动作
+    和截断一致：把长内容挪进文件、参数里只留路径 —— 所以两种都按截断报。
     """
     if not isinstance(err, json.JSONDecodeError):
         return False
-    text = str(raw or "")
-    if "Unterminated string" not in str(err.msg or ""):
-        return False
-    # 允许尾部有几个被截断的空白
-    return err.pos >= max(0, len(text.rstrip()) - 1)
+    return "Unterminated string" in str(err.msg or "")
 
 
 def _brief_args(args) -> str:
@@ -1514,6 +1661,32 @@ def _brief_result(result) -> str:
     if len(text) > _TRACE_RESULT_CHARS:
         text = text[:_TRACE_RESULT_CHARS] + "…"
     return text if result.get("ok", True) else ("失败：" + text)
+
+
+#: 失败时发给 UI 的报错正文上限（字符）。摘要只有一行、还截到 _TRACE_RESULT_CHARS，
+#: 看不出究竟哪一步炸的；失败卡片显示这一份，够看清原因，又不至于把几十 KB 的
+#: 日志塞进每一帧 SSE。
+_DETAIL_CHARS = 800
+
+
+def _result_detail(result) -> str:
+    """失败时给 UI 的详细报错（成功返回空串）。
+
+    只读 content：summary 是「退出码 1（远程 …）」这种一句话，真正的中文报错
+    （「系统找不到指定的路径」、「Read-only file system」）全在 content 里，
+    而 content 以前根本不往 SSE 里发 —— 卡片上就只剩一句莫名其妙的状态码。
+    """
+    if not isinstance(result, dict) or result.get("ok", True):
+        return ""
+    text = str(result.get("content") or result.get("text") or "")
+    lines = text.replace("\r", "").split("\n")
+    # 去掉开头的 `$ 命令`：命令卡片上已经有了，占地方还挤掉真正的报错
+    while lines and (not lines[0].strip() or lines[0].startswith("$ ")):
+        lines.pop(0)
+    body = "\n".join(ln.rstrip() for ln in lines).strip()
+    if len(body) > _DETAIL_CHARS:
+        body = body[:_DETAIL_CHARS] + "…"
+    return body
 
 
 #: 写入 / 修改类工具 —— 忘了它就是重复劳动，甚至重复改坏。
@@ -2534,7 +2707,7 @@ def _render_card(summary, tools, files, vcs=None, audit=None,
 #:
 #: 这份名单现在还管两件事：① `_exec_with_timeout` 只给它们套超时；
 #: ② `_task_resources` 认它们是纯读。名单里没有的**不会**自动并行 ——
-#: 命令类（`run_command` / `run_read`）单独走 `_SHELL_TOOLS` 那一档按 cwd 判，
+#: 命令类（`run_command`）单独走 `_SHELL_TOOLS` 那一档按 cwd 判，
 #: 其余一律当独占。
 #:
 #: 只读工具里还有一类是**按目录整树读**的（见 `_DIR_READ_TOOLS`）：它们的读集
@@ -2544,9 +2717,13 @@ def _render_card(summary, tools, files, vcs=None, audit=None,
 #: 这里漏一个的后果是「少并发、不变错」，所以宁可列全 —— 之前只列了 4 个，
 #: find_files / diff_text / image / list_dir 之外的只读工具全被挤到串行；
 #: 一次查 5 个文件就要等 5 个来回。
+#:
+#: 只读工具名。注意 `todo` **不在**里面：它有 set/add/update/clear 四个写
+#: action，进这份名单就能和同轮别的调用并发跑，两个 update 的「读—改—写」
+#: 会互相覆盖（后写的把前一条的勾抹掉）。
 READ_ONLY_TOOLS = (
     "list_dir", "read_file", "search_text", "locate_symbol",
-    "find_files", "diff_text", "image", "todo",
+    "find_files", "diff_text", "image",
 )
 
 #: 只读工具里**按目录整树读**的那几个：它们的 `path` 是目录，读集要覆盖整棵
@@ -2636,9 +2813,8 @@ def _overlap(x, y) -> bool:
 
 #: 命令类工具：它们不针对某个文件，针对**一个目录**（cwd）。并发规则用 cwd
 #: 当「写集」—— 同 cwd 串行、不同 cwd 并行，直接复用 `_res_conflict`，
-#: 不引入新概念。`run_read` 是 `run_command` 的壳（见 agent_actions 的
-#: `_t_run_read`），里子完全一样，两者必须一视同仁。
-_SHELL_TOOLS = ("run_command", "run_read")
+#: 不引入新概念。
+_SHELL_TOOLS = ("run_command",)
 
 
 def _shell_resources(args, mode: str = "", cwd: str = ""):
@@ -2680,14 +2856,14 @@ def _task_resources(name: str, args, mode: str = "", cwd: str = ""):
 
     四个档位：
       · 写工具（`edit_file` / `write_file`）→ 写集合 = 它的 path；
-      · 只读工具 → 读集合 = 它的 path（`todo` 之类没有路径，空集）。其中
+      · 只读工具 → 读集合 = 它的 path（没给 path 就是空集）。其中
         `_DIR_READ_TOOLS` 里那几个（`list_dir` / `search_text` / `find_files` /
         `locate_symbol`）的 path 是**目录**，读集按整棵子树算，所以会和「写它
         子文件」判成冲突；
-      · 命令类（`run_command` / `run_read`）→ 写集合 = 它的 cwd **当目录根**，
+      · 命令类（`run_command`）→ 写集合 = 它的 cwd **当目录根**，
         规则见 `_shell_resources`（同 cwd 串行 / 跨 cwd 并行 / 需确认或远程独占）；
-      · **其余一律独占** —— `adb` / `win` / `svn` / 插件 / MCP 各有各的全局
-        状态或外部设备、`ask_user` / `handoff` / `finish_stage` 直接往 SSE
+      · **其余一律独占** —— `device` / `svn` / 插件 / MCP 各有各的全局
+        状态或外部设备、`ask_user` / `finish_stage` 直接往 SSE
         写事件（同一条 wfile 并发写会撕成半截 JSON，见 agent_actions.py:4310、
         4737）。名单外的工具宁可串行，也不猜它安全。
     """
@@ -2777,7 +2953,7 @@ TOOL_RESULT_LIMITS = {
     # 时间线的长度控制不在本表：它经 handoff 收尾时由 _capture_digest 压到 1500 字
 }
 
-#: 没列到的工具（adb / gradle / svn 这类输出不可预测的）用这个
+#: 没列到的工具（device / gradle / svn 这类输出不可预测的）用这个
 DEFAULT_TOOL_RESULT_LIMIT = 12000
 
 
@@ -2858,6 +3034,46 @@ def _blocked_result(name: str, brief: str) -> dict:
     }
 
 
+def _block_batch_handoff_with_images(plan: list) -> int:
+    """拦掉「同一批里既调了 image 又调了 finish_stage」的那个交棒项。
+
+    为什么必须拦：「3.5 图片」要等这批工具**全部回填完**，才把图 append 成
+    一条多模态 user 消息，图是随**下一次**请求发出去的。而「4. 交棒即退出」
+    一旦判定已交棒就直接 return，不再发请求 —— 图只进了 working，从没进过
+    任何一次 requests；下一阶段 working 重建，图彻底丢，全程零报错零提示
+    （实测就是模型之后一直说「看不到图」，而网关和 base64 都是好的）。
+
+    只拦「同批同时出现」：先看图、下一批再交棒，照常放行。
+
+    plan 是待执行的调用清单（每项含 call/kind/key/result）；
+    返回被拦下的条数，0 表示本批没有这个形状。
+    """
+    if not any((p.get("call") or {}).get("name") == "image" for p in plan):
+        return 0
+    n = 0
+    for p in plan:
+        if (p.get("call") or {}).get("name") != "finish_stage":
+            continue
+        if p.get("kind") != "run":
+            continue        # 参数本来就坏的，保留它自己的报错
+        p["result"] = {
+            "ok": False,
+            "summary": "这一批里有 image，图还没发出去，现在交棒会把它丢掉",
+            "content": (
+                "这次 `finish_stage` **被拦下、没有执行**。同一批里还调了 `image`："
+                "图要等这批工具全部回填完，随**下一次**请求才发给模型；"
+                "交棒会让本轮立刻收尾、不再发请求，图于是谁也看不到，"
+                "下一阶段上下文重建时它已经没了 —— 而且全程不会有任何报错。\n"
+                "这一批先只看图，下一批再交棒（conclusion 原样再写一遍即可）。"),
+        }
+        # kind 改成 blocked 让它不执行；key 置空是因为这是流程约束不是调用失败，
+        # 计入 MAX_SAME_FAILURE 会把模型第二次交棒永久拦死。
+        p["kind"] = "blocked"
+        p["key"] = None
+        n += 1
+    return n
+
+
 def _norm_tool_result(name: str, result) -> dict:
     """把工具返回值归一化成 {ok, summary, content}。
 
@@ -2911,8 +3127,12 @@ def _tool_timeout(cfg) -> float:
 
 
 def _exec_with_timeout(executor, name: str, args: dict, on_error=None,
-                       cfg=None) -> dict:
+                       cfg=None, stop_when=None) -> dict:
     """执行一个只读工具，并**保证在有限时间内返回结果**。
+
+    `stop_when` 是取消通道：非 None 时，等待中每 0.1 秒问一次，返回真就
+    立刻放弃等待。没有它，用户点了停止也得等满 TOOL_TIMEOUT —— 卡在慢盘 /
+    半死 SSH 上的只读工具就是这么「点了没反应」的。
 
     为什么要在 `_safe_exec` 之上再加这一层：`_safe_exec` 只能兜「抛异常」，
     兜不住「挂住」—— 工具卡在慢盘、烂软链、半死的 SSH 连接上时线程永远
@@ -2946,7 +3166,35 @@ def _exec_with_timeout(executor, name: str, args: dict, on_error=None,
 
     threading.Thread(target=_run, daemon=True, name=f"tool-{name}").start()
 
-    if done.wait(limit):
+    if stop_when is None:
+        # 没有取消通道：一次 wait 到底（原快路径，零额外唤醒）
+        done.wait(limit)
+    else:
+        # 有取消通道：切成 0.1 秒一片地等，每片之后问一次该不该停。
+        # 0.1 秒和 core.py 里 run_command 的空转节奏一致 —— 那已经是
+        # 「点了停止多久有反应」的既有口径，别在这里另立一个数。
+        deadline = time.monotonic() + limit
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if done.wait(min(0.1, left)):
+                break
+            try:
+                stop = bool(stop_when())
+            except Exception:
+                stop = False      # 回调自己崩了不算「用户点了停止」
+            if stop:
+                # 后台那条线程杀不掉（阻塞在系统调用里），它跑完把结果
+                # 写进 box 就丢了。这层意思必须说给模型听，否则它会把
+                # 「没查成」当成「换个写法再查一遍」又原地卡一次。
+                return {"ok": False, "summary": "已停止等待",
+                        "content": (f"用户点了停止，`{name}` 没等它跑完就"
+                                    "放弃了。后台那次调用还在跑，结果会被"
+                                    "丢弃。**不要原样重试**，等用户下一步"
+                                    "指示。")}
+
+    if done.is_set():
         return box.get("result") or {
             "ok": False, "summary": "工具没有返回结果",
             "content": f"`{name}` 执行完毕，但没有返回任何结果。"}
@@ -3231,7 +3479,7 @@ def _deliver(flow, content, stats, changed_files, cwd, trace_items,
     body = _strip_dsml_artifacts(str(content or "").strip())
     used = list(stats.get("tools_used") or [])
 
-    # 多步流程（debug 的 repro → loop → deliver）每一阶段各起一次 stream_agent，
+    # 多步流程（永久模式的 scan → loop → deliver）每一阶段各起一次 stream_agent，
     # 卡片却只由**最后一步**画。最后一步通常只调一次 finish_stage 就交棒，
     # 于是卡片写「工具调用 1 次 · finish_stage × 1」，前面几步真跑的上百次全被
     # 抹掉 —— 而界面底部的统计行是各阶段累加的（117 次），两个数字当面对不上。
@@ -3352,6 +3600,10 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
 
     cancel  —— threading.Event；置位后**每一步开始前**检查并退出。
               不要在工具执行中途硬杀：那会把文件写一半。
+              **传 None 等于关掉步间检查**：调用方又不给 ctx["should_cancel"]
+              的话，这一轮就只剩工具自己内部看停止位 —— 一个卡住的工具能把
+              「停止」拖到它自己超时。非流式那条（web_agent._chat_inner）
+              以前正是这样，所以才补了看门狗。
     on_error —— 回调 (消息, 类别)，给上层写日志用；异常不该只有前端看到。
     seed_files —— 这次调用开始前、**同一次用户提问里前面的步骤**已经写过的文件。
               多步流程的最后一步是「交付」：它自己不写文件，卡片上的
@@ -3458,13 +3710,13 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
     failures: dict = {}       # 调用指纹 -> 失败次数
     #: 本步要发出去的图是不是「模型还没看过」。靠它决定这一轮允不允许沉淀
     #: 图片：没看过的图一张都不能动，否则「还没看就被换掉」等于这次白跑。
-    #: 发出去之后立刻清掉，下一轮就能沉淀了。
+    #: 发出去之后立刻清掉，之后交给 `KEEP_IMAGE_TURNS` 决定还留几轮。
     #:
     #: 起点**必须探测**而不能写死 False：用户粘贴的截图 / 微信图片是
     #: build_payload 直接拼在最后一条 user 消息上的（见它里面的 images 分支），
-    #: 这条路不经过工具回填，原先没有任何地方置这个标志 —— 于是
-    #: KEEP_IMAGE_TURNS=0 会在第一次发请求之前就把那张图沉淀成「[截图]」，
-    #: 模型一次都没看到，全程不报错（静默降级），问它就答「我没收到图」。
+    #: 这条路不经过工具回填，原先没有任何地方置这个标志 —— 于是沉淀规则会在
+    #: 第一次发请求之前就把那张图换成「[截图]」，模型一次都没看到，全程不报错
+    #: （静默降级），问它就答「我没收到图」。
     #: 工具取回的图仍然由回填处置位（见「3.5 图片」），这里覆盖粘贴这条路。
     fresh_images = _pending_images(working)
 
@@ -3675,7 +3927,8 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
             return
         known_names = _names_of(_cur_tools)
 
-        # 发请求前给上下文称重：旧图全换占位、逼近上限时折叠旧的长结果。
+        # 发请求前给上下文称重：旧图全换占位、每步都折叠旧的长结果
+        # （折掉的原文落到 `<cwd>/.ai/toolout`，模型要细节自己 read_file 取）。
         # 必须在这里做 —— 一旦发出去，上游对超长请求只会回一句
         # `400 prompt is too long`，这一轮就白烧了（用户看到的是「已中断」）。
         #
@@ -3686,7 +3939,8 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         # 另外 _settle_images 自己还会放行「最后一条 assistant 之后的图」，
         # 那道兜底覆盖 failover 重试（同一个 working 再发一次，不该丢图）。
         _budget = _context_budget(
-            working, cfg, keep_turns=1 if fresh_images else KEEP_IMAGE_TURNS)
+            working, cfg, keep_turns=1 if fresh_images else KEEP_IMAGE_TURNS,
+            dump_dir=os.path.join(cwd, ".ai", "toolout") if cwd else "")
         fresh_images = False
         if _budget["saved_image_chars"]:
             stats["image_saved_chars"] = (stats.get("image_saved_chars") or 0) \
@@ -3932,12 +4186,12 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                         "不要再回「要我去查吗」这类问句。"
                         "如果是你缺信息（路径 / 日志 / 配置 / 版本号 / 设备状态），"
                         "先去自己找：search_text 搜工程、list_dir 看目录、"
-                        "adb / run_command 查状态、读 .ai 里的历史 —— "
+                        "device / run_command 查状态、读 .ai 里的历史 —— "
                         "**能查到的一律自己查，查不到再问**。"
                         "**这类问题不需要问用户**：该不该改、先改哪块、"
                         "要不要继续，都是你的技术判断，自己定下来直接做，"
                         "做完说明你选了什么、依据是什么。"
-                        # 没有 ask_user 的模式（debug 这类「自己反复试」的）不能
+                        # 没有 ask_user 的模式（永久模式这类「自己反复试」的）不能
                         # 引导它去弹卡：工具表里根本没这个工具，模型照着做只会调出
                         # 「未知工具」再白丢一轮。改成要求它自己补齐。
                         + ("只有目标有歧义、取舍影响使用、或不可逆操作才问 —— "
@@ -4109,8 +4363,15 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                                           f"（{_model} / {_lim} tokens）：{e}"),
                               "content": hint + "原始内容：" + raw_args[:300]}
                 else:
+                    # 走到这里只剩「结构坏了」：漏转义、少逗号、括号不配对。
+                    # 直接给动作，别只说"不合法" —— 模型收到后者只会原样再发一遍。
                     result = {"ok": False, "summary": f"参数解析失败：{e}",
-                              "content": f"参数不是合法 JSON，原始内容：{raw_args[:300]}"}
+                              "content": ("参数不是合法 JSON。按顺序自查："
+                                          "① 正文里的英文双引号要写成 \\\" 或改用中文引号；"
+                                          "② Windows 路径的反斜杠要写成 \\\\ 或直接换 /；"
+                                          "③ 参数太长被切断 —— 大段正文先写进文件，参数里只留路径，"
+                                          "finish_stage 的 conclusion 压到 400 字以内。"
+                                          "原始内容：" + raw_args[:300])}
                 plan.append({
                     "call": c, "kind": "bad_args", "key": None, "dup": False,
                     "brief": _one_line(raw_args)[:60],
@@ -4131,11 +4392,15 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 plan.append({"call": c, "kind": "run", "key": key, "dup": dup,
                              "brief": brief, "args": args})
 
+        # ---- 1.5 同批交棒会吞图：image 与 finish_stage 不能在同一批 ----
+        # 判据和说明都在 `_block_batch_handoff_with_images` 里。
+        _block_batch_handoff_with_images(plan)
+
         # ---- 2. 执行：按文件资源分组，组间串行、组内并行 ----
         #
         # 并发判据从「整批全只读」放宽到「同一个文件不被同时写」：
         # 写 A + 读 B 可以同跑，写 A + 写 B 也行（不同文件），但写 A + 写 A、
-        # 写 A + 读 A 必须分到两组。命令类（run_command / run_read）按 cwd 判：
+        # 写 A + 读 A 必须分到两组。命令类（run_command）按 cwd 判：
         # 同 cwd 串行、跨 cwd 并行，真会弹确认卡或走远程时才退回独占（见
         # `_shell_resources`）。其余独占类工具（adb / win / svn / 插件 / MCP /
         # ask_user / handoff / finish_stage …）自己一组 —— 它们要么有全局
@@ -4167,14 +4432,15 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
             if len(go) == 1:    # 单任务不值得起线程池
                 p = go[0]
                 p["result"] = _exec_with_timeout(executor, p["call"]["name"],
-                                                 p["args"], report, cfg)
+                                                 p["args"], report, cfg,
+                                                 stop_when=stopped)
                 continue
             with ThreadPoolExecutor(max_workers=min(_BATCH_WORKERS, len(go))) as pool:
                 # 一律走 _exec_with_timeout：只读工具自带超时兜底（见那里
                 # 的注释），写工具它内部直接透传给 _safe_exec 不套超时。
                 futures = [pool.submit(_exec_with_timeout, executor,
                                        p["call"]["name"], p["args"], report,
-                                       cfg)
+                                       cfg, stop_when=stopped)
                            for p in go]
                 for p, fut in zip(go, futures):
                     # fut.result() 自己也会抛：Future 被取消、或者线程里
@@ -4208,6 +4474,13 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
             # 就看得见事实，不会靠"我觉得写完了"往下推。
             # （完整的 vcs 扫描不每步做：svn status 0.04~6 秒，太贵，见交卷那关）
             tool_text = _clip_tool_content(c["name"], result)
+            # 待办进度贴在**裁剪之后**的最末尾：这是模型每干完一件事都会
+            # 扫一眼的位置。贴在结果正文里的话，read_file / search_text 那种
+            # 常态超上限的输出会连这一行一起裁掉，等于没提醒（清单一直不勾，
+            # 界面上就永远是 0/5，详见 agent_actions.todo_brief）。
+            _brief = str(result.get("todo_brief") or "")
+            if _brief:
+                tool_text = tool_text + "\n" + _brief
             fp = str((p.get("args") or {}).get("path") or "").strip() \
                 if c["name"] in _WRITE_TOOLS else ""
             wrote = bool(result.get("ok")) and bool(fp)
@@ -4237,22 +4510,36 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
                 "summary": _brief_result(result),
                 "ok": bool(result.get("ok")), "dup": p.get("dup", False),
             })
+            # detail 只失败时非空：传的是 content 里那段报错原文（见
+            # _result_detail）。它只走 UI 通道（失败卡片展开成多行），不进
+            # 轨迹文本 —— 轨迹是给模型下一轮看的，塞报错正文只会白烧 token。
             yield {"type": "tool_result", "id": c["id"],
                    "ok": bool(result.get("ok")),
-                   "summary": _brief_result(result)}
+                   "summary": _brief_result(result),
+                   "detail": _result_detail(result)}
 
             # 待办清单单独发一份完整数据给前端：tool_result 只带一句话摘要，
             # 而清单要渲染成勾选列表，光有摘要没法画。只发 todo 这一个工具，
             # 其余工具的数据不往 SSE 里塞（避免整轮载荷变大）。
-            if c.get("name") == "todo" and result.get("ok"):
+            # `finish_stage` 只有交付步会带 `todo_items`（那里返回空列表表示
+            # 清单已清），空清单也必须发 —— 不发前端就停在最后那张旧清单上，
+            # 表现是「任务已完成、待办 0/N 全空」。中间步的 finish_stage 返回里
+            # 没有这个键，据此区分，免得交棒途中把清单提前清掉。
+            if c.get("name") in ("todo", "finish_stage") and result.get("ok"):
                 try:
                     tdata = result.get("data") or {}
-                    items = tdata.get("items") or []
-                    if items:
+                    if c.get("name") == "todo":
+                        items = tdata.get("items") or []
+                        if items:
+                            yield {"type": "todo",
+                                   "items": [{"text": str(i.get("text") or ""),
+                                              "status": str(i.get("status") or "pending")}
+                                             for i in items]}
+                    elif "todo_items" in tdata:
                         yield {"type": "todo",
                                "items": [{"text": str(i.get("text") or ""),
                                           "status": str(i.get("status") or "pending")}
-                                         for i in items]}
+                                         for i in (tdata.get("todo_items") or [])]}
                 except Exception:
                     pass   # 清单发不出去不影响主流程
 
@@ -4264,6 +4551,7 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
         # 花了 60 元，钱几乎全花在这里。
         # 为什么不跟着 tool 一起 append：assistant(tool_calls) → tool… 的配对
         # 中间不能插别的消息，插一条 user 上游直接 400。整批回填完再补。
+        _see_img = _vision_ok(cfg)
         for p in plan:
             _res = p.get("result") or {}
             _url = _res.get("image_url")
@@ -4273,11 +4561,24 @@ def stream_agent(messages: list, cfg: dict, tools, executor,
             _dim = ""
             if _res.get("width") and _res.get("height"):
                 _dim = " %sx%s" % (_res.get("width"), _res.get("height"))
+            if not _see_img:
+                # 网关不认多模态：图片 part 会被上游静默丢掉，模型只会答
+                # 「我没看到图」。与其白传一份十几万字符的 base64，不如在
+                # 这里就说清事实，让它把话说给用户听。
+                working.append({
+                    "role": "user",
+                    "content": (_IMG_FEED_PREFIX + "%s%s。当前网关不支持看图，"
+                                "这张图**没有**传给模型 —— 不要描述图片内容、"
+                                "也不要猜；如实告诉用户「当前网关不支持读图」，"
+                                "需要看图请在配置页切到支持视觉的网关。）"
+                                % (("：" + _rpath) if _rpath else "", _dim)),
+                })
+                continue
             working.append({
                 "role": "user",
                 "content": [
                     {"type": "text", "text":
-                     "（image 工具读到的图片%s%s。这条是框架附的，"
+                     _IMG_FEED_PREFIX + "%s%s。这条是框架附的，"
                      "不是用户说的话，不用回答它，直接看图。）"
                      % (("：" + _rpath) if _rpath else "", _dim)},
                     {"type": "image_url", "image_url": {"url": _url}},
@@ -4430,14 +4731,37 @@ def estimate_messages(messages) -> int:
 #: 图片发出去**一次**就沉淀成占位：0 = 连当前这一轮也不留。
 #:
 #: 图片的两种放法都要处理，它们的价钱完全不是一个量级：
-#:   · 多模态（现在的 image 工具 / 用户粘贴的截图）：一张约 800 视觉 token；
+#:   · 多模态（image 工具 / 用户粘贴的截图）：一张约 800 视觉 token；
 #:   · 字符串 base64（旧会话里留下的历史消息）：一张 720p 截图 88 万字符，
-#:     按 2.5 字符/token 算三十多万 token，而 `working` 每轮全量重发。
-#: 所以只要不是「这一批刚取回来、模型还没看过」，就立刻换占位。
-#: 取回的那一批在本轮末尾就会被 call site 顶成 turns=1，绝不在看之前换掉
-#: （一次发两个 image 调用是常事，还没看就被换等于白发）。
+#:     按 2.5 字符/token 算三十多万 token，而这笔历史每轮全量重发。
+#: 所以看过就换占位。
+#:
+#: 2026-11-23 一度改成 1（想给「模型当轮没读图」留第二次机会），实测没用：
+#: 真正的坑是当前网关（`.ai/ui.json` 的 endpoint=220）不支持视觉，图压根没被
+#: 解析，多留一轮只是把 14 万字符的 base64 再传一次、换回同样的 prompt_tokens。
 KEEP_IMAGE_TURNS = 0
 KEEP_IMAGES_PER_TURN = 2
+
+
+def _vision_ok(cfg) -> bool:
+    """当前这个网关吃不吃多模态图片。
+
+    只负责拦住**显式写 `"vision": false`** 的端点；没声明的（老配置、默认
+    网关）一律放行 —— 默认行为不能因为加了这个开关而变。拦的目的很具体：
+    不认图的网关会把图片 part 静默丢掉，白花十几万字符 base64 的上行。
+    """
+    try:
+        cfg = cfg or {}
+        eid = str(cfg.get("endpoint") or "").strip()
+        if not eid or eid == "default":
+            return cfg.get("vision") is not False
+        for ep in cfg.get("endpoints") or []:
+            if ep.get("id") == eid:
+                return ep.get("vision") is not False
+        return True
+    except Exception:      # noqa: BLE001  配置形状不对就按老行为放过去
+        return True
+
 
 #: 沉淀后留在上下文里的占位文案。**就是「截图」两个字**：
 #: 模型知道「这里原来有一张图、已经看过了」，原图路径写在同一批 tool 结果的
@@ -4445,6 +4769,29 @@ KEEP_IMAGES_PER_TURN = 2
 #: 界面上也只是把一条消息换成这两个字，不再撑出几屏 base64。
 _IMAGE_SEEN = "[截图]"
 _IMAGE_SEEN_PART = "[截图]"
+
+#: image 工具回填的那条多模态 user 消息，text part 固定以它开头（见「3.5 图片」）。
+#:
+#: `_settle_images` 的 D 段靠它把「工具取回的图」和「用户粘贴的图」分开：
+#: 两者形状一模一样（role=user + image_url），语义却相反 —— 回填的看过就该沉，
+#: 粘贴的要留整轮。不能给消息加自定义字段来标记：`working` 是原样发给上游的
+#: messages（见 `_run_flow` 的 body 构造），多一个 key 就一路带出去了。
+_IMG_FEED_PREFIX = "（image 工具读到的图片"
+
+
+def _is_image_feed(m: dict) -> bool:
+    """这条 user 消息是不是 image 工具回填的（而不是用户自己发的）。
+
+    判据取第一个 text part 的前缀。用户粘贴的图那条，第一个 text part 是用户
+    原话，正常不会以这个前缀开头。
+    """
+    content = m.get("content")
+    if not isinstance(content, list):
+        return False
+    for p in content:
+        if isinstance(p, dict) and p.get("type") == "text":
+            return str(p.get("text") or "").startswith(_IMG_FEED_PREFIX)
+    return False
 
 
 def _pending_images(working: list) -> bool:
@@ -4544,6 +4891,28 @@ def _settle_images(working: list, turns: int = KEEP_IMAGE_TURNS,
                     default=-1)
     keep |= set(i for i in idx if i > last_asst)
 
+    # ---- D) 本轮用户发的图：整轮都留着 ----
+    # 用户粘贴 / 拖进来的图挂在本轮最后一条 user 上。C 段只在"它后面还没有
+    # assistant"时放行 —— 本轮一调工具（assistant+tool_calls 追加进来），
+    # C 段就不认它了；turns=0 的算法又按"已看过"一并抹掉。结果：图只随本轮
+    # **第一次**请求发出去，模型从第一次工具调用之后就只能看见 `[截图]`，
+    # 之后每一步都在答"我没收到图"（实测：用户反复重发同一张报错截图，
+    # AI 全程说看不到，网关和 base64 都正常）。
+    # 这里按"本轮"单独放行：只留最后一条 user 上的图，下一轮新 user 进来它
+    # 就自然落进历史被沉淀，不会无限续费。
+    #
+    # **必须跳过 image 工具回填的那条**（见「3.5 图片」）：它同样是
+    # role=user + image_url，append 之后又长期霸占「最后一条 user」，
+    # 无条件 keep 等于让工具取回的图在本轮每一步都重发一遍
+    # （800 token × 剩余步数，白烧）。回填的图归 C 段管：下面还没 assistant
+    # 应答的那一次请求照发，assistant 一出现就沉。
+    last_user = max([i for i, m in enumerate(working)
+                     if isinstance(m, dict) and m.get("role") == "user"
+                     and not _is_image_feed(m)],
+                    default=-1)
+    if last_user >= 0:
+        keep.add(last_user)
+
     for i in idx:
         if i in keep:
             continue
@@ -4564,25 +4933,91 @@ def _settle_images(working: list, turns: int = KEEP_IMAGE_TURNS,
     return saved
 
 
-def _shrink_old_results(working: list, tail: int = 4, cap: int = 3000) -> int:
-    """把较早的长工具结果压到 `cap` 字符，返回省下的字符数。
+#: 折过的工具结果以它开头。`_shrink_old_results` 靠它判断「这条已经动过、
+#: 别再碰」—— 折过的字节一个都不能再变，否则前缀缓存整段作废。
+_FOLDED_TAG = "[已折叠]"
 
-    只在上下文已经逼近窗口上限时才动（见 _context_budget）：
-    这是「不发出去就 400」和「丢掉一点旧细节」之间的取舍，保留最近
-    `tail` 条不动 —— 模型正在用的就是那几条。
+
+def _dump_tool_result(text: str, dump_dir: str, tag: str = "") -> str:
+    """把被折叠的工具结果原文落盘，返回**绝对路径**（写不进去就返回空串）。
+
+    为什么非落盘不可：折叠后模型只剩前 `cap` 个字符，以前只留一句
+    「需要原文请重新调用工具」—— 重新调用等于把同样的 `search_text` /
+    `read_file` 再跑一遍，省下的 token 又原样吐回去，还多花一次工具往返。
+    落盘 + 给路径才配得上「检索式上下文」：要细节就 `read_file` 取那一段。
+
+    `dump_dir` 由调用方按当前工作区拼（`<cwd>/.ai/toolout`），这个模块
+    不知道用户在哪个工程里。文件名只用「原文长度」当后缀，同样内容重复
+    落盘不会产生新文件。
+    """
+    if not dump_dir or not text:
+        return ""
+    try:
+        os.makedirs(dump_dir, exist_ok=True)
+        path = os.path.join(dump_dir, "%s_%d.txt" % (tag or "r", len(text)))
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return path
+    except Exception:
+        return ""
+
+
+def _shrink_old_results(working: list, tail: int = 6, cap: int = 1200,
+                        dump_dir: str = "", min_chars: int = 24000) -> int:
+    """把较早的长工具结果缩成「一行路径」，返回省下的字符数。
+
+    **每步都调，但不是每步都真折**：旧结果在上下文里躺多久就白付多久的
+    token，所以门口要有人看着；可折叠改的是 messages 中段，改动点之后的
+    前缀缓存从那一刻起全部失效（实测见 `_context_budget` 里 cache_miss
+    20.5% vs 0.4% 那组对照）——每步折一两条小结果，省的是「被折内容 ×
+    剩余步数」，亏的是「改动点之后全部重算 × 本步」，差两个数量级。
+
+    所以用 `min_chars` 做**稀疏闸门**：先把所有该折的候选挑出来，累计
+    原始字符不足 `min_chars` 就原样返回 0（一个字节都不动，前缀缓存毫发
+    无损）；够了才一次折完所有候选，让每次缓存失效换来的收益最大，失效
+    次数从 O(步数) 降到 O(上下文增长的对数)。24000 字符 ≈ 8000 token，
+    相对 1M 预算很小；小窗口模型后续可按 budget 比例再调。
+
+    **只折新跨过 `tail` 边界的那几条**：已经带 `_FOLDED_TAG` 的直接跳过，
+    折过的字节不再变化。保留最近 `tail` 条原样 —— 模型正在用的就是那几条。
+    另外**排在最后一条 assistant 之后的 tool 结果一条都不折**：那种是一批
+    工具刚执行完、还没发给模型看过的（一次批量 10 个工具时它们全在末尾），
+    折了等于让它猜。
     """
     tool_idx = [i for i, m in enumerate(working)
                 if isinstance(m, dict) and m.get("role") == "tool"
                 and isinstance(m.get("content"), str)]
-    saved = 0
+    last_asst = -1
+    for i, m in enumerate(working):
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            last_asst = i
+    # 第一遍只挑候选、不动消息：攒不够 min_chars 就直接退出，
+    # 保证上下文与上一步逐字节相同（前缀缓存全命中）。
+    pend = []
     for i in tool_idx[:-tail] if tail > 0 else tool_idx:
+        if i > last_asst:
+            continue        # 本轮刚产出、模型还没看过
         old = working[i]["content"]
-        if len(old) <= cap or old.startswith("data:image/"):
+        if old.startswith(_FOLDED_TAG) or len(old) <= cap \
+                or old.startswith("data:image/"):
             continue
-        saved += len(old) - cap
-        working[i]["content"] = (old[:cap] +
-                                 "\n[已折叠：上下文接近上限，这段旧结果只保留前 "
-                                 "%d 字符。需要原文请重新调用工具]" % cap)
+        pend.append(i)
+    if sum(len(working[i]["content"]) for i in pend) < min_chars:
+        return 0
+    # 第二遍才真折，一次折完所有候选。
+    saved = 0
+    for i in pend:
+        old = working[i]["content"]
+        path = _dump_tool_result(old, dump_dir, "t%d" % i)
+        if path:
+            brief = ("%s 原 %d 字符 → %s（read_file 可取回）"
+                     % (_FOLDED_TAG, len(old), path))
+        else:
+            brief = ("%s 原 %d 字符，只保留前 %d 字符。需要原文请重新调用工具"
+                     % (_FOLDED_TAG, len(old), cap))
+        saved += len(old) - len(brief)
+        working[i]["content"] = brief
     return saved
 
 
@@ -4682,7 +5117,8 @@ def _assistant_msg(content: str, reasoning: str = "") -> dict:
 
 
 def _context_budget(working: list, cfg: dict,
-                    keep_turns: int = KEEP_IMAGE_TURNS) -> dict:
+                    keep_turns: int = KEEP_IMAGE_TURNS,
+                    dump_dir: str = "") -> dict:
     """发请求前给上下文称重，能压就压。
 
     返回 `{used, limit, budget, saved_image_chars, saved_text_chars, dropped_chars}`：
@@ -4717,11 +5153,18 @@ def _context_budget(working: list, cfg: dict,
     saved_img = _settle_images(working, turns=keep_turns)
     if saved_img:
         used = estimate_messages(working)
-    saved_txt = 0
-    if used > budget * 0.9:
-        saved_txt = _shrink_old_results(working)
-        if saved_txt:
-            used = estimate_messages(working)
+    # 折叠**不等**「用到 90%」了。原来的判断是「不发出去就 400」的下限
+    # 思维，代价是前面几十步的工具原文一直全量重发：s2 实测 5 轮累计
+    # 964 万 token、`compact_count` 仍为 0 —— 一次都没触到 90%，那些
+    # token 全是白发的。
+    #
+    # 但也不能每步都折：折叠改 messages 中段，改动点之后的前缀缓存全部
+    # 失效，每步为几千字符付一次全量重算，净亏两个数量级。所以这里每步
+    # 都调，真折的门槛在 `_shrink_old_results` 内部（累计候选 ≥ min_chars
+    # 才动手，一次折完）。不传 min_chars 用默认 24000 字符 ≈ 8000 token。
+    saved_txt = _shrink_old_results(working, dump_dir=dump_dir)
+    if saved_txt:
+        used = estimate_messages(working)
     dropped = 0
     if used > budget:
         # 裁到 budget 的 65%，**不是**刚好卡在 budget 下面。
@@ -5087,6 +5530,9 @@ class Session:
         # 整个会话的累计用量
         self.total_tokens = 0
         self.total_cache_hit = 0
+        # cache_miss 以前没记：只累加命中数，看不出「命中率」，也就没法判断
+        # 「折叠旧结果」到底是在省还是在破坏前缀缓存（见 md/旧工具结果退场与回取.md）。
+        self.total_cache_miss = 0
         self.total_elapsed_ms = 0
         # 有未落盘的改动？会话改成一人一文件之后，只写变过的那些，
         # 否则每说一句话都要把整个工作区的几十个会话全重写一遍。
@@ -5266,6 +5712,7 @@ class Session:
                 "compact_saved": self.compact_saved,
                 "total_tokens": self.total_tokens,
                 "total_cache_hit": self.total_cache_hit,
+                "total_cache_miss": self.total_cache_miss,
                 "total_elapsed_ms": self.total_elapsed_ms,
                 # 会话级智能体：不落盘的话刷新一次就退回默认模式，
                 # 用户会以为"我明明切过聊天模式"。
@@ -5328,6 +5775,8 @@ class Session:
         s.compact_saved = int(data.get("compact_saved") or 0)
         s.total_tokens = int(data.get("total_tokens") or 0)
         s.total_cache_hit = int(data.get("total_cache_hit") or 0)
+        # 老会话没有这个字段 → 0，命中率按 0 算，不影响其它统计。
+        s.total_cache_miss = int(data.get("total_cache_miss") or 0)
         s.total_elapsed_ms = int(data.get("total_elapsed_ms") or 0)
         # 老会话没有这个字段 → 空串，取用时落到默认模式（与本次改动前一致）。
         s.agent = str(data.get("agent") or "")
@@ -5340,6 +5789,7 @@ class Session:
         with self.lock:
             self.total_tokens += int(stats.get("total_tokens") or 0)
             self.total_cache_hit += int(stats.get("cache_hit") or 0)
+            self.total_cache_miss += int(stats.get("cache_miss") or 0)
             self.total_elapsed_ms += int(stats.get("elapsed_ms") or 0)
             self.dirty = True
 
@@ -5437,6 +5887,7 @@ class Session:
             count, saved = self.compact_count, self.compact_saved
             total_tokens, total_cache, total_ms = (
                 self.total_tokens, self.total_cache_hit, self.total_elapsed_ms)
+            total_miss = self.total_cache_miss
         return {
             "estimated_tokens": used,
             "context_tokens": ctx,
@@ -5450,6 +5901,11 @@ class Session:
             "messages": len(history),
             "total_tokens": total_tokens,
             "total_cache_hit": total_cache,
+            "total_cache_miss": total_miss,
+            # 命中率（0~1）。分母是 hit+miss 而不是 total_tokens ——
+            # 输出 token 不吃缓存，混进去会把命中率算虚高。
+            "cache_ratio": (round(total_cache / float(total_cache + total_miss), 4)
+                            if (total_cache + total_miss) else 0),
             "total_elapsed_ms": total_ms,
         }
 
@@ -6024,6 +6480,15 @@ class SessionStore:
                 # 会话列表里也要带上：前端打开某个会话时靠它把选择器
                 # 拨回这个会话用的模式，否则一律显示默认值。
                 "agent": s.agent,
+                # 命中率给界面用（会话列表那一行「命中 94%」）。读的是累计
+                # 字段，不用估算，lite 也照样带 —— 它比 tokens 便宜得多。
+                "cache_hit": int(getattr(s, "total_cache_hit", 0) or 0),
+                "cache_miss": int(getattr(s, "total_cache_miss", 0) or 0),
+                "cache_ratio": (round(int(getattr(s, "total_cache_hit", 0) or 0) /
+                                      float(int(getattr(s, "total_cache_hit", 0) or 0) +
+                                            int(getattr(s, "total_cache_miss", 0) or 0)), 4)
+                                if (int(getattr(s, "total_cache_hit", 0) or 0) +
+                                    int(getattr(s, "total_cache_miss", 0) or 0)) else 0),
             }
             if not lite:
                 item["tokens"] = self._tokens_of(s, hist)
@@ -6498,6 +6963,44 @@ def maybe_compact(session: Session, cfg: dict, log=print, force: bool = False,
 # 请求组装
 # ---------------------------------------------------------------------------
 
+def _image_paths_block(images) -> str:
+    """本轮附带的图片：能落盘的只列路径，看不看由模型自己调 image 工具决定。
+
+    以前这里写的是「已作为图片内容一并发送」—— 上游不认 image_url 时那句话
+    就是假的，模型照着它硬猜，猜完再来一句「我看不到图」。现在网页粘贴的图
+    落在工作区里（`web_agent._load_images`），路径是真的；微信那条路还没落盘，
+    只能内联，那就照实说一句。
+    """
+    items = [it for it in (images or []) if isinstance(it, (dict, str))]
+    if not items:
+        return ""
+    lines = []
+    inline_n = 0
+    errs = []
+    for it in items:
+        if isinstance(it, dict) and it.get("error"):
+            errs.append(str(it["error"]))
+            continue
+        path = it.get("path") if isinstance(it, dict) else ""
+        if not path:
+            inline_n += 1          # 没有工作区 / 微信来的：只能内联，照实说
+            continue
+        wh = ""
+        if it.get("width") and it.get("height"):
+            wh = ' width="%d" height="%d"' % (it["width"], it["height"])
+        lines.append('<image path="%s"%s/>' % (path, wh))
+    out = []
+    if lines:
+        out.append("[本轮附带 %d 张图片，已存到本地；要看内容就调 image 工具（path "
+                   "直接抄下面的），不看它不会自动进上下文]\n%s"
+                   % (len(lines), "\n".join(lines)))
+    if inline_n:
+        out.append("[本轮另有 %d 张图片已内联进本条消息]" % inline_n)
+    for e in errs:
+        out.append("[有图片没能保存下来，看不到内容：%s]" % e)
+    return "\n".join(out)
+
+
 def compose_user_text(message: str, attachments, images=None,
                       snippets=None, dirs=None) -> str:
     """把附件（文件内容 / 编辑器选区 / 目录 / 图片占位）拼进这一轮的 user 消息。
@@ -6555,8 +7058,9 @@ def compose_user_text(message: str, attachments, images=None,
             blocks.append(f'<dir path="{path}">（目录，内容未展开；'
                           '需要时用 list_dir / read_file 工具自行查看）</dir>')
 
-    if images:
-        blocks.append("[本轮附带 %d 张图片，已作为图片内容一并发送]" % len(images))
+    imgs = _image_paths_block(images)
+    if imgs:
+        blocks.append(imgs)
 
     if not blocks:
         return message
@@ -6576,8 +7080,10 @@ def compose_user_refs(message: str, attachments, images=None,
       · 之后：历史里只有 `<file path=…/>`，要用内容自己 `read_file`（trace 里
         也会留下"读过这个文件"，不会重复劳动）。
 
-    只有文件 / 目录走路径：**编辑器选区（snippets）必须内联** —— 那是未保存的
-    内容，磁盘上根本没有，给路径等于给了旧版本。图片同理只留占位。
+    文件 / 目录 / 图片都走路径：**编辑器选区（snippets）必须内联** —— 那是未保存
+    的内容，磁盘上根本没有，给路径等于给了旧版本。图片是例外里的例外：它已经
+    被 `web_agent._load_images` 落成文件，历史里留 `<image path=…/>` 就够，模型
+    要看自己调 image 工具，不用每轮回放几十万字符的 base64。
     """
     blocks = []
     binary_n = 0
@@ -6622,8 +7128,9 @@ def compose_user_refs(message: str, attachments, images=None,
             blocks.append(f'<dir path="{path}">（目录，内容未展开；'
                           '需要时用 list_dir / read_file 工具自行查看）</dir>')
 
-    if images:
-        blocks.append("[本轮附带 %d 张图片]" % len(images))
+    imgs = _image_paths_block(images)
+    if imgs:
+        blocks.append(imgs)
 
     if not blocks:
         return message
@@ -6636,14 +7143,20 @@ def compose_user_refs(message: str, attachments, images=None,
     return "\n\n".join(blocks) + "\n\n" + message
 
 
-def _user_content(text: str, images):
+def _user_content(text: str, images, vision: bool = True):
     """最后一条 user 消息的 content。
 
     没有图片就是纯字符串（保持和以前一样）；有图片时换成
     OpenAI 那套多模态数组。上游认不认另说 —— 不认会直接报错，不静默丢图。
+
+    `vision=False`（网关不认图）：不拼 image_url，改拼一句事实说明。否则
+    十几万字符的 base64 上去就被上游悄悄丢掉，模型只能回「我没看到图」。
     """
     if not images:
         return text
+    if not vision:
+        return ((text or "") + "\n\n（随消息附了 %d 张图，但当前网关不支持看图，"
+                "没有传给模型。需要看图请在配置页切到支持视觉的网关。）" % len(images))
     parts = [{"type": "text", "text": text or "请看下面的图片。"}]
     for url in images:
         parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -6799,7 +7312,7 @@ _TOOL_RULES = (
     "（删除、reset --hard、revert、推远端、覆盖别人正在改的文件）先说清再动手；"
     "② 确实要用户在几个方案里挑、且选项能枚举 —— 用 ask_user 弹卡片，"
     "不要写在正文末尾等用户打字。缺信息时先自己找（search_text / list_dir / "
-    "adb / 读 .ai 历史），查过再问，并说明已经查过哪些。\n"
+    "device / 读 .ai 历史），查过再问，并说明已经查过哪些。\n"
     "- 找代码 / 找符号 / 找字符串：用 search_text（插件在时 find_symbol 也行），"
     "不要用 run_command 跑 findstr / find / grep -r 去遍历工程。"
     "要区分定义/引用用 locate_symbol（在工具表里就直接调）。\n"
@@ -6813,12 +7326,9 @@ _TOOL_RULES = (
     # 40 次、全部是 run_command 拼剪映安装目录下的 exe，名录一次没用上 ——
     # 多两跳的间接层模型按成本算就是不走。现在 ffmpeg 改成常驻工具，名录整条
     # 拆掉，只留「能用工具就别拼 exe 绝对路径」这句，理由不变。
-    "- **外部程序优先用工具**：工具表里有的（ffmpeg 这类）就别用 `run_command` / "
-    "`run_read` 拼 exe 的绝对路径 —— 那种写法绑死某台机器的安装目录，"
+    "- **外部程序优先用工具**：工具表里有的（ffmpeg 这类）就别用 `run_command` "
+    "拼 exe 的绝对路径 —— 那种写法绑死某台机器的安装目录，"
     "换个工作区、换台机器就断。`adb shell` 里绕出去调外部程序同理。\n"
-    "- **`run_read` 是 `run_command` 的只读版，上面所有针对 `run_command` 的"
-    "约定同样适用**：它收紧的只有写盘，不是「另一条更安全的路」。"
-    "别拿它跑外部 exe，也别拿它跑 grep / findstr 遍历工程。\n"
     # 这条以前写的是「该用户拍板就用 ask_user：凡是要在几个方案里挑一个，"
     # 就弹卡片」——"该用户拍板"没定义，模型把所有不确定都算进去，于是连
     # 「要不要按这个改」也弹卡；而 ask_user 最少要 2 个选项，它只能把一个问题
@@ -6855,27 +7365,117 @@ _TOOL_RULES = (
 # 「没读过就等于不知道」）。这些因果链以前只写在 agent_modes.stage_block 等函数
 # 的 docstring 里，模型根本读不到。
 #
+#: 怎么设计一个改动（教设计判断，不是堵门）
+#
+# ★ 同样只是**兜底**：真生效的是 `src/modeltips/system.json` 的 `design_rules`。
+#   改文案改 JSON；这份只在 JSON 缺失/写坏时顶上。
+_DESIGN_RULES = (
+    "===== 怎么设计一个改动 =====\n"
+    "改之前先把方案想清楚。看不懂全局就动手，改到一半发现方向错了，"
+    "返工比想清楚贵十倍。\n"
+    "- **先收敛问题再定方案**：一句话说清「现在哪里不对、期望变成什么样」。"
+    "说不清就继续查 —— 没有验收标准的「重构一下」一定会蔓延。\n"
+    "- **讲得出取舍**：为什么这么改而不是那么改、被否掉的是哪条路、为什么否。"
+    "讲不出来说明还没想清楚，这条先别排进清单。\n"
+    "- **改动面越窄越好验证**：改 1 处能逐条验；改 15 处只能拿「编译过了」"
+    "当验证过。能一个点解决就别铺开。\n"
+    "- **先找同类写法照做**：工程里已经有的模式（错误处理、线程模型、配置读取）"
+    "优先于「我认为的最佳实践」。风格不一致的代码，将来没人敢改。\n"
+    "- **改接口先看调用方**：加参数、改返回值、改语义之前先找全调用点。找不全"
+    "就别改接口，新开一个函数并存。\n"
+    "- **能删不增**：多一个字段、多一层包装、多一个开关，都是将来要维护的东西。\n"
+    "- **不确定就去查，别猜**：猜错的成本远超多查一次。查不到就写「这条我没核实」，"
+    "不要用语气的确定性填内容的空洞。\n"
+    "- **留证据**：改动点、被否掉的方案、没验证到的边界 —— 三样写进 conclusion。\n"
+    "===== 结束 ====="
+)
+
+#: 写代码的标准（教设计与编码，不是堵门）
+#
+# ★ 同样只是**兜底**：真生效的是 `src/modeltips/system.json` 的 `coding_rules`。
+#   改文案改 JSON；这份只在 JSON 缺失/写坏时顶上。
+_CODING_RULES = (
+    "===== 写代码的标准 =====\n"
+    "目标不是「能跑」，是**下一个改它的人不会骂人**。改完拿这几条对一遍：\n"
+    "- **先读懂调用方**：改一个函数前先看谁在调、契约是什么（入参取值范围、"
+    "返回 null 是什么意思、失败靠返回值还是异常传）。没看过调用点的改动，"
+    "编译通过也只是运气。\n"
+    "- **最小改动要含配套分支**：加参数就补默认值、加分支就补另一半、"
+    "改返回值就改完所有调用点。「最小」指改动面窄，不指活干一半。\n"
+    "- **命名即设计**：一个名字说不清它做什么，说明这段该拆。`data2` / `tmp` / "
+    "`flag` / `helper` 这类名字一出现就是设计债 —— 既然要动这段代码，"
+    "顺手给它起准名字。\n"
+    "- **失败路径才是主线**：错误处理不是 `catch` 之后 `print` 一句。失败要么"
+    "就地恢复，要么带着上下文往上抛；静默吞掉异常最贵，它把排查成本推给了"
+    "三个月后的人。\n"
+    "- **抽象等第三次**：同样的形状出现第二遍先复制，第三遍再抽。早抽会把两件"
+    "其实不同的事焊死在一起，将来拆它比当初复制贵十倍。\n"
+    "- **注释写为什么**：写给三个月后改这段的人，讲取舍、讲被否掉的方案。"
+    "`// 给 x 赋值` 这种不如不写；删代码时把配套注释一起删干净，"
+    "留一段没头没尾的注释比不写更糟。\n"
+    "- **改完自检三问**：谁在用它（调用点都改到了吗）／有没有更小的写法／"
+    "空值、并发、失败三态想过没。\n"
+    "- **收尾留证据**：说不清为什么这么改而不是那么改，就还没改完。"
+    "交付时要能一句话讲清取舍。\n"
+    "===== 结束 ====="
+)
+
 # 只放**跨模式、跨阶段都成立**的机制解释。判断层的东西（这一轮该走哪条路）
-# 仍归 stages.json，别往这里堆。
+# 仍归 modes/*.json 的阶段 prompt，别往这里堆。
+#
+# 只留真正影响行为的三条：工具表即边界、提示位置为什么固定、结论要能独立成立。
+# 纯机制解释（"为什么交付不塞原文""为什么前缀缓存会失效"）对写代码零帮助，
+# 讲多了只是白占每轮的 system 前缀。
 _FRAMEWORK_NOTE = (
     "===== 这套流程为什么这么设计 =====\n"
-    "- **工具表是按阶段裁剪的**：不是限制你，而是这一步的活本来就只需要这些工具。"
-    "发现缺工具、硬做要绕路（拼命令、假装调用），就说明这一步该收了 —— 按提示交棒，"
-    "下一步的工具表才是对的。\n"
-    "- **当前步骤提示挂在最后一条 user 消息尾部，不进 system**：system 后面还排着"
-    "整段对话历史，它一旦前移，每交一次棒，前面几万 token 的历史前缀缓存全部作废。"
-    "所以提示的位置是固定的，不要因为「看起来更靠前更权威」就要求把它挪进 system。\n"
-    "- **上一步只传来结论（几百字）+ 它真正取到的工具结果原文**：前面几步的完整"
-    "调用过程留在界面上给人看，对你只是噪音。原文已经在手边了 —— 不要重读上一步"
+    "- **工具表就是边界**：表里没有的工具，说明这一步不做那件事。"
+    "发现缺工具、硬做要绕路（拼命令、假装调用），先按提示交棒，别自己造。\n"
+    "- **步骤提示挂在最后一条 user 消息尾部，不进 system**：位置固定是为了前缀"
+    "缓存 —— 它一旦前移，每交一次棒，前面几万 token 的历史全部作废。上一步的"
+    "结论 + 它取到的原文会随交棒带过来（这只是索引，不是全部）：不要重读上一步"
     "读过的文件，也不要在正文里重贴大段原文。\n"
-    "- **最后一步（交付）不塞原文**：它只负责汇总结论，塞进去只会把结论挤出窗口。\n"
-    "- **每一步都有实质动作闸门**：这一步该做的实质动作没做，会被退回重来（最多退 "
-    "2 次，退完仍不做才放行）。所以结论里写「做了 X」必须真做过 —— 闸门按真实调用"
-    "记录判，不是按你的说法判。\n"
-    "- **后面几步看不到你的执行过程，只看 conclusion**：结论必须能独立成立，"
-    "写清改了哪个文件、哪一行、下一步走哪。\n"
+    "- **后面几步仍能看到历史里的工具过程，但它不会替你重读**：conclusion 是"
+    "最省的索引 —— 写清改了哪个文件、哪一处、下一步走哪；写空或写偏，后面就得"
+    "自己去翻历史。\n"
     "===== 原理结束 ====="
 )
+
+
+def _host_note() -> str:
+    """本机是什么系统、run_command 走什么 shell（写进 system）。
+
+    为什么必须有这一段：模型默认按 Windows 写命令（findstr、dir /b、
+    gradle.bat、Set-Content），在 macOS / Linux 上全是 command not found，
+    用户看到的就是「run_command 老是报错，是不是没兼容 mac」。通道本身
+    早就跨平台了（core.py 的 `_shell_invocation` 按 os.name 分流），缺的
+    只是让模型知道自己在哪台机器上。
+
+    只说事实、不给命令示例：怎么拼命令由模型按宿主自己选（通道只管透传）。
+    """
+    try:
+        system = platform.system() or ""
+        machine = platform.machine() or ""
+        ver = platform.release() or ""
+    except Exception:      # platform 理论上不抛；这段在拼 system 的热路径上，兜一下
+        return ""
+    if system == "Windows":
+        name, shell = "Windows", "`cmd`（不是 POSIX）"
+    elif system == "Darwin":
+        name = "macOS"
+        shell = ("`bash -lc`（POSIX；不是你登录用的那个 shell ——"
+                 "PATH 以 bash 的 profile 为准）")
+    else:
+        name, shell = (system or "Linux"), "`bash -lc`（POSIX）"
+    return (
+        "===== 本机宿主 =====\n"
+        f"- 系统：{name}（内核 {ver}，{machine}）\n"
+        f"- `run_command` 走 {shell}。\n"
+        "- 命令按宿主写：POSIX 宿主上 Windows 方言不认，反过来也一样。"
+        "远程 `ssh://` 工作区下命令在**目标机**上跑，按那台机器的系统写。\n"
+        "- 报 `command not found` 先查是不是 PATH 里没有（`echo $PATH`），"
+        "换个等价工具通常比装东西快。\n"
+        "===== 结束 ====="
+    )
 
 
 def _remote_targets_note() -> str:
@@ -6902,7 +7502,11 @@ def _remote_targets_note() -> str:
         "",
     ]
     for it in items[:20]:
-        lines.append("- %s" % (it.get("ws") or ""))
+        # 标出远端是什么系统：Windows 那台没有 POSIX 命令（`ls` / `grep` /
+        # `2>/dev/null` 全不认），不标的话模型会照着本机 macOS 的写法下发，
+        # 得到「不是内部或外部命令」还以为是权限问题（jv 那台就是这样）。
+        lines.append("- %s%s" % (it.get("ws") or "",
+                                 "（Windows / cmd.exe）" if it.get("win") else ""))
     names = [(it.get("ws") or "").rstrip("/").rsplit("/", 1)[-1] for it in items[:20]]
     names = [n for n in names if n]
     if names:
@@ -6918,6 +7522,16 @@ def _remote_targets_note() -> str:
         "★ 不要用 run_command 拼 `ssh user@host ...`：本机没有这些机器的密钥，",
         "  只会得到「公钥认证被拒绝 / 需要密码」。那条路本来就走不通，",
         "  既不是服务器坏了，也不是没有权限 —— 换成上面那些 ssh:// 路径。",
+    ]
+    if any(it.get("win") for it in items[:20]):
+        lines += [
+            "",
+            "标了「Windows / cmd.exe」的那几台**没有 POSIX 命令**：列目录 `dir`、"
+            "看文件 `type`、搜文本 `findstr`、切盘 `cd /d \"D:\\目录\"`；"
+            "`2>/dev/null` 写成 `2>nul`、`;` 写成 `&`、`$VAR` 写成 `%VAR%`。"
+            "在上面跑 `ls` / `grep` / `cat` 只会得到「不是内部或外部命令」。",
+        ]
+    lines += [
         "===== 远程工作区结束 =====",
     ]
     return "\n".join(lines)
@@ -6925,15 +7539,23 @@ def _remote_targets_note() -> str:
 
 def build_payload(session: Session, cfg: dict, user_text: str,
                   memory: str = "", workspace: str = "",
-                  global_memory: str = "", images=None,
+                  global_memory: str = "",
+                  images=None,
                   edit_note: str = "", local_dir: str = "",
                   turn_text: str = "", mode_prompt: str = "",
-                  stage_note: str = "") -> list:
+                  stage_note: str = "", ai_memory: str = "") -> list:
     """组装请求。
 
     memory 是当前工作区 .ai/记忆.md 的内容，global_memory 是
     ~/.web_ai/记忆.md 的内容。两者都由调用方每次重新读，
     所以用户改了记忆立刻生效，不需要重开会话。
+
+    ai_memory 是 AI 自己攒的记忆（`memory_save` 那份，见
+    `agent_tools.ai_memory_digest`），跟上面两个 memory 参数互不相干：那两份
+    是人写的 md、进 system；这一份每轮都可能被 AI 改，**只能挂 user 消息**。
+    每轮都带：上限 50 条 ×≤20 字，两份加起来才一千字上下 —— 这正好就是全部
+    内容（注入条数 = 写入上限），所以没有「更旧的」需要额外检索；放最前面
+    （用户这句话之前）是因为它属于「本轮要看的上下文」，比用户措辞更靠前的优先级。
 
     mode_prompt 与 stage_note 的分工：前者是**跨阶段不变**的模式说明，进
     system 末尾；后者是**每步都换**的流程块（第几步、路线图、前几步的结论与
@@ -6980,6 +7602,12 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     if blocks:
         system = (f"{system}\n\n" if system else "") + "\n\n".join(blocks)
 
+    # 本机宿主（系统 / shell）：放在记忆、远程工作区之后，工具约定之前。
+    # 位置固定 → 前缀缓存照常命中；只写事实不给命令示例，理由见 _host_note。
+    host_note = _host_note()
+    if host_note:
+        system = (f"{system}\n\n" if system else "") + host_note
+
     # 工具使用约定：光写进工具描述模型经常不看，顺手就用 run_command 跑
     # findstr 遍历整个工程（远程共享上几万个文件，直接卡到超时）。
     # 位置固定，上面那些前缀不变，上游的 prompt 缓存照样命中。
@@ -6988,6 +7616,17 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     # 所以改文案改 JSON 那份，改常量等于没改（实测踩过，见 `_TOOL_RULES` 上方注释）。
     system = (f"{system}\n\n" if system else "") + model_tips.text(
         "system", "tool_rules", _TOOL_RULES).strip()
+
+    # 设计判断（教怎么想方案）——放在工具约定之后、编码标准之前。
+    # 两层分工：这段管「改之前怎么想」，下面 coding_rules 管「写的时候什么算好」。
+    system = (f"{system}\n\n" if system else "") + model_tips.text(
+        "system", "design_rules", _DESIGN_RULES).strip()
+
+    # 写代码的标准（教设计与编码）——放在工具约定之后、框架原理之前。
+    # 这一段跨模式、跨阶段都成立；apply 阶段另有更具体的编码要求，
+    # 写在各模式 json 的 apply 提示里，不要重复堆到这里。
+    system = (f"{system}\n\n" if system else "") + model_tips.text(
+        "system", "coding_rules", _CODING_RULES).strip()
 
     # 框架原理（解释层）：放在工具约定之后、模式说明之前。
     # 位置固定是为了前缀缓存稳定 —— 它跨阶段不变，挪位置就等于全量 miss。
@@ -7029,42 +7668,72 @@ def build_payload(session: Session, cfg: dict, user_text: str,
     # 指令"必须替换掉它 —— 只认 user 的话，回执轮那句指令压根发不出去。
     if main_text and history and history[-1].get("role") in ("user", "tool"):
         history[-1] = dict(history[-1], content=main_text)
-    # 图片是 data URL，只挂在**这一轮**最后一条 user 消息上，不进 history。
-    if images and history and history[-1].get("role") == "user":
+    # 图片：**只认 data URL 字符串**，只挂在**这一轮**最后一条 user 消息上，
+    # 不进 history。网页粘贴的图不在这条路上 —— 它已经落成文件（见
+    # web_agent._load_images），消息正文里是 `<image path=…/>`，由模型自己调
+    # image 工具看；把那种 dict 当 url 塞进 image_url 只会拼出上游看不懂的
+    # JSON，然后静默丢图。微信路给的是 data URL 字符串，照旧内联。
+    inline = [x for x in (images or []) if isinstance(x, str)]
+    if inline and history and history[-1].get("role") == "user":
         history[-1] = dict(history[-1],
                            content=_user_content(history[-1].get("content") or "",
-                                                 images))
+                                                 inline, _vision_ok(cfg)))
     elif not history or history[-1].get("role") not in ("user", "tool"):
         # 兜底：调用方没 append（历史为空 / 最后一条不是 user）时才自己补一条。
         # 最后一条是 tool 时也跳过：那是框架事件（见 _event_pair），再补一条
         # user 等于把同一件事当"用户发言"又发一遍。
         history.append({"role": "user",
-                        "content": _user_content(main_text or user_text, images)})
+                        "content": _user_content(main_text or user_text, inline,
+                                                 _vision_ok(cfg))})
     messages.extend(history)
 
-    # 本轮实际改动 / 当前阶段**挂在最后一条 user 消息的尾巴上**，不能塞进
+    # 本轮实际改动 / 当前阶段 / AI 记忆**挂在最后一条 user 消息上**，不能塞进
     # system —— system 是第一条消息，往里加东西会把后面整段历史整体前移，
     # 上游的前缀缓存从那一刻起全部失效。实测某会话一轮 72k prompt：
     # cache_hit 2.4k / cache_miss 69k，等于每轮都按原价重算整段历史（贵一个
     # 数量级），而这段提示本身才几十 token。放最后，前面逐字节不变，缓存照常命中。
     #
-    # 顺序是「改动记录 → 当前阶段」：阶段块里「这一轮只做 X、做完必须交棒」
-    # 是强约束，放最末尾（离生成最近）更不容易被漏掉。
+    # 顺序是「AI 记忆 → 本轮用户文本 → 改动记录 → 当前阶段」：记忆是背景、
+    # 用户文本是问题、阶段块里「这一轮只做 X、做完必须交棒」是强约束，强约束
+    # 放最末尾（离生成最近）最不容易被漏掉。
+    mem_block = (ai_memory or "").strip()
     tail = "\n\n".join(x for x in ((edit_note or "").strip(),
                                    (stage_note or "").strip()) if x)
-    if tail:
-        # tool 也拼：回执轮的最后一条是工具返回，另起一条 user 会把「这一轮的
-        # 阶段提示」伪装成用户发言（历史里并没有这条）。
-        if messages and messages[-1].get("role") in ("user", "tool"):
-            last = dict(messages[-1])          # 复制：别改到 session 里那份
+    if messages and messages[-1].get("role") == "user":
+        # 用户消息这一轮本来就要改（turn_text / 图片都在这里拼），记忆插前面
+        # 不额外损失缓存；tool 轮没有「前面」可言，只能并进 tail。
+        if mem_block:
+            last = dict(messages[-1])
+            content = last.get("content")
+            if isinstance(content, list):
+                last["content"] = ([{"type": "text", "text": mem_block}]
+                                   + content)
+            else:
+                last["content"] = mem_block + "\n\n" + (content or "")
+            messages[-1] = last
+        if tail:
+            last = dict(messages[-1])
             content = last.get("content")
             if isinstance(content, list):
                 last["content"] = content + [{"type": "text", "text": tail}]
             else:
-                last["content"] = ((content or "").rstrip() + "\n\n" + tail)
+                last["content"] = (content or "").rstrip() + "\n\n" + tail
             messages[-1] = last
-        else:
-            messages.append({"role": "user", "content": tail})
+    else:
+        tail = "\n\n".join(x for x in (mem_block, tail) if x)
+        if tail:
+            # tool 也拼：回执轮的最后一条是工具返回，另起一条 user 会把「这一轮的
+            # 阶段提示」伪装成用户发言（历史里并没有这条）。
+            if messages and messages[-1].get("role") == "tool":
+                last = dict(messages[-1])      # 复制：别改到 session 里那份
+                content = last.get("content")
+                if isinstance(content, list):
+                    last["content"] = content + [{"type": "text", "text": tail}]
+                else:
+                    last["content"] = ((content or "").rstrip() + "\n\n" + tail)
+                messages[-1] = last
+            else:
+                messages.append({"role": "user", "content": tail})
     return messages
 
 #: 进程启动就探一次系统代理。

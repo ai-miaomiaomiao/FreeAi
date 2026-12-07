@@ -17,7 +17,8 @@
         "deepseek-flash",
         "deepseek-v4-pro"
       ],
-      "api_key": ""
+      "api_key": "",
+      "vision": true
     }
   ],
   "system_prompt": "你是一个简洁、直接的中文助手。回答尽量短，必要时用条目。",

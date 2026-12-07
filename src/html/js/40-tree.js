@@ -2199,7 +2199,10 @@ function treeFindClose() {
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.isComposing) return;
-  if (e.key.length !== 1) return;              // 只认可打印单字符；Enter/Esc/方向键有自己的路
+  // 只认可打印单字符；Enter/Esc/方向键有自己的路。
+  // e.key 可能是 undefined（输入法 / 远程桌面 / 某些安卓 WebView 的合成事件），
+  // 直接读 .length 会抛 Uncaught TypeError，把这个监听连同后续按键一起废掉。
+  if (!e.key || e.key.length !== 1) return;
   const act = document.activeElement;
   if (act && act !== document.body && act !== document.documentElement) return;
   if (!treeBox.offsetParent) return;           // 文件视图没在显示

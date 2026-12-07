@@ -44,6 +44,14 @@ function activeTab() {
   return S.tabs[S.activeSid] || null;
 }
 
+// 「↓ 回到底部」的显隐。真源只有 t.autoScroll：false（人手上翻、离底 80px 以上）
+// 才露出来。别在这里再量一次 scrollHeight —— 那正是 ensureTab 里
+// 「一帧最多量一次」要避免的强制同步布局，而同一个结论下面已经算过了。
+function paintSessDown(t) {
+  if (!t || !t.downBtn) return;
+  t.downBtn.classList.toggle("hidden", t.autoScroll !== false);
+}
+
 // 确保某个会话有面板。返回 tab 对象。
 // 刻意不预先创建全部会话的面板：会话可能几十个，每个都要建 DOM 太浪费。
 function ensureTab(sid, title, ws) {
@@ -77,11 +85,29 @@ function ensureTab(sid, title, ws) {
   panel.appendChild(dock);
 
   panel.appendChild(box);
+
+  // 「↓ 回到底部」：和任务台 #dtDown（37-detached.js:1254）同一套 —— 贴底时藏着，
+  // 往上翻离开底部才露出来，点它跳回最新并把跟随重新打开。
+  // 挂 sess-body 而不是 box：box 是滚动容器，按钮会跟着消息一起滚走。
+  const down = document.createElement("button");
+  down.className = "sess-down hidden";
+  down.title = "跳到最新（恢复自动跟随）";
+  down.textContent = "↓";
+  down.addEventListener("click", () => {
+    // force=true：无条件置 autoScroll=true（见 30-chat.js 的 scrollToBottomTo）
+    scrollToBottomTo(t, true);
+    paintSessDown(t);
+    // 和任务台一致：跳完把焦点还给输入框，接着就能打字
+    const ip = $("input");
+    if (ip) ip.focus();
+  });
+  panel.appendChild(down);
+
   panels.appendChild(panel);
 
   t = {
     sid, ws, key, title: title || sid,
-    box, panelEl: panel,
+    box, panelEl: panel, downBtn: down,
     // 待办：元素、当前条目、展开状态（每个标签各一份，互不干扰）
     todoEl: dock, todoItems: [], todoOpen: true,
     // 输入区统一取 index.html 的全局元素（见 30-chat.js 的 $("input")）
@@ -136,7 +162,12 @@ function ensureTab(sid, title, ws) {
     t._userScrollAt = nowP();
     if (dy !== -1) return;
     if (t.autoScroll === false) return;   // 已经停了就不再量（wheel 是高频事件）
-    if (box.scrollHeight - box.scrollTop - box.clientHeight >= 80) t.autoScroll = false;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight >= 80) {
+      t.autoScroll = false;
+      // 当场露按钮：wheel 先于 scroll 触发，等下一次 scroll 再刷就慢半拍，
+      // 人要往上翻完才看见入口。
+      paintSessDown(t);
+    }
   };
   box.addEventListener("wheel", (ev) => {
     // deltaY > 0 = 往下滚（看更新），< 0 = 往上滚；横向滚轮只打点不判方向
@@ -172,7 +203,10 @@ function ensureTab(sid, title, ws) {
       //    autoScroll 已经为 true 的时候，这条等于没变化；而触摸惯性（fling）
       //    常常滚过 250ms 窗口才到底，要求打点就会「滚到底了却不跟随」。
       if (dy > 0) {
-        if (gap < 80) t.autoScroll = true;
+        if (gap < 80 && t.autoScroll !== true) {
+          t.autoScroll = true;
+          paintSessDown(t);
+        }
         return;
       }
       // ② 往上滚 → 关跟随，但**必须**是真实输入触发的：内容变矮（交付时清正文、
@@ -181,7 +215,10 @@ function ensureTab(sid, title, ws) {
       const ua = t._userScrollAt;
       if (ua == null || nowP() - ua > USER_SCROLL_WINDOW) return;
       // 贴底时上滚没有可滚空间，无条件关会让人轻轻动一下就永久失去跟随
-      if (gap >= 80) t.autoScroll = false;
+      if (gap >= 80 && t.autoScroll !== false) {
+        t.autoScroll = false;
+        paintSessDown(t);
+      }
     });
   }, { passive: true });
 
@@ -216,6 +253,21 @@ function switchTabByUser(key) {
     // switchView 会碰 $("activity")：DOM 还没就绪时宁可只切会话，也不能让
     // 点击直接抛异常变成"点了没反应"。
     try { switchView("files"); } catch (e) { console.warn("切会话时切文件树失败", e); }
+  }
+  // 用户"主动点开一个会话"（标签栏 / 会话弹窗 / 待办跳转 / 任务台）和任务台左栏
+  // 点会话要同一个体感：任务台点一下就 dtLoadHistory 直接铺最近 20 条，主界面过去
+  // 只会看到「会话历史未加载」的占位，还得再点一下才出内容 —— 两边的差别只在
+  // lazy 这一个开关上（条数是同一口径：paintHistoryInto 用 UI_TAIL_MESSAGES = 20，
+  // 37-detached.js 的 DT_PAGE = 20），所以这里只清 lazy，让 switchTab 命中
+  // `needPaint && !t.lazy` → loadTabHistory → paintHistoryInto 自己拉历史。
+  // 不清程序路径（openAllTabs / loadCurrentSession 不走本函数），所以首屏的请求数
+  // 和现在完全一样，只有被点到的那个标签才多一次请求。
+  // 只处理没渲染过的：渲染过的清不清都走 forceScrollToBottom 那条分支，而它可能
+  // 停在用户上翻的位置，不动更安全。新建会话（25-tabs.js 的 newSessionInWorkspace）
+  // 也是 rendered = true，靠这个判断顺带避开「新会话明明没历史还要多拉一次」。
+  if (key) {
+    const t = S.tabs[key] || S.tabs[tabKey(key, S.workspace)];
+    if (t && !t.rendered) t.lazy = false;
   }
   return switchTab(key);
 }
@@ -259,6 +311,11 @@ function switchTab(key, keepScroll) {
   updateTabBar();
   // 智能体选择器跟着切：每个会话各用各的模式（见 30-chat.js 的 syncModeBar）
   if (typeof syncModeBar === "function") syncModeBar();
+  // 带子上「当前会话默认展开、别的会话折叠」，切完立刻重画一次 —— 不然要等
+  // 下一拍轮询（PD_MS=2s），人切过去会看到展开态还停在上一处。
+  // 先把人手动点过的展开 / 折叠作废，否则上一处的选择会跟着带到这个会话来。
+  if (typeof pdForget === "function") pdForget();
+  if (typeof pdKick === "function") pdKick();
 
   // ---- 滚动到底 ----
   // 这里是最容易出错的一段，踩过两次：
@@ -281,6 +338,9 @@ function switchTab(key, keepScroll) {
     if (t.rendered) hideLazyHint(t);
     forceScrollToBottom(t, keepScroll);
   }
+  // 切过来的这个标签可能本来就「停在上翻位置」（在 A 里翻了历史，切到 B 再切回来）：
+  // 按钮要按它自己的 autoScroll 立刻归位，不能等下一次滚动才出现。
+  paintSessDown(t);
   // 切回来时把底部共用按钮/输入框刷成这个标签的状态：
   // 后台标签跑完时 setBtnRunning 只在「就是当前标签」时才动 UI，
   // 所以切过来的这一刻必须补一次，否则会残留「停止」。

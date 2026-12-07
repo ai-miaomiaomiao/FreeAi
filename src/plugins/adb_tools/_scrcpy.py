@@ -22,6 +22,7 @@
 查找顺序是「显式路径 → 项目根 `scrcpy/` 目录 → PATH」—— 项目自带的那份排在
 PATH 前面，投屏和注入才会用同一份 exe 和 server。
 """
+import platform_compat as _plat
 import os
 import re
 
@@ -69,7 +70,7 @@ def which(name, env=None):
         return ""
 
     dirs = path_var.split(os.pathsep)
-    names = WIN_EXTS + [""] if os.name == "nt" else [""]
+    names = WIN_EXTS + [""] if _plat.is_win() else [""]
     for d in dirs:
         d = d.strip()
         if not d:

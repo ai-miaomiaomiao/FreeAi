@@ -1,31 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""看门狗：盯着 web_agent.py 活着，死了就自己把它拉起来。
+"""看门狗：盯着 web_agent.py 活着，死了只记日志，**绝不自动重启**。
 
 为什么单独写一个进程，而不是放进 web_agent 自己里：
     进程被 kill / OOM / 崩溃时，它自己已经没有机会执行任何代码了。
     "自己监控自己"在原理上就不成立，必须有一个独立的监工。
 
-为什么不是让看门狗去跑 start.bat：
-    start.bat 是**前台阻塞**的（"最后一行是 `python src/web_agent.py`，
-    等它返回才继续"），而且结尾还有 `pause`。看门狗去等它，等于自己也
-    被卡死，就再也发现不了下一次崩溃了。
-    所以这里直接按 start.bat 同样的方式拉起子进程（同一套判断、同样的
-    清端口逻辑，见 `_launch`），只是不经过那个 .bat 文件。
+为什么只观察、不动手：
+    2026-11-28 12:07 那次故障：服务只是被几条长连接 + 高频轮询挤到
+    "几秒内 accept 不过来"，看门狗按「连续 3 次探测失败」判死，
+    Stop-Process 把整个进程杀了 —— 在途的 stream 全断、掉一张待办卡、
+    还要重新登录。误杀的代价远大于"多红几分钟"，所以这里只管记录：
+    探不到就写一行，人看到红托盘自己决定要不要重启。
 
-怎么判断"死掉"：
-    不能只看 PID 存在与否 —— Windows 上进程退出后 PID 会被复用，也可能
-    出现僵尸。这里三重判断，任一不满足就当死了：
-      1. 子进程对象 poll() 不为 None（我们拉起的那条，最准）
-      2. 端口 8000 有 LISTENING
-      3. .ai/server.pid 里的 PID 真的还活着（web_agent 自己的单实例锁）
-    额外要求连续失败 2 次才动手，避免重启瞬间的"端口还没起来"被误判成
-    死亡，把刚拉起的进程又杀一遍。
+怎么判断"活着"：
+    端口（默认 8000）上有人 listening 就算活着 —— 最硬也最便宜的证据，
+    不依赖进程句柄和 PID 文件。连续 FAIL_THRESHOLD 次探不到才记一行
+    "无响应"，免得"刚要 listen、主线程正忙"那一刻的抖动刷出假告警。
 
 启动方式（不需要管理员权限）：
     python src/watchdog.py            # 前台跑，Ctrl+C 停
     pythonw src/watchdog.py           # 无窗口后台跑（推荐，配合开机自启）
-    python src/watchdog.py --once     # 只检查一次，不常驻（给计划任务用）
+    python src/watchdog.py --once     # 开机自启用：没在跑就拉一次，然后退出
 """
 
 from __future__ import annotations
@@ -52,26 +48,31 @@ PID_FILE = os.path.join(ROOT_DIR, ".ai", "server.pid")
 #: 看门狗自己的日志。和服务的 agent.log 分开，否则服务死了就没人写它了。
 LOG_FILE = os.path.join(ROOT_DIR, ".ai", "watchdog.log")
 
-#: 连续多少次探测失败才算真死。太激进会在"刚要启动、端口还没监听"时
-#: 误杀刚拉起来的进程，反而把服务搞成启动-杀-启动的死循环。
-FAIL_THRESHOLD = 2
+#: 连续多少次探测失败才记一行"无响应"。别调小：服务刚要 listen、或者主线程
+#: 正跑长任务的那一两秒里，connect 会失败但服务其实是活的。
+FAIL_THRESHOLD = 3
 
-#: 两轮探测之间的间隔（秒）。需求是"10s 内自动启动"，所以这里取 4 秒：
-#: 最坏情况是崩溃后立刻被一次探测漏掉 + 第二轮才确认 ≈ 8 秒，仍留有余量。
+#: 两轮探测之间的间隔（秒）。探测本身只是一次 connect，代价很低；
+#: 「几次算无响应」由 FAIL_THRESHOLD 决定，这里不用为省 CPU 拉长间隔。
 CHECK_INTERVAL = 4.0
 
-#: 拉起后等端口监听的最长时间。等到了才算启动成功，等不到就记一笔再重来。
+#: 取进程列表的 PowerShell 前缀（托盘判活的回落路径用，见 `_tray_running`）。
+#: Windows 7 自带 PowerShell **2.0**，`Get-CimInstance` 是 PS3 才加的；直接用它
+#: 会抛 CommandNotFoundException，被 `capture_output` 吞进 stderr，于是"托盘在
+#: 不在"静默失效：判活永远 False，托盘被反复拉起（界面上就是越积越多）。
+#: 先探一次再调用，PS2 走 Get-WmiObject，PS3+ 走 Get-CimInstance（2026-11-23 实测）。
+_PS_PROC_QUERY = (
+    "$q = 'Get-WmiObject'; "
+    "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) "
+    "{ $q = 'Get-CimInstance' }; "
+    "& $q Win32_Process "
+)
+
+#: 单次端口探测（connect）的最长等待。见 _port_listening 的说明。
+PROBE_TIMEOUT = 3.0
+
+#: `--once` 拉起后等端口监听的最长时间。等不到就记一笔（带子进程日志尾巴）退出。
 START_TIMEOUT = 45.0
-
-#: 服务重启的指数退避：每次拉起失败就翻倍，成功就回到 1 秒，封顶 60 秒。
-#: 曲线 1/2/4/8/16/32/60 —— 服务起不来时固定间隔重试会把整机拖死
-#: （每次都 spawn 一个 Python 进程 + 端口探测），所以必须越失败越慢。
-RESTART_BACKOFF_MIN = 1.0
-RESTART_BACKOFF_MAX = 60.0
-
-#: 服务连续跑够这么久，才认为这次真的起来了，把退避收回 1 秒。
-#: 没有这条，`起来几秒又崩` 会一直按 1 秒重试 —— 等于没退避。
-STABLE_SECONDS = 60.0
 
 #: 日志超过这个大小就轮转一份 .1（只留一代，够查问题了）。
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -154,9 +155,14 @@ def _port_listening(port: int = PORT, host: str = "127.0.0.1") -> bool:
 
     用 connect 而不是 bind：bind 成功只说明"没人占"，不代表"服务起来了"；
     能连上才说明确实有一个 HTTP 服务在 8000 上答应。
+
+    超时取 3 秒而不是 1 秒：服务主线程被长任务拖住时（svn status 1.6s、
+    board/state 9.5s），connect 不会立刻被拒，而是排在 backlog 里等，1 秒
+    根本不够 —— 19:50 那次假死就是这么被误判成"死了"的。端口真关着时
+    connect 走的是 ECONNREFUSED，立刻返回，不吃这个超时。
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(1.0)
+    s.settimeout(PROBE_TIMEOUT)
     try:
         s.connect((host, port))
         return True
@@ -205,29 +211,6 @@ def _read_pid() -> int:
         return 0
 
 
-def _clear_pid_file(reason: str) -> None:
-    """删掉 .ai/server.pid，让下一个实例能拿到单实例锁。
-
-    为什么这件事必须由看门狗做：web_agent 的 `_acquire_instance_lock()`
-    只看「文件里的 PID 还活着吗」—— 它不校验那个进程**是不是 web_agent**。
-    于是只要 PID 文件残留、那个号又被系统复用给了别的程序，服务每次启动都
-    会 `return False` 然后 `exit 1`，**看门狗拉一次死一次，右下角永远是红的**。
-    用户的感受就是"反复重启、怎么都起不来"。
-
-    所以：凡是我们刚把旧实例杀干净、马上要拉新实例之前，先把锁文件清掉。
-    清空的代价只是「理论上可能短暂出现两个实例」，而我们紧接着就杀过一轮；
-    不清的代价是永远起不来 —— 两者不对等。
-    """
-    try:
-        if not os.path.exists(PID_FILE):
-            return
-        old = _read_pid()
-        os.remove(PID_FILE)
-        _log("已清掉残留的 PID 锁文件（原内容 PID=%s，%s）。" % (old or "空", reason))
-    except OSError as e:
-        _log("清 PID 锁文件失败：%s" % e)
-
-
 def _child_tail(lines: int = CHILD_TAIL_LINES) -> list:
     """摘子进程日志最后几行。
 
@@ -265,7 +248,7 @@ def _config_port() -> int:
 
     本文件、`tray.py`、`start.bat` 都只认 AGENT_PORT 环境变量（缺省 8000），
     而服务真正的端口来自 agent_config.json。两者一旦不一致，就是
-    「服务监听 A、这里探 B」→ 每次探测都失败 → 无限重启（历史故障，
+    「服务监听 A、这里探 B」→ 每次探测都失败 → 托盘一直红（历史故障，
     见 md/开机自启-托盘-应用模式.md 第一节）。
 
     这里**只告警、不自动跟随**：自动跟随会让「环境变量 > 配置文件」这条
@@ -287,57 +270,10 @@ def _warn_port_mismatch() -> None:
     want = _config_port()
     if want and want != PORT:
         _log("⚠ 端口不一致：看门狗按 %d 探测，但 agent_config.json 写的是 %d。"
-             "服务会去监听 %d，于是这里永远探不到 → 无限重启。"
+             "服务会去监听 %d，于是这里永远探不到，托盘会一直红。"
              "处理：把 agent_config.json 的 port 改成 %d，"
              "或设 AGENT_PORT=%d 后重启看门狗。"
              % (PORT, want, want, PORT, want))
-
-
-def _kill_stale(port: int = PORT) -> bool:
-    """把还占着端口的 web_agent 旧实例清掉。返回「端口是否已经空出来」。
-
-    为什么要这一步：崩溃有可能留下"进程还在但已不响应"的状态（死锁、
-    卡在 IO），或者干脆是上一轮没退干净的。不清掉的话新进程会因为
-    单实例锁/端口占用直接退出，看门狗就会陷进"启动-立刻退出-再启动"。
-
-    **必须同时匹配 python.exe 和 pythonw.exe**：计划任务是用 `pythonw.exe`
-    起看门狗（`install_autostart.bat`）、看门狗又用 `sys.executable` 拉服务，
-    所以服务的真实进程名叫 `pythonw.exe`。这里以前只写 `python.exe`，
-    结果旧实例一个都杀不掉 —— 端口一直被占着，重启永远不收敛。
-    （`tray.py` 的同一段逻辑写法是对的，可以对照。）
-    """
-    if os.name == "nt":
-        ps = ("Get-CimInstance Win32_Process -Filter "
-              "\"name='python.exe' OR name='pythonw.exe'\" | "
-              "Where-Object { $_.CommandLine -like '*web_agent.py*' } | "
-              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
-              "-ErrorAction SilentlyContinue }")
-        try:
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                           capture_output=True, timeout=20,
-                           creationflags=0x08000000)     # CREATE_NO_WINDOW
-        except Exception as e:
-            _log("清理旧进程失败：%s" % e)
-    # 等端口真的让出来。Windows 上进程退出和端口释放不是同一时刻。
-    end = time.time() + 12
-    freed = False
-    while time.time() < end:
-        if not _port_listening(port):
-            freed = True
-            break
-        time.sleep(0.4)
-    if not freed:
-        # 端口还被占着就**不清**锁文件。清了会出现两个实例同时跑：
-        # 每个都会拉起一条微信长轮询，同一条消息被回两遍（见
-        # web_agent._acquire_instance_lock 的注释）——这比"起不来"更糟。
-        # 这时保留锁，让新实例自己退出，日志里也留下证据。
-        _log("旧实例没清干净：端口 %d 仍被占用，本次不清 PID 锁，"
-             "避免同时跑两个实例重复回微信。" % port)
-        return False
-    # 杀干净了才清锁：残留的 PID 号万一被系统复用给别的程序，
-    # web_agent 的单实例锁会把后继实例全挡回去，导致拉一次死一次。
-    _clear_pid_file("刚清理过旧实例")
-    return True
 
 
 def _resolve_python() -> str:
@@ -370,8 +306,8 @@ def _resolve_python() -> str:
 def _launch() -> subprocess.Popen | None:
     """拉起服务。返回子进程对象，失败返回 None。
 
-    和 start.bat 的关键差异：这里**不阻塞**（Popen 立刻返回），所以看门狗
-    能继续盯着它；同时不经过 cmd，没有 `pause` 把进程挂住。
+    和 start.bat 的关键差异：这里**不阻塞**（Popen 立刻返回），所以 `--once`
+    拉起后能立刻往下走；同时不经过 cmd，没有 `pause` 把进程挂住。
 
     输出重定向到 .ai/watchdog-child.log：服务自己的 agent.log 只记 handler
     异常，标准输出里的启动报错、Python traceback 都在这里。
@@ -481,7 +417,8 @@ def _tray_running() -> bool:
     m = _mutex_exists(TRAY_MUTEX)
     if m is not None:
         return m
-    ps = ("Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" | "
+    ps = (_PS_PROC_QUERY +
+          "-Filter \"name='python.exe' OR name='pythonw.exe'\" | "
           "Where-Object { $_.CommandLine -like '*tray.py*' } | "
           "ForEach-Object { $_.ProcessId }")
     try:
@@ -574,44 +511,20 @@ def _launch_tray() -> subprocess.Popen | None:
 # 主循环
 # ---------------------------------------------------------------------------
 
-def check_once(proc: subprocess.Popen | None = None) -> tuple[bool, subprocess.Popen | None]:
-    """检查一次。返回 (是否活着, 用到的子进程对象)。
-
-    存活判定见文件头注释；三个条件里 **端口是最硬的证据** —— 只要 8000 上
-    有服务在答应，就算 PID 文件写错了、子进程句柄丢了，也不该重启。
-    """
-    if proc is not None and proc.poll() is not None:
-        # 我们亲手拉起的那条已经退出：最直接的死亡信号，不用再探端口。
-        _log("服务进程已退出（exit code = %s）" % proc.returncode)
-        _log_child_error("退出原因（子进程输出的最后几行）：")
-        return False, None
-
-    if _port_listening():
-        return True, proc
-
-    # 端口没人听。可能是正在启动（还没 listen），也可能是真死了。
-    # 交给调用方连续判断，这里只报"看起来不在"。
-    return False, proc
-
-
 def run_forever() -> int:
-    # 单实例：两个计划任务 / 重复双击都会各拉一个，多实例会互相抢着重启服务，
-    # 也会让"托盘该由谁拉起"变得不确定（见 _acquire_guard 的注释）。
+    # 单实例：两个计划任务 / 重复双击都会各拉一个，多实例会让"托盘该由谁拉起"
+    # 变得不确定（见 _acquire_guard 的注释）。
     global _GUARD
     _GUARD = _acquire_guard()
     if _GUARD is None:
         _log("已有看门狗在运行（单实例互斥体已存在），本进程退出。")
         return 0
 
-    _log("看门狗启动。端口 %d，每 %.0fs 检查一次，连续 %d 次异常才重启。"
-         % (PORT, CHECK_INTERVAL, FAIL_THRESHOLD))
+    _log("看门狗启动（只观察，不重启）。端口 %d，每 %.0fs 探测一次。"
+         % (PORT, CHECK_INTERVAL))
     _log("日志：%s" % LOG_FILE)
     _warn_port_mismatch()
 
-    proc: subprocess.Popen | None = None
-    fails = 0                 # 连续探测失败次数
-    backoff = RESTART_BACKOFF_MIN   # 下次拉起失败后的等待（1,2,4,8…封顶 60）
-    up_since = 0.0            # 服务从什么时候开始连续活着（用来判断"稳定"）
     tray_backoff = TRAY_BACKOFF_MIN  # 下次补托盘的等待（30,60,…封顶 300）
     last_tray = 0.0           # 上次尝试拉起托盘的时间
 
@@ -620,13 +533,15 @@ def run_forever() -> int:
     _launch_tray()
     last_tray = time.time()
 
-    # 启动时先看看有没有已经在跑的实例，别无缘无故杀它
     if _port_listening():
         pid = _read_pid()
         _log("检测到服务已在运行（端口 %d，PID 文件=%s），开始监控。" % (PORT, pid or "无"))
-        fails = 0
     else:
-        _log("启动时服务没在跑，先拉一次。")
+        _log("启动时端口 %d 没有监听。看门狗只记录不拉起，需要服务请手动跑 start.bat。"
+             % PORT)
+
+    fails = 0          # 连续探测失败次数
+    reported = False   # 这一轮"无响应"记过没有：记过就不再每 4 秒刷一行
 
     while True:
         try:
@@ -640,67 +555,23 @@ def run_forever() -> int:
                     _launch_tray()
                     tray_backoff = min(tray_backoff * 2, TRAY_BACKOFF_MAX)
 
-            alive, proc = check_once(proc)
-            if alive:
-                if fails:
-                    _log("服务恢复正常。")
+            if _port_listening():
+                if reported:
+                    _log("服务恢复响应（端口 %d）。" % PORT)
+                    reported = False
                 fails = 0
-                if up_since == 0.0:
-                    up_since = time.time()
-                # 只有稳定跑够 STABLE_SECONDS 才把退避收回 1s。否则「起来几秒
-                # 又崩」会一直按 1s 重试，等于没退避 —— 那正是拖死整机的形态。
-                if time.time() - up_since >= STABLE_SECONDS and backoff != RESTART_BACKOFF_MIN:
-                    _log("服务已稳定运行 %.0fs，重启退避回到 %.1fs。"
-                         % (STABLE_SECONDS, RESTART_BACKOFF_MIN))
-                    backoff = RESTART_BACKOFF_MIN
                 time.sleep(CHECK_INTERVAL)
                 continue
 
             fails += 1
-            if fails < FAIL_THRESHOLD:
-                # 可能只是刚启动还没 listen，再给一轮机会
-                if proc is None:
-                    _log("未检测到服务（%d/%d），继续观察…" % (fails, FAIL_THRESHOLD))
-                time.sleep(CHECK_INTERVAL)
-                continue
-
-            # ---- 确认死亡，准备重启 ----
-            _log("服务已死亡（连续 %d 次探测失败），开始恢复…" % fails)
-            up_since = 0.0
-            if not _kill_stale():
-                # 旧实例还在占端口：这时硬拉新实例只会多出一个进程（重复回微信），
-                # 所以让这一轮空转，下一轮再杀一次。冻结的进程通常是杀不掉的那类，
-                # 日志里已经点明了，用户也看得懂。
-                _log("旧实例仍占着端口，%.1fs 后再试。" % backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
-                continue
-            proc = _launch()
-            fails = 0
-
-            if proc is None:
-                _log("拉起失败（进程没起来），%.1fs 后重试。" % backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
-                continue
-
-            if _wait_ready(proc):
-                # 注意：这里**不能**把 backoff 收回 1s —— 端口监听成功只说明
-                # "这次起来了"，起来几秒又崩的话按 1s 重试等于没退避。
-                # 收回退避由上面「稳定运行 STABLE_SECONDS」那条统一负责。
-                _log("服务已恢复（PID %d，端口 %d 已监听）。" % (proc.pid, PORT))
-            else:
-                code = proc.poll()
-                _log("拉起后 %.0fs 内端口仍未就绪（进程%s），%.1fs 后再试。"
-                     % (START_TIMEOUT,
-                        "退出码 %s" % code if code is not None else "仍在运行",
-                        backoff))
-                _log_child_error("这次启动失败，子进程输出如下：")
-                proc = None
-                time.sleep(backoff)
-                backoff = min(backoff * 2, RESTART_BACKOFF_MAX)
-                continue
-
+            # 单次探不到很正常，连续失败才值得记；记过就安静等它自己好。
+            if fails >= FAIL_THRESHOLD and not reported:
+                reported = True
+                pid = _read_pid()
+                _log("服务无响应（连续 %d 次探测失败，端口 %d）。PID 文件=%s（%s）。"
+                     "看门狗不自动重启：要恢复请手动跑 start.bat。"
+                     % (fails, PORT, pid or "无",
+                        "进程还在，多半是卡住了" if _pid_alive(pid) else "进程已不在"))
             time.sleep(CHECK_INTERVAL)
 
         except KeyboardInterrupt:
@@ -713,21 +584,20 @@ def run_forever() -> int:
 
 def main(argv: list[str]) -> int:
     if "--once" in argv:
-        # 给计划任务/手动检查用：不常驻，看一眼，死了就拉起来然后退出
+        # 开机自启用的（install_autostart.bat 的 WRAPBOOT）：看一眼，没在跑就
+        # 拉一次，然后退出。**不杀任何进程** —— 端口上已经有人应答就说明服务
+        # 活着，这里碰它就是 2026-11-28 那次事故的翻版。
         _warn_port_mismatch()
         if _port_listening():
             _log("服务在运行（端口 %d）。" % PORT)
             return 0
-        _log("服务没在运行，执行一次恢复。")
-        if not _kill_stale():
-            _log("旧实例仍占着端口，本次不拉起新实例。")
-            return 1
+        _log("服务没在运行，拉起一次（不动任何已有进程）。")
         proc = _launch()
         if proc is None:
             _log_child_error("拉起失败，子进程输出如下：")
             return 1
         ok = _wait_ready(proc)
-        _log("恢复%s。" % ("成功" if ok else "失败，请看 watchdog-child.log"))
+        _log("拉起%s。" % ("成功" if ok else "失败，请看 watchdog-child.log"))
         if not ok:
             _log_child_error("这次启动失败，子进程输出如下：")
         return 0 if ok else 1

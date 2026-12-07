@@ -16,6 +16,7 @@
 原版用 `svn status --xml -q`：一次命令覆盖**所有**工作副本（55 个副本约 2s），
 按 `<entry` 分块取属性 —— 比切文本列稳得多，路径含空格 / 编码 / 换行排版都不怕。
 """
+import platform_compat as _plat
 import json
 import os
 import re
@@ -62,7 +63,7 @@ def to_slash(p) -> str:
 def lower(p) -> str:
     """Windows 上路径比较不分大小写。"""
     s = to_slash(p)
-    return s.lower() if os.name == "nt" else s
+    return _plat.casefold(s)
 
 
 def join_path(a, b) -> str:
@@ -112,6 +113,14 @@ def wc_of_path(file_path, roots):
 
 
 def is_dir(p) -> bool:
+    """路径是不是目录。远程路径走 `_RFS` 缓存（`probe_remote` 批量填的）。"""
+    s = to_slash(p or "")
+    if s.startswith("ssh://"):
+        hit = _RFS.get(lower(s.rstrip("/")))
+        if hit is None:
+            probe_remote([s])
+            hit = _RFS.get(lower(s.rstrip("/")))
+        return bool(hit and hit[0])
     try:
         return os.path.isdir(p)
     except OSError:
@@ -164,6 +173,8 @@ def find_wc_root_upward(path, max_up=8) -> str:
     `Working Copy Root Path` 这么报的）—— 只向下找就会得出
     「这里不是 SVN 工作副本」这种明显错误的结论。
     """
+    if is_remote(path):
+        return remote_wc_root(path)
     cur = os.path.abspath(str(path or "."))
     for _ in range(max(1, int(max_up))):
         if os.path.isdir(os.path.join(cur, ".svn")):
@@ -253,20 +264,31 @@ def find_working_copies(start_dirs, depth=2, nested_depth=0,
     exclude = exclude_set(exclude_dirs)
     now = time.time()
     dirs = [d for d in (start_dirs or []) if d]
+    rdirs = [d for d in dirs if is_remote(d)]
+    if rdirs:
+        # 远程不能逐层 listdir（那是逐层 SSH）；一条命令交回远程 shell 找
+        return remote_working_copies(rdirs, depth, nested_depth, exclude, force)
     sig = "d%d|n%d|%s|%s" % (int(depth), int(nested_depth),
                              "|".join(lower(d) for d in dirs),
                              ",".join(sorted(exclude)))
-    if cache_file and not force:
-        got = _wc_cache_load(cache_file, sig)
-        if got is not None:
-            return got
-
     mkey = (tuple(sorted(lower(d) for d in dirs)),
             int(depth), int(nested_depth), tuple(sorted(exclude)))
+
+    # 进程内缓存优先，**必须在 cache_file 分支之前**。
+    # 以前这段在 cache_file 分支后面，而那个分支命中就 `return got` ——
+    # 于是走 cache_file 的调用方（`_status_compute` 每次刷新都走）永远用不到
+    # 进程内这份，每次都重新读一遍 json 再重算 sig。291 个副本的清单
+    # 一次十几毫秒，刷新几十次就是白花。
     if use_cache and not force:
         hit = _WC_CACHE.get(mkey)
         if hit and now - hit[0] < _WC_CACHE_TTL:
             return [dict(x) for x in hit[1]]
+
+    if cache_file and not force:
+        got = _wc_cache_load(cache_file, sig)
+        if got is not None:
+            _WC_CACHE[mkey] = (now, [dict(x) for x in got])
+            return got
 
     out = []
     seen = set()
@@ -331,14 +353,735 @@ def find_working_copies(start_dirs, depth=2, nested_depth=0,
 
 DEFAULT_TIMEOUT = 90
 
+# ---------------------------------------------------------------------------
+# 远程工作区（ssh://）
+# ---------------------------------------------------------------------------
+# 远程工作区在插件里就是一个字符串：`ssh://user@host:22/D:/workspace/jv`。
+# **命令必须在那台机器上跑**，路径也必须翻译成它认的样子。
+#
+# 2026-12 之前没有这层：`find_wc_root_upward` 拿 `os.path.abspath("ssh://…")` 拼到
+# 进程 cwd 上，一路向上找到本机的 web 目录；随后 `svn status` 对 ssh:// 报错、代码
+# 回落到 `up_root`（本机 web），于是 jv 面板扫的是**本机**副本 —— 标题写「5 项改动
+# （未纳入版本 5）」，树却是空的（`is_under` 对着 ssh:// 一条都不成立）。
+#
+# 这里的规矩只有一条：远程路径**要么走远程、要么明确报错**，绝不悄悄回落到本机。
+# 本机路径完全不走下面的分支（`is_remote()` 为假就原样走老代码）。
+
+REMOTE_SCHEME = "ssh://"
+
+#: 已解析过的远程工作区：`lower(ws)` → (ws, cfg)。命中率接近 100%（条目路径都在
+#: 同一个工作区里），避免每个条目都去读一次 agent_config.json。
+_WS_KNOWN: dict = {}
+_WS_KNOWN_MAX = 64
+
+#: 远程路径的文件系统事实：`lower(path)` → (is_dir, has_svn)。由 `probe_remote`
+#: 一条命令批量填，`is_dir()` 命中就不再单条往返。
+_RFS: dict = {}
+_RFS_MAX = 4000
+
+
+def _sshw():
+    """惰性 import：ssh_workspace 会拖进 paramiko，本地工作区不该付这个启动成本。"""
+    import ssh_workspace
+    return ssh_workspace
+
+
+def _sshs():
+    import ssh_search
+    return ssh_search
+
+
+def is_remote(p) -> bool:
+    """是不是 `ssh://` 远程工作区标识（本机路径一律 False）。"""
+    return to_slash(p or "").startswith(REMOTE_SCHEME)
+
+
+def _is_win_root(root) -> bool:
+    """远程根是不是盘符写法（`D:` / `/D:/`）。只凭这一个特征决定用哪套 shell。"""
+    return bool(re.match(r"^/?[a-zA-Z]:", to_slash(root or "")))
+
+
+def remote_ctx(p):
+    """`ssh://…` → `{"ws": 工作区根, "cfg": 连接配置}`；本机路径 / 没注册 → None。
+
+    `ws` 用**注册过的**那一串（`ssh_workspace.target()` 认的就是它），查询可能是
+    工作区里的子路径，所以先拿已解析过的工作区前缀匹配，再去尾逐级找。
+    """
+    s = to_slash(p or "").rstrip("/")
+    if not s.startswith(REMOTE_SCHEME):
+        return None
+    key = lower(s)
+    for lk, (ws, cfg) in list(_WS_KNOWN.items()):
+        if key == lk or key.startswith(lk + "/"):
+            return {"ws": ws, "cfg": cfg}
+    sshw = _sshw()
+    cur = s
+    for _ in range(12):
+        try:
+            cfg = sshw.target(cur)
+        except Exception:                              # noqa: BLE001 配置读不出来也不能崩
+            cfg = None
+        if cfg:
+            if len(_WS_KNOWN) > _WS_KNOWN_MAX:
+                _WS_KNOWN.clear()
+            _WS_KNOWN[lower(cur)] = (cur, cfg)
+            return {"ws": cur, "cfg": cfg}
+        head, sep, tail = cur.partition("://")
+        cut = tail.rfind("/")
+        if not sep or cut <= 0:
+            return None
+        cur = (head + sep + tail[:cut]).rstrip("/")
+        if cur.endswith("://"):
+            return None
+    return None
+
+
+def _remote_root(ctx) -> str:
+    """远程工作区在**那台机器上**的根（Windows 去掉盘符前的斜杠）。"""
+    root = to_slash((ctx or {}).get("cfg", {}).get("root") or "/").rstrip("/")
+    return root.lstrip("/") if _is_win_root(root) else root
+
+
+def to_plain(p) -> str:
+    """`ssh://…` → 那台机器上的本机路径（Windows `D:/a/b`，POSIX `/home/x`）。"""
+    s = to_slash(p or "").rstrip("/")
+    if not s.startswith(REMOTE_SCHEME):
+        return s
+    ctx = remote_ctx(s)
+    if not ctx:
+        return s
+    rest = s[len(ctx["ws"]):]
+    root = _remote_root(ctx)
+    return (root + rest) or root
+
+
+def from_plain(ctx, plain) -> str:
+    """远程 svn 输出里的路径 → `ssh://` 标识。
+
+    必须转：树、归属判定（`is_under` / `wc_of_path`）和界面都按 `ssh://` 这一种
+    形式走。不转就会重演「roots 是 ssh://、entries 是 D:\\…，一条都对不上」。
+    """
+    p = to_slash(plain or "").rstrip("/")
+    if not p or is_remote(p) or not ctx:
+        return p
+    root = _remote_root(ctx)
+    if not root:
+        return p
+    if lower(p) == lower(root):
+        return ctx["ws"]
+    if lower(p).startswith(lower(root) + "/"):
+        return ctx["ws"] + p[len(root):]
+    return "%s/%s" % (ctx["ws"], p.lstrip("/"))
+
+
+def _sh_quote(p) -> str:
+    """POSIX shell 单引号。"""
+    return "'" + str(p).replace("'", "'\\''") + "'"
+
+
+def _cmd_quote(p) -> str:
+    """cmd.exe 的引号：有空格 / 特殊字符才加双引号。
+
+    路径统一走 `to_slash`（正斜杠），避开了「反斜杠紧贴收尾引号把引号吃掉」
+    这个 cmd 老坑；路径里真有 `"` 就按 cmd 的规矩写成 `""`。
+    """
+    s = str(p)
+    if not s or re.search(r'[\s"&|<>^()]', s):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def _ps_quote(p) -> str:
+    """PowerShell 单引号字面量（内部 `'` 写两遍）。"""
+    return "'" + str(p).replace("'", "''") + "'"
+
+
+def _shell_of(cfg) -> dict:
+    win = _is_win_root((cfg or {}).get("root") or "")
+    return {"win": win, "quote": _cmd_quote if win else _sh_quote}
+
+
+def remote_run(cfg, cmd, timeout=DEFAULT_TIMEOUT) -> tuple:
+    """在远程跑一条命令 → (退出码, stdout, stderr)；连不上时返回 -1 + 原因。
+
+    用 `ssh_search.run_cancellable`（边跑边 64KB 一张地读）而不是 `run`：
+    `run` 是 `recv_exit_status()` + `out.read()` —— 输出超过 SSH 通道窗口
+    （约 2MB）时远程进程写不进缓冲区会**卡住不退出**，这边就永远等下去。
+    实测 `svn diff` 一个 15MB 的文件直接把整条请求挂到 600 秒不动。
+    """
+    try:
+        ss = _sshs()
+        fn = getattr(ss, "run_cancellable", None) or ss.run
+        rc, out, err = fn(cfg, cmd, timeout=timeout)
+    except Exception as e:                             # noqa: BLE001
+        return (-1, "", "远程执行失败：%s: %s" % (type(e).__name__, e))
+    return (rc, out, err)
+
+
+#: 远程命令串上限：cmd.exe 一条命令 8191 字符，留点余量。超了**报错**，
+#: 不截断 —— 截断的 svn 命令行会静默少操作几个路径。
+REMOTE_CMD_MAX = 7000
+
+
+def run_svn_remote(ctx, args, timeout=DEFAULT_TIMEOUT) -> dict:
+    """在远程跑一条 svn，返回值和 `run_svn()` 完全一样（上层不用分叉）。"""
+    cfg = ctx.get("cfg") or {}
+    sh = _shell_of(cfg)
+    parts = []
+    for a in (args or []):
+        a = str(a)
+        parts.append(sh["quote"](to_plain(a) if is_remote(a) else a))
+    body = "svn " + " ".join(parts)
+    # `cd` 落在**工作区根**上，不落在调用方给的 cwd 上：cwd 常常是一个文件
+    # （`do_revert` 传的就是文件路径），`cd /d <文件>` 会在 stderr 里留一句
+    # 「系统找不到指定的路径」，看起来像出错。参数全是绝对路径，cwd 只影响
+    # 相对路径，用工作区根最稳。
+    base = to_plain(ctx.get("ws") or "")
+    if sh["win"]:
+        # `cd /d` 才跨盘；用 `&` 不用 `&&` —— 就算 cd 失败，参数全是绝对路径，
+        # svn 照样能跑，svn 自己的报错比 cmd 的「系统找不到指定的路径」有用。
+        cmd = "cd /d %s & %s" % (sh["quote"](base), body)
+    else:
+        cmd = "cd %s && %s" % (sh["quote"](base), body)
+    if len(cmd) > REMOTE_CMD_MAX:
+        return {"code": 1, "stdout": "", "stderr": "",
+                "error": "远程 svn 命令行太长（%d 字符，上限 %d），请分批操作"
+                         % (len(cmd), REMOTE_CMD_MAX)}
+    rc, out, err = remote_run(cfg, cmd, timeout=timeout)
+    return {"code": rc, "stdout": out, "stderr": err,
+            "error": None if rc == 0 else (err or out or "").strip()[:2000]}
+
+
+def remote_wc_root(p, timeout=DEFAULT_TIMEOUT) -> str:
+    """远程路径所属的工作副本根（`ssh://` 形式）；不在任何副本里 → 空串。
+
+    用 `svn info --show-item wc-root` 一次问出来（1.9+），比逐级探测 `.svn`
+    少 N 次 SSH 往返。**失败就是失败**，不回落到本机路径向上找。
+    """
+    ctx = remote_ctx(p)
+    if not ctx:
+        return ""
+    plain = to_plain(p)
+    if not plain:
+        return ""
+    r = run_svn_remote(ctx, ["info", "--show-item", "wc-root", plain],
+                       timeout=timeout)
+    if (r.get("code") or 0) != 0:
+        return ""
+    for line in reversed((r.get("stdout") or "").splitlines()):
+        line = line.strip()
+        if line:
+            return from_plain(ctx, line)
+    return ""
+
+
+#: 探一次的路径条数上限。一条 `if exist` 大概 60 字符，20 条刚好在一屏内，
+#: 又不会因为某个路径特别长顶到 `REMOTE_CMD_MAX`。
+_PROBE_CHUNK = 20
+
+
+def probe_remote(paths, timeout=DEFAULT_TIMEOUT) -> None:
+    """一条远程命令测一批路径：是不是目录、是不是工作副本根。
+
+    为什么必须批：`is_dir()` 是**逐条目**调的（一次 status 几十个条目），
+    一条一往返就是几十次 SSH、十几秒。批完落进 `_RFS`，`is_dir()` 直接命中。
+    本机路径忽略（不是远程的条目不该为别人的探测付钱）。
+    """
+    groups: dict = {}
+    for p in (paths or []):
+        s = to_slash(p or "").rstrip("/")
+        if not s.startswith(REMOTE_SCHEME) or lower(s) in _RFS:
+            continue
+        groups.setdefault(s, None)
+    if not groups:
+        return
+    by_ws: dict = {}
+    for s in groups:
+        ctx = remote_ctx(s)
+        if ctx:
+            by_ws.setdefault(ctx["ws"], []).append(s)
+    for ws, items in by_ws.items():
+        ctx = remote_ctx(ws)
+        if not ctx:
+            continue
+        for i in range(0, len(items), _PROBE_CHUNK):
+            _probe_chunk(ctx, items[i:i + _PROBE_CHUNK], timeout)
+
+
+def _probe_chunk(ctx, chunk, timeout=DEFAULT_TIMEOUT) -> None:
+    cfg = ctx.get("cfg") or {}
+    win = _shell_of(cfg)["win"]
+    lines = []
+    for idx, s in enumerate(chunk):
+        plain = to_plain(s)
+        if win:
+            lines.append("if exist %s (echo D%d) else (echo F%d)"
+                         % (_cmd_quote(plain + "/*"), idx, idx))
+            lines.append("if exist %s (echo S%d)"
+                         % (_cmd_quote(plain + "/.svn/*"), idx))
+        else:
+            lines.append("if [ -d %s ]; then echo D%d; else echo F%d; fi"
+                         % (_sh_quote(plain), idx, idx))
+            lines.append("if [ -d %s ]; then echo S%d; fi"
+                         % (_sh_quote(plain + "/.svn"), idx))
+    rc, out, err = remote_run(cfg, " & ".join(lines) if win else "\n".join(lines),
+                              timeout=timeout)
+    if rc != 0 and not out:
+        # 探测失败不写缓存：下次还会重试，而不是把「测不出来」固化成「不是目录」
+        return
+    is_dir_at = {}
+    svn_at = set()
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if len(line) < 2:
+            continue
+        try:
+            idx = int(line[1:])
+        except ValueError:
+            continue
+        if 0 <= idx < len(chunk):
+            if line[0] in "DF":
+                is_dir_at[idx] = line[0] == "D"
+            elif line[0] == "S":
+                svn_at.add(idx)
+    if len(_RFS) > _RFS_MAX:
+        _RFS.clear()
+    for idx, s in enumerate(chunk):
+        if idx in is_dir_at:
+            _RFS[lower(s)] = (is_dir_at[idx], idx in svn_at)
+
+
+def remote_working_copies(dirs, depth=2, nested_depth=0, exclude=None,
+                          force=False) -> list:
+    """远程版的 `find_working_copies()`：**一条命令**列完。
+
+    本机那套是逐层 `os.listdir`，远程等价物是逐层 SSH —— 不可能这么干。
+    这里按「有没有 `.svn`」交给对方的 shell 一次问完：
+      · Windows 用 PowerShell `Get-ChildItem -Depth`（有深度上限，不会把整棵
+        AOSP 树拖下来）
+      · POSIX 用 `find -maxdepth … -name .svn`
+    结果进 `_WC_CACHE`（进程内 60 秒）。远程**不落盘**持久缓存：写远程文件
+    要额外的失败分支，而这份清单本来就只省一次遍历。
+    """
+    key = ("remote", tuple(lower(d) for d in dirs), int(depth or 0),
+           int(nested_depth or 0))
+    now = time.time()
+    if not force:
+        hit = _WC_CACHE.get(key)
+        if hit and now - hit[0] < _WC_CACHE_TTL:
+            return [dict(x) for x in hit[1]]
+
+    out, seen = [], set()
+    for d in dirs:
+        ctx = remote_ctx(d)
+        if not ctx:
+            continue
+        cfg = ctx.get("cfg") or {}
+        win = _shell_of(cfg)["win"]
+        # 只探 `depth` 层，**不加** `nested_depth`：实测 jv 上 -Depth 3 是 3 秒，
+        # -Depth 5 要 26 秒，而两层往下**一个副本都没多找到**（都是 62 个）。
+        # 更深的嵌套副本由 `nested_wc_roots()` 按「svn 报的未纳管目录」补探，
+        # 那才是本机那套的分工 —— 别为了省一次补探把每次刷新拖到半分钟。
+        max_depth = max(1, int(depth or 0))
+        base = to_plain(d)
+        if win:
+            cmd = ("powershell -NoProfile -Command \""
+                   "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                   "Get-ChildItem -LiteralPath %s -Directory -Force "
+                   "-ErrorAction SilentlyContinue -Depth %d | "
+                   "Where-Object { Test-Path -LiteralPath "
+                   "(Join-Path $_.FullName '.svn') } | "
+                   "ForEach-Object { $_.FullName }\"" % (_ps_quote(base), max_depth))
+        else:
+            cmd = "find %s -maxdepth %d -type d -name .svn -print" % (
+                _sh_quote(base), max_depth + 1)
+        rc, so, se = remote_run(cfg, cmd, timeout=180)
+        if rc != 0 and not (so or "").strip():
+            continue
+        for line in (so or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if not win and line.endswith("/.svn"):
+                line = line[:-len("/.svn")]
+            root = from_plain(ctx, line)
+            k = lower(root)
+            if not root or k in seen:
+                continue
+            seen.add(k)
+            rel = ""
+            lws = lower(ctx["ws"])
+            if k.startswith(lws + "/"):
+                rel = root[len(ctx["ws"]) + 1:]
+            out.append({"root": root, "name": base_name(root), "rel": rel})
+
+    _WC_CACHE[key] = (now, [dict(x) for x in out])
+    return out
+
+
+def _remote_append_targets(args, items, max_len) -> tuple:
+    """远程版的 `append_targets()`：临时文件必须落**在那台机器上**。
+
+    本机写一个文件、再把本机路径交给远程 svn，等于让远程去读一个不存在的路径
+    （svn 报 E200002，报错里完全看不出是"路径在另一台机器"）。文件写在远程
+    工作区的 `.ai/temp/svn_tools/` 下，用完由 `_cleanup_tmp` 远程删。
+    返回的临时文件路径是 `ssh://` 形式 —— 调用方的删除逻辑才认得出这是远程的。
+    """
+    total = sum(len(p) + 1 for p in items)
+    if total <= max_len:
+        return list(args) + items, ""
+    ctx = remote_ctx(items[0])
+    if not ctx:
+        return list(args) + items, ""
+    cfg = ctx.get("cfg") or {}
+    win = _shell_of(cfg)["win"]
+    d = _remote_root(ctx).rstrip("/") + "/.ai/temp/svn_tools"
+    plain = "%s/targets-%d.txt" % (d, int(time.time() * 1000))
+    if win:
+        wd = d.replace("/", "\\")
+        mk = "if not exist %s mkdir %s" % (_cmd_quote(wd), _cmd_quote(wd))
+    else:
+        mk = "mkdir -p %s" % _sh_quote(d)
+    remote_run(cfg, mk, timeout=30)
+    body = "\n".join(to_plain(p) for p in items) + "\n"
+    try:
+        _sshw().write_bytes(cfg, plain, body.encode("utf-8"))
+    except Exception:                                  # noqa: BLE001
+        # 写不进去就退回内联：命令可能超长，但至少不是静默少提交几个路径
+        return list(args) + items, ""
+    tmp = from_plain(ctx, plain)
+    return list(args) + ["--targets", tmp], tmp
+
+
+def _read_remote_children(dir_path, exclude_dirs=None, max_children=200) -> dict:
+    """远程版的 `read_unversioned_children()`：一层列完，`isDir` 一起带回来。
+
+    一次往返 —— 名字和「是不是目录」必须同一条命令取，分两次就是两倍延迟
+    加上"列完又变了"的不一致。
+    """
+    ctx = remote_ctx(dir_path)
+    if not ctx:
+        return {"children": [], "hidden": 0,
+                "error": "不是注册过的远程工作区：%s" % dir_path}
+    cfg = ctx.get("cfg") or {}
+    win = _shell_of(cfg)["win"]
+    base = to_plain(dir_path)
+    if win:
+        cmd = ("powershell -NoProfile -Command \""
+               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+               "Get-ChildItem -LiteralPath %s -Force -ErrorAction Stop | "
+               "ForEach-Object { $(if ($_.PSIsContainer) {'D|'} else {'F|'}) "
+               "+ $_.Name }\"" % _ps_quote(base))
+    else:
+        cmd = (
+            "find %s -mindepth 1 -maxdepth 1 -exec sh -c "
+            "'for f; do if [ -d \"$f\" ]; then echo \"D|${f##*/}\"; "
+            "else echo \"F|${f##*/}\"; fi; done' _ {} +" % _sh_quote(base))
+    rc, out, err = remote_run(cfg, cmd, timeout=60)
+    if rc != 0:
+        return {"children": [], "hidden": 0,
+                "error": (err or out or "").strip()[:500] or "远程列目录失败"}
+    exclude = exclude_set(exclude_dirs)
+    dirs, files = [], []
+    for line in (out or "").splitlines():
+        if "|" not in line:
+            continue
+        kind, name = line.split("|", 1)
+        name = name.strip()
+        if not name or name.lower() in exclude:
+            continue
+        d = kind.strip().upper() == "D"
+        (dirs if d else files).append({
+            "name": name, "path": join_path(dir_path, name), "isDir": d,
+            "status": "unversioned", "lazy": d})
+    dirs.sort(key=lambda it: natural_key(it["name"]))
+    files.sort(key=lambda it: natural_key(it["name"]))
+    all_items = dirs + files
+    limit = max(1, int(max_children or 200))
+    shown = all_items[:limit]
+    return {"children": shown, "hidden": max(0, len(all_items) - len(shown)),
+            "error": None}
+
+
+def remove_remote(p) -> bool:
+    """删掉一个远程文件（`--targets` / propset 用的临时文件）。失败返回 False，不抛。
+
+    直接复用 `delete_remote`：cmd 那句 `if exist X del /f /q X` 实测返回 0 却
+    没删掉文件（`svn:ignore` 的临时文件就这么留在了 `ai_test` 下），而
+    `delete_remote` 是删完再用 `Test-Path` 复判一次的写法，靠得住。临时文件
+    留着不会被 svn 报错，只会慢慢变成工作副本里的垃圾 —— 这种错最难被发现。
+    """
+    ok_n, _fails = delete_remote([p], timeout=30)
+    return ok_n > 0
+
+
+#: 一次 `probe_kinds` 的路径条数上限：一条命令里塞 20 条 `Test-Path`，
+#: 长度还稳稳在 `REMOTE_CMD_MAX` 之内。
+_KIND_CHUNK = 20
+
+
+def probe_kinds(paths, timeout=DEFAULT_TIMEOUT) -> dict:
+    """批量问「存在吗、是文件还是目录」→ `{lower(path): "dir"/"file"/""}`。
+
+    为什么不复用 `probe_remote`：那个函数把「不存在」和「是文件」都记成
+    `is_dir=False`（它只回答 `is_dir()` 的布尔问题）。`_pick_existing_roots`
+    却必须把「已经被删掉」和「还在、但不是工作副本」分开 —— 前者跳过即可，
+    后者要报出来，混在一起就会把好好的副本当垃圾跳过。
+    """
+    out = {}
+    by_ws = {}
+    for p in (paths or []):
+        s = to_slash(p or "").rstrip("/")
+        if not s.startswith(REMOTE_SCHEME):
+            continue                                   # 本机路径不归这里管
+        ctx = remote_ctx(s)
+        if ctx:
+            by_ws.setdefault(ctx["ws"], []).append(s)
+    for ws, items in by_ws.items():
+        ctx = remote_ctx(ws)
+        if not ctx:
+            continue
+        for i in range(0, len(items), _KIND_CHUNK):
+            _kind_chunk(ctx, items[i:i + _KIND_CHUNK], out, timeout)
+    return out
+
+
+def _kind_chunk(ctx, chunk, out, timeout=DEFAULT_TIMEOUT) -> None:
+    cfg = ctx.get("cfg") or {}
+    if _shell_of(cfg)["win"]:
+        # 回显序号而不是路径：路径里有空格 / 引号 / 中文时，回显再解析最容易
+        # 出错；序号是纯整数，两边按位置对得上就行。
+        names = ",".join(_ps_quote(to_plain(s)) for s in chunk)
+        cmd = ("powershell -NoProfile -Command \""
+               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $i=0; "
+               "foreach ($p in @(%s)) { "
+               "if (Test-Path -LiteralPath $p) { "
+               "if ((Get-Item -LiteralPath $p -Force).PSIsContainer) "
+               "{'D' + $i} else {'F' + $i} } else {'N' + $i}; $i++ }\"" % names)
+    else:
+        cmd = "\n".join(
+            "if [ -d %s ]; then echo D%d; elif [ -e %s ]; then echo F%d; "
+            "else echo N%d; fi"
+            % (_sh_quote(to_plain(s)), i, _sh_quote(to_plain(s)), i, i)
+            for i, s in enumerate(chunk))
+    rc, stdout, _err = remote_run(cfg, cmd, timeout=timeout)
+    if rc != 0 and not stdout:
+        return                                          # 探测失败不写缓存，下次重试
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if len(line) < 2 or line[0] not in "DFN":
+            continue
+        try:
+            idx = int(line[1:])
+        except ValueError:
+            continue
+        if 0 <= idx < len(chunk):
+            out[lower(chunk[idx])] = {"D": "dir", "F": "file", "N": ""}[line[0]]
+
+
+def path_kind(p, timeout=DEFAULT_TIMEOUT) -> str:
+    """单个路径 → `"dir"` / `"file"` / `""`（不存在）。远程走批量探测那条路。"""
+    s = to_slash(p or "").rstrip("/")
+    if not s.startswith(REMOTE_SCHEME):
+        try:
+            if os.path.isdir(p):
+                return "dir"
+            return "file" if os.path.exists(p) else ""
+        except OSError:
+            return ""
+    return probe_kinds([s], timeout=timeout).get(lower(s), "")
+
+
+#: 远程单文件读的上限。base64 走 SSH 通道，8MB 原文 → 约 11MB 文本；
+#: 再大就不是「看一处改动」该付的成本了，直接报错让用户换个做法。
+REMOTE_READ_MAX = 8 * 1024 * 1024
+
+
+def decode_bytes(raw) -> tuple:
+    """字节 → (文本, 编码)。UTF-8 优先，退回 GBK，最后带替换硬解。
+
+    BOM 单独判：不能无脑先试 `utf-8-sig` 再拿同一个编码写回去 —— 没有 BOM 的
+    文件也会被 `utf-8-sig` 编码出一颗 BOM 来，等于给文件平白加了三个字节。
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace"), "utf-8"
+
+
+def remote_read_text(p, timeout=DEFAULT_TIMEOUT) -> tuple:
+    """读远程文件 → (文本, 编码)，契约和 `__init__._read_text_file` 一致。
+
+    必须走 base64 拿**原始字节**：SSH 回来的是文本流，`_decode` 只认 utf-8/gbk，
+    一个 GBK 源文件在传输层就已经坏了，之后怎么猜编码都救不回来。
+    """
+    import base64
+    ctx = remote_ctx(p)
+    if not ctx:
+        raise OSError("不是注册过的远程工作区：%s" % p)
+    cfg = ctx.get("cfg") or {}
+    plain = to_plain(p)
+    if _shell_of(cfg)["win"]:
+        cmd = ("powershell -NoProfile -Command \""
+               "[Convert]::ToBase64String([IO.File]::ReadAllBytes(%s))\""
+               % _ps_quote(plain))
+    else:
+        cmd = "base64 %s" % _sh_quote(plain)
+    rc, stdout, err = remote_run(cfg, cmd, timeout=timeout)
+    if rc != 0:
+        raise OSError((err or stdout or "").strip()[:500] or "远程读文件失败：%s" % p)
+    try:
+        raw = base64.b64decode("".join((stdout or "").split()))
+    except Exception as e:                             # noqa: BLE001 坏响应要变成可读错误
+        raise OSError("远程读文件失败：%s: %s" % (type(e).__name__, e))
+    if len(raw) > REMOTE_READ_MAX:
+        raise OSError("文件太大（%d 字节），远程暂不支持单块还原" % len(raw))
+    return decode_bytes(raw)
+
+
+#: 一条命令能带的 base64 字符数。`REMOTE_CMD_MAX` 是 7000，减掉 PowerShell
+#: 包装的约 200 字符再留余量：4500 个字符 = 3375 字节原文。
+_WRITE_CHUNK = 4500
+
+
+def remote_write_bytes(p, data: bytes, timeout=DEFAULT_TIMEOUT) -> None:
+    """把字节写到远程文件：先写同目录临时文件，成功后再覆盖目标。
+
+    保留 `_write_text_file` 的原子语义 —— 写到一半失败，原文件仍是完整的。
+    分块是必须的：base64 把体积撑到 4/3，`REMOTE_CMD_MAX` 让一个 5KB 的源文件
+    就顶线。这里宁可多发几条命令，也不让「单块还原」对中型文件永久失效；
+    真正超大的文件由 `REMOTE_READ_MAX` 在读的那一步就拦掉了。
+    """
+    import base64
+    ctx = remote_ctx(p)
+    if not ctx:
+        raise OSError("不是注册过的远程工作区：%s" % p)
+    cfg = ctx.get("cfg") or {}
+    win = _shell_of(cfg)["win"]
+    plain = to_plain(p)
+    tmp = plain + ".svnrevert.tmp"
+    b64 = base64.b64encode(data or b"").decode("ascii")
+    chunks = [b64[i:i + _WRITE_CHUNK] for i in range(0, len(b64), _WRITE_CHUNK)] or [""]
+    for i, part in enumerate(chunks):
+        if win:
+            if i == 0:
+                cmd = ("powershell -NoProfile -Command \"[IO.File]::WriteAllBytes(%s,"
+                       "[Convert]::FromBase64String('%s'))\"" % (_ps_quote(tmp), part))
+            else:
+                cmd = ("powershell -NoProfile -Command \""
+                       "$b=[Convert]::FromBase64String('%s');"
+                       "$f=[IO.File]::Open(%s,'Append');"
+                       "$f.Write($b,0,$b.Length);$f.Close()\"" % (part, _ps_quote(tmp)))
+        else:
+            cmd = "printf %%s '%s' | base64 -d %s %s" % (
+                part, ">" if i == 0 else ">>", _sh_quote(tmp))
+        rc, stdout, err = remote_run(cfg, cmd, timeout=timeout)
+        if rc != 0:
+            raise OSError((err or stdout or "").strip()[:500]
+                          or "远程写文件失败（第 %d/%d 块）：%s"
+                             % (i + 1, len(chunks), p))
+    if win:
+        cmd = ("powershell -NoProfile -Command \"Copy-Item -LiteralPath %s "
+               "-Destination %s -Force; Remove-Item -LiteralPath %s -Force\""
+               % (_ps_quote(tmp), _ps_quote(plain), _ps_quote(tmp)))
+    else:
+        cmd = "mv -f %s %s" % (_sh_quote(tmp), _sh_quote(plain))
+    rc, stdout, err = remote_run(cfg, cmd, timeout=timeout)
+    if rc != 0:
+        raise OSError((err or stdout or "").strip()[:500] or "远程替换文件失败：%s" % p)
+
+
+def remote_write_prop_text(p, text, timeout=DEFAULT_TIMEOUT) -> None:
+    """把 svn 属性值写到远程临时文件 —— 给 `propset --file` 读的那种。
+
+    **不能复用 `remote_write_bytes`**：Windows 上的 svn 按系统 ANSI 代码页
+    （中文机器是 GBK）去读 `--file`，我们写 UTF-8 进去，它会把字节直接当 GBK
+    解释，`测试日志` 就变成 `娴嬭瘯鏃ュ織` 存进仓库属性。实测已经这么坏过一次，
+    而且是「看着 propset 成功、值却读不懂」的那种坏。
+
+    POSIX 那边 locale 基本是 UTF-8，原样写即可。属性值通常只有几十字节，
+    这里不做分块，超长直接报错（正常 ignore 列表不会到那个量级）。
+    """
+    import base64
+    ctx = remote_ctx(p)
+    if not ctx:
+        raise OSError("不是注册过的远程工作区：%s" % p)
+    cfg = ctx.get("cfg") or {}
+    plain = to_plain(p)
+    b64 = base64.b64encode((text or "").encode("utf-8")).decode("ascii")
+    if len(b64) > _WRITE_CHUNK:
+        raise OSError("属性值太长（%d 字节），远程暂不支持" % len(b64))
+    if _shell_of(cfg)["win"]:
+        cmd = ("powershell -NoProfile -Command \""
+               "$t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
+               "$e=[Text.Encoding]::GetEncoding("
+               "[Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage);"
+               "[IO.File]::WriteAllBytes(%s,$e.GetBytes($t))\""
+               % (b64, _ps_quote(plain)))
+    else:
+        cmd = "printf %%s '%s' | base64 -d > %s" % (b64, _sh_quote(plain))
+    rc, stdout, err = remote_run(cfg, cmd, timeout=timeout)
+    if rc != 0:
+        raise OSError((err or stdout or "").strip()[:500]
+                      or "远程写属性临时文件失败：%s" % p)
+
+
+def delete_remote(paths, timeout=DEFAULT_TIMEOUT) -> tuple:
+    """远程删一批路径 → (成功数, 失败列表)。**删掉就没了，不可恢复。**
+
+    远程没有回收站可言（SSH 那头只是个 shell），只能 `rd /s /q` / `rm -rf`。
+    所以调用方必须在返回文案里说清「远程是永久删除」，别照本机「进了回收站」
+    的口径去写 —— 否则用户以为还能捡回来，那是这类工具最不该犯的错。
+
+    Windows 这边两条命令都发、最后按「还在不在」判成败：目标是文件时 `rd`
+    会失败，是目录时 `del` 会失败，单看某一条的退出码必然误报。
+    """
+    ok_n, fails = 0, []
+    for p in (paths or []):
+        ctx = remote_ctx(p)
+        if not ctx:
+            fails.append("%s：不是注册过的远程工作区" % p)
+            continue
+        cfg = ctx.get("cfg") or {}
+        plain = to_plain(p)
+        if _shell_of(cfg)["win"]:
+            # 一条 Remove-Item -Recurse 对文件和目录都成立，比 `del` + `rd` 拼两条
+            # 干净。注意 PowerShell 删失败时退出码**仍是 0**（错误只进 stderr），
+            # 所以成败只能靠删完再 Test-Path 一次来判。
+            q = _ps_quote(plain)
+            cmd = ("powershell -NoProfile -Command \""
+                   "if (Test-Path -LiteralPath %s) { Remove-Item -LiteralPath %s "
+                   "-Recurse -Force -ErrorAction SilentlyContinue }; "
+                   "if (Test-Path -LiteralPath %s) { exit 1 } else { exit 0 }\""
+                   % (q, q, q))
+        else:
+            cmd = "rm -rf %s" % _sh_quote(plain)
+        rc, stdout, err = remote_run(cfg, cmd, timeout=timeout)
+        if rc == 0:
+            ok_n += 1
+        else:
+            fails.append("%s：%s" % (p, (err or stdout or "").strip()[:200]))
+    return ok_n, fails
+
 
 def run_svn(svn_path, args, cwd=None, timeout=DEFAULT_TIMEOUT) -> dict:
-    """跑一条 svn 命令，收全输出（不抛异常）。"""
+    """跑一条 svn 命令，收全输出（不抛异常）。
+
+    `cwd` 是 `ssh://…` 时整条命令发到远程（`args` 里的 `ssh://` 参数会被翻成
+    远程本机路径，见 `run_svn_remote`）；本机路径照旧走子进程。
+    """
+    ctx = remote_ctx(cwd) if cwd else None
+    if ctx:
+        return run_svn_remote(ctx, args, timeout=timeout)
     try:
         p = subprocess.run(
             [svn_path, *[str(a) for a in args]],
             capture_output=True, timeout=timeout, cwd=cwd,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
+            creationflags=(_plat.no_window()))
     except FileNotFoundError:
         return {"code": 127, "stdout": "", "stderr": "",
                 "error": "找不到 svn 可执行文件：%s" % svn_path}
@@ -381,7 +1124,7 @@ def svn_candidates(configured="") -> list:
     c = str(configured or "").strip()
     if c:
         out.append(c)
-    if os.name == "nt":
+    if _plat.is_win():
         out += [
             "svn.exe", "svn",
             r"C:\Program Files\TortoiseSVN\bin\svn.exe",
@@ -533,7 +1276,15 @@ def status(svn_path, wc_roots, timeout=DEFAULT_TIMEOUT, parallel=4) -> dict:
     # 容易一组全是大家伙，谁也快不起来。
     groups = [roots[i::n] for i in range(n)] if n > 1 else [roots]
 
+    # 远程：整条 status 发到远程跑；chunk 里的 `ssh://` 由 `run_svn_remote`
+    # 翻成那台机器的本机路径。
+    rctx = remote_ctx(roots[0])
+
     def _one(chunk):
+        if rctx:
+            return run_svn_remote(
+                rctx, ["status", "--xml", "-q", "--non-interactive", *chunk],
+                timeout=timeout)
         return run_svn(svn_path,
                        ["status", "--xml", "-q", "--non-interactive", *chunk],
                        timeout=timeout)
@@ -562,6 +1313,12 @@ def status(svn_path, wc_roots, timeout=DEFAULT_TIMEOUT, parallel=4) -> dict:
            "partial": bool(ok) and bool(failed), "failed_roots": failed,
            "error": None if ok else next((p.get("error") for p in parts if p.get("error")), None)}
     out["entries"] = parse_status_xml(stdout)
+    if rctx:
+        # 远程 svn 报的是 `D:\workspace\jv\…`。统一翻回 `ssh://` —— 归属判定
+        # （`wc_of_path`）、建树（`is_under`）和界面都只认这一种形式；混着两种
+        # 路径，树就永远是空的（这轮修的正是这个）。
+        for e in out["entries"]:
+            e["path"] = from_plain(rctx, e.get("path"))
     return out
 
 
@@ -586,6 +1343,8 @@ def nested_wc_roots(raw, roots, max_probe=50) -> list:
     out = []
     seen = {lower((r if isinstance(r, str) else (r or {}).get("root")) or "")
             for r in (roots or [])}
+    # 远程：`is_dir / Test-Path` 逐条目往返太贵，一条命令批完（本地是空操作）
+    probe_remote([e.get("path") for e in (raw or [])[:max_probe]])
     for e in (raw or []):
         if len(out) >= max_probe:
             break
@@ -612,6 +1371,8 @@ def normalize_entries(raw, roots, show_unversioned=True,
                       show_ignored=False) -> list:
     """过滤 + 归一：只留"要看"的条目，并挂上所属工作副本。"""
     out = []
+    # 远程条目要靠 `is_dir` 判 isDir；先批量探一次，别一条目一次 SSH
+    probe_remote([e.get("path") for e in (raw or [])])
     for e in (raw or []):
         st = e.get("status")
         prop_change = e.get("props") == "modified"
@@ -821,6 +1582,8 @@ def read_unversioned_children(dir_path, exclude_dirs=None,
       · `hidden` 是因为上限没列出来的条数 —— **必须回给界面**。
         静默截断会让人以为那个目录是空的（原版专门插一条「还有 N 项未显示」）。
     """
+    if is_remote(dir_path):
+        return _read_remote_children(dir_path, exclude_dirs, max_children)
     exclude = exclude_set(exclude_dirs)
     try:
         names = os.listdir(dir_path)
@@ -902,6 +1665,8 @@ def append_targets(args, paths, max_len=TARGETS_MAX_CHARS) -> tuple:
     items = [to_slash(p) for p in (paths or []) if p]
     if not items:
         return list(args), ""
+    if is_remote(items[0]):
+        return _remote_append_targets(args, items, max_len)
     total = sum(len(p) + 1 for p in items)
     if total <= max_len:
         return list(args) + items, ""

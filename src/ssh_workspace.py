@@ -42,6 +42,52 @@ REMOTE_DIR = os.path.join(GLOBAL_DIR, "remote")     # 隐藏的会话 / 缓存�
 LOCAL_DIR = os.path.join(ROOT_DIR, "remote")
 
 _RE = re.compile(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?(/.*)?$")
+#: Windows 盘符路径：`/D:`、`/d:/work`。远端是 OpenSSH for Windows 时全走这套。
+_WIN_DRIVE_RE = re.compile(r"^/([A-Za-z]):(?=$|/)")
+
+
+def _slashed(p) -> str:
+    """统一成 `/` 开头、正斜杠的写法；空白原样回去（空路径不该变成 `/`）。"""
+    s = str(p or "").strip().replace("\\", "/")
+    if s and not s.startswith("/"):
+        s = "/" + s
+    return s
+
+
+def is_win_path(p) -> bool:
+    """这个远程路径是不是 Windows 盘符写法（`D:` / `D:\\` / `/D:/` 都算）。
+
+    只用它决定「要不要走 cmd.exe 那套命令」，判错了会直接报错而不是悄悄
+    用错路径，所以宁可只看盘符这一个特征。
+    """
+    return bool(_WIN_DRIVE_RE.match(_slashed(p)))
+
+
+def win_sftp_path(p) -> str:
+    """盘符路径 → SFTP 认的写法：`/d:` → `/d:/`，`D:\\work` → `/D:/work`。
+
+    尾部那个斜杠不能省：OpenSSH for Windows 把 `/D:` 当普通文件名，
+    `/D:/` 才是那个盘的根本体（实测只有这种写法 listdir_attr 能出内容）。
+    不是盘符路径就原样返回，Unix 调用方不受影响。
+    """
+    s = _slashed(p)
+    m = _WIN_DRIVE_RE.match(s)
+    if not m:
+        return s
+    return "/%s:/%s" % (m.group(1), s[m.end():].lstrip("/"))
+
+
+def win_cmd_path(p) -> str:
+    """盘符路径 → cmd.exe 能用的写法：`/d:/work` → `D:\\work`。
+
+    cmd 只认反斜杠；`D:` 单独一个表示"该盘的当前目录"，所以根要写成 `D:\\`。
+    不是盘符路径就原样返回，调用方自己决定怎么引号。
+    """
+    s = _slashed(p)
+    m = _WIN_DRIVE_RE.match(s)
+    if not m:
+        return str(p or "")
+    return "%s:\\%s" % (m.group(1), s[m.end():].lstrip("/").replace("/", "\\"))
 _LOCK = threading.Lock()
 _CACHE = {"mtime": 0.0, "data": {}}
 #: 主程序的配置文件（用户级，不入版本控制）。只读它里面的 `remote_rg`。
@@ -55,11 +101,21 @@ def parse(ws) -> dict | None:
     m = _RE.match(str(ws or "").strip())
     if not m:
         return None
+    root = (m.group(4) or "/").rstrip("/") or "/"
+    # 盘符根把尾斜杠加回来：`ssh://u@h/D:` 的 root 必须是 `/D:/`，否则
+    # 往下走的 list_dir / read_bytes 全都对不上（见 win_sftp_path 的注释）。
+    # 只在这一处归一化，build() 那边保持原样，标识字符串就不会两边不一致。
+    # 必须用 fullmatch：`_WIN_DRIVE_RE` 只锚了开头和「盘符后面紧跟 / 或结尾」，
+    # 对 `/D:/work/x.md` 这种**深路径**一样 match 得上。用 match 就会给文件路径
+    # 也补尾斜杠，root 变成 `/D:/work/x.md/` —— SFTP 只把它们当目录，报
+    # `[Errno 2] No such file`（read_file / single-file search 全撞）。
+    if _WIN_DRIVE_RE.fullmatch(root):
+        root += "/"
     return {
         "user": m.group(1) or "",
         "host": m.group(2) or "",
         "port": int(m.group(3) or 22),
-        "root": (m.group(4) or "/").rstrip("/") or "/",
+        "root": root,
     }
 
 
@@ -70,6 +126,23 @@ def build(host, port, user, root) -> str:
 
 def is_remote(ws) -> bool:
     return parse(ws) is not None
+
+
+def join(ws, rel) -> str:
+    """远程工作区标识 + 相对路径 → 新的 `ssh://…` 标识。
+
+    拼接必须用 posixpath：Windows 上 `os.path.join` 会拼出反斜杠，服务器那边
+    认不出来。`rel` 以 `/` 开头也按相对处理 —— 调用方的意思是"从工作区根往下"，
+    不是"从服务器根往下"。
+    """
+    info = parse(ws)
+    if not info:
+        return str(ws or "")
+    rel = str(rel or "").replace("\\", "/").strip().lstrip("/")
+    if not rel:
+        return build(info["host"], info["port"], info["user"], info["root"])
+    root = posixpath.normpath(posixpath.join(info["root"], rel))
+    return build(info["host"], info["port"], info["user"], root)
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +310,23 @@ def local_dir_for(ws) -> str:
     return d
 
 
+def local_base(ws) -> str:
+    """工作区里「本地可写数据」该落在哪儿：远程 → 本地镜像目录，本地 → 原样。
+
+    远程标识是**协议串不是路径**：`os.path.join("ssh://u@h/D:/workspace/jv",
+    ".ai", "temp", "logcat")` 在 macOS 上真能 makedirs 出来（`ssh://` 与
+    `ssh:/` 是同一棵树），于是 logcat / tasks/history.json / agent.log 全落到
+    `<应用根>/ssh:/user@host:22/D:/workspace/jv/.ai/…` 这个残骸目录里，用户
+    打开文件树看到一串莫名其妙的东西，还以为工程被 checkout 到了本地。
+
+    所以**凡是往工作区写盘**的地方（日志、任务历史、插件数据、截图、抓网页
+    正文）都得先过这一层，拿到的才是能在本机真正落盘、用户也找得到的路径。
+    只算路径不判存在：本地工作区原样返回，调用方该 makedirs 的照旧 makedirs。
+    """
+    ws = str(ws or "")
+    return local_dir_for(ws) if is_remote(ws) else ws
+
+
 def list_workspaces() -> list:
     """所有登记过的远程工作区（只列带 root 的完整标识）。"""
     out = []
@@ -248,6 +338,10 @@ def list_workspaces() -> list:
             continue
         out.append({"ws": k, "host": p["host"], "port": p["port"],
                     "user": p["user"], "root": p["root"],
+                    # 远端是不是 Windows：system 提示里要标出来。不标，模型
+                    # 会照着本机 macOS 写 `ls` / `2>/dev/null`，cmd.exe 一句
+                    # 都不认（jv 那台全失败就是这么来的）。
+                    "win": is_win_path(p["root"]),
                     # 远端 ripgrep 路径（可能为空 = 自动找）。走 target 而不是
                     # 直接读 v：主机级的默认值存在 host:port 条目里。
                     "rg": str((target(k) or {}).get("rg") or ""),
@@ -535,8 +629,13 @@ def run(cfg, cmd, timeout=120) -> tuple:
     return _ssh.run(cfg, cmd, timeout=timeout)
 
 
-def run_stream(cfg, cmd, timeout=120, should_cancel=None) -> tuple:
+def run_stream(cfg, cmd, timeout=120, should_cancel=None, max_bytes=None) -> tuple:
     """同 `run`，但边读边看 `should_cancel`：用户点「停止」能立刻收手。
+
+    `max_bytes`：读够这么多字节就主动关通道，按**成功**返回（`rc=0`）。
+    存在的理由只有一个 —— Windows 远端的 cmd 没有 `head -n`，而搜索 / 找文件
+    又必须有个上限，否则一次全树扫描会把几十 MB 的路径灌进内存。
+    POSIX 那侧不用它（`head` 已经在远端截断了），传 None 就是老行为。
 
     为什么另起一个：`run` 是 `out.read()` 阻塞到 EOF，远程 grep 全树要跑几分钟，
     这期间停止标记一点用都没有 —— 用户看到的就是"点了停止，没反应"。
@@ -550,6 +649,8 @@ def run_stream(cfg, cmd, timeout=120, should_cancel=None) -> tuple:
         _in, out_ch, _err_ch = cli.exec_command(cmd, timeout=timeout)
         ch = out_ch.channel
         out, err = [], []
+        total = 0
+        truncated = False
         deadline = time.time() + max(1, timeout)
         while True:
             if should_cancel is not None and should_cancel():
@@ -559,10 +660,20 @@ def run_stream(cfg, cmd, timeout=120, should_cancel=None) -> tuple:
                     pass
                 return -2, "".join(out), "".join(err) or "已取消"
             if ch.recv_ready():
-                out.append(ch.recv(65536).decode("utf-8", "replace"))
+                blk = _ssh.decode_output(ch.recv(65536))
+                out.append(blk)
+                total += len(blk)
+                if max_bytes is not None and total >= max_bytes:
+                    # 够量就收：关通道，远端那条 rg 收到 SIGPIPE 自己退
+                    truncated = True
+                    try:
+                        ch.close()
+                    except Exception:   # noqa: BLE001
+                        pass
+                    break
                 continue
             if ch.recv_stderr_ready():
-                err.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+                err.append(_ssh.decode_output(ch.recv_stderr(65536)))
                 continue
             if ch.exit_status_ready():
                 break
@@ -574,15 +685,19 @@ def run_stream(cfg, cmd, timeout=120, should_cancel=None) -> tuple:
                 err.append("\n[超时 %.0fs]" % timeout)
                 break
             time.sleep(0.1)
-        # 收尾：把缓冲区里剩下的读干净
-        while ch.recv_ready():
-            out.append(ch.recv(65536).decode("utf-8", "replace"))
-        while ch.recv_stderr_ready():
-            err.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+        # 收尾：把缓冲区里剩下的读干净（截断那次通道已经关了，不用再读）
+        if not truncated:
+            while ch.recv_ready():
+                out.append(_ssh.decode_output(ch.recv(65536)))
+            while ch.recv_stderr_ready():
+                err.append(_ssh.decode_output(ch.recv_stderr(65536)))
         try:
             code = ch.exit_status
         except Exception:               # noqa: BLE001
             code = -1
+        if truncated:
+            # 主动截断不是失败：交给调用方按上限切条数
+            return 0, "".join(out), "".join(err)
         return code, "".join(out), "".join(err)
     finally:
         try:
@@ -738,12 +853,84 @@ def _mkdirs(cfg, s, path) -> None:
                 pass
 
 
-def list_dir(cfg, path, ttl=None) -> list:
-    """列远程目录。
+#: 单子目录折叠最多并几段（`a/b/c` 算 3 段）。值、理由都同
+#: `agent_tools.core.MAX_COMPACT_DEPTH`：防软链互指成环（A → B → A）。
+MAX_COMPACT_DEPTH = 16
 
-    `ttl` 给文件树用：`None` = 用 `LIST_TTL`（走短缓存），`0` = 必须现连现列
-    （界面上的「刷新文件树」走这条）。其它调用方（agent 的只读工具、终端
-    补全）不传就是 None —— 列目录的结果只用于展示，8 秒的旧数据无害。
+#: 折叠时**不参与**的目录名（和 `agent_tools.core._FIND_SKIP` 对齐）。
+#: 版本库元数据 / 构建产物并进路径没有意义，`build/` 底下层层单目录尤其误导。
+_COMPACT_SKIP = {
+    ".git", ".svn", ".hg", "node_modules", "__pycache__", ".idea",
+    ".gradle", "build", "dist", "out", "venv", ".venv", "env",
+    ".tox", ".mypy_cache", ".pytest_cache", ".vs",
+}
+
+#: 一次 `list_dir(compact=True)` 最多探几次子目录。每探一层就是一次 SFTP
+#: listdir（有缓存，但第一次是真实的往返，实测约 40-90ms）。实测 D:/workspace/jv
+#: 那层 143 个目录，探 60 次 5.2 秒只换来 2 个折叠 —— 不值。30 次封顶（最坏
+#: 2.5 秒），足够覆盖被展开的真实工程目录（8 条那层只探十几次），二次渲染全部
+#: 命中 `LIST_TTL` 缓存（实测 0-3ms）。探满就停手：剩下的条目原样返回，只是
+#: 不折叠，不会画错。本机版没这个盖子 —— `os.scandir` 是本地调用。
+_COMPACT_PROBE_MAX = 30
+
+#: 探测单子目录链时允许吃多旧的目录缓存（秒）。展示用 `LIST_TTL` 只有 8 秒，
+#: 但合并结构几乎不变，8 秒后每翻一次树就要重连几十次远端；放宽到 60 秒，
+#: 缓存命中的那次探测是纯内存查表。`ttl=0`（刷新）不受影响，照样现连。
+_COMPACT_PROBE_TTL = 60
+
+
+def _one_dir_child(cfg, path, show_hidden, ttl) -> str:
+    """`path` 里是否**恰好只有一个子项、而且它是目录**？是就返回它的名字。
+
+    远程版本每判断一层就是一次 SFTP listdir，但 `_list_raw` 自带 `LIST_TTL`
+    缓存 —— 文件树重画时第二次起是纯内存查表，不会重复往返。
+
+    遇到第二个条目 / 遇到文件立刻返回 ""：那层开始有信息量了，不该并。
+    """
+    try:
+        items = _list_raw(cfg, path, ttl)
+    except Exception:           # noqa: BLE001 —— 探不下去就当没有链，绝不因此报错
+        return ""
+    first = ""
+    for it in items:
+        name = str(it.get("name") or "")
+        if not name or (not show_hidden and name.startswith(".")):
+            continue
+        if first or not it.get("isDir"):
+            return ""
+        first = name
+    return first
+
+
+def _merge_dir_chain(cfg, path, name, show_hidden, ttl, budget=None) -> tuple:
+    """从 `path` 往下走「一路只有一个子目录」的链，返回 `(末级路径, 名字链)`。
+
+    规则逐条对应本机 `agent_tools.core.merge_dir_chain`，**两边只该有一套**：
+    前端拿到 `label/chain` 就直接画，不再自己算。
+
+    `budget` 是只剩几次探测机会的可变单元（`[int]`），跨条目共享，见
+    `_COMPACT_PROBE_MAX`；给 None 表示不限。
+    """
+    chain = [name]
+    cur = str(path)
+    for _ in range(MAX_COMPACT_DEPTH - 1):
+        if budget is not None:
+            if budget[0] <= 0:
+                break
+            budget[0] -= 1
+        child = _one_dir_child(cfg, cur, show_hidden, ttl)
+        if not child:
+            break
+        chain.append(child)
+        cur = (cur.rstrip("/") + "/" + child) if cur.rstrip("/") else "/" + child
+    return cur, chain
+
+
+def _list_raw(cfg, path, ttl=None) -> list:
+    """列远程目录的**原始**条目：`name / isDir / size / mtime` 四项，不折叠。
+
+    折叠要看子目录，那条路（`list_dir(compact=True)`）必须能拿到没折叠的
+    条目，否则会拿合并后的路径去探下一层，越探越错。
     """
     ttl = LIST_TTL if ttl is None else max(0.0, float(ttl))
     key = (_pool_key(cfg), str(path))
@@ -778,6 +965,51 @@ def list_dir(cfg, path, ttl=None) -> list:
             pass
     _dir_cache_put(key, out)
     return out
+
+
+def list_dir(cfg, path, ttl=None, compact=False, show_hidden=False) -> list:
+    """列远程目录。
+
+    `ttl` 给文件树用：`None` = 用 `LIST_TTL`（走短缓存），`0` = 必须现连现列
+    （界面上的「刷新文件树」走这条）。其它调用方（agent 的只读工具、终端
+    补全）不传就是 None —— 列目录的结果只用于展示，8 秒的旧数据无害。
+
+    `compact=True`：把「一路只有一个子目录」的链并成一行。合并过的条目多出
+    三个字段 —— `path`（**末级**目录，展开时列的是它的孩子，和 VS Code 一致）、
+    `label`（`src\\com\\android`，给界面画）、`chain`（名字数组）。没有合并
+    的条目保持原样，前端靠 `label` 有没有来判断走哪条渲染路。
+
+    为什么放在后端：合并要一层层问远端「你底下是不是只有一个目录」，只有这里
+    有 SFTP 连接和目录缓存；前端自己算就得为每个目录再发一轮请求。
+    """
+    out = _list_raw(cfg, path, ttl)
+    if not compact:
+        return out
+
+    base = str(path or "/").rstrip("/")
+    # 探测用的 TTL 比展示用的宽：`list_dir` 每次都重算合并结果（缓存里只存原始
+    # 条目），若探测也吃 8 秒就意味着一分钟后每翻一次树又连几十次远端。
+    # 「目录只剩一个子目录」这种结构极少变，60 秒足够；`ttl=0`（刷新按钮）
+    # 照样现连现探，用户点了刷新就该拿最新的。
+    probe_ttl = ttl if ttl == 0 else max(float(ttl or LIST_TTL),
+                                         _COMPACT_PROBE_TTL)
+    budget = [_COMPACT_PROBE_MAX]
+    res = []
+    for it in out:
+        name = str(it.get("name") or "")
+        # 点目录：show_hidden=False 时它压根不显示，探它没有意义。
+        if (it.get("isDir") and name and name not in _COMPACT_SKIP
+                and (show_hidden or not name.startswith("."))):
+            child = (base + "/" + name) if base else ("/" + name)
+            final, chain = _merge_dir_chain(cfg, child, name, show_hidden,
+                                            probe_ttl, budget)
+            if len(chain) > 1:
+                it = dict(it)           # 别改原始条目（下面未折叠的会原样返回）
+                it["path"] = final
+                it["label"] = "\\".join(chain)
+                it["chain"] = chain
+        res.append(it)
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -846,6 +1078,57 @@ def walk(cfg, remote, recursive=False, pattern="", max_files=20000) -> list:
             cli.close()
 
 
+def walk_tree(cfg, remote, max_depth=3, skip=(), max_entries=400) -> list:
+    """列远程目录的**目录 + 文件**（相对路径），最多 `max_depth` 层。
+
+    和 `walk` 的分工：`walk` 只收文件（给下载用），这里要的是结构本身
+    （给 `list_dir(recursive=true)` 用）。
+
+    为什么必须走 SFTP 而不能像 POSIX 那样用 `find -printf`：Windows 那台
+    只有 cmd.exe，`find` 在那儿是另一个程序，`-printf` 一跑就失败，最后又被
+    降级成「只列一层」。SFTP 两边一样 —— 同一条 `listdir_attr` 覆盖所有远端，
+    这也是远程递归列表在 Windows / POSIX 上行为能一致的原因。
+
+    返回 `[(typ, rel)]`。`typ` 三态：
+      `d` 目录、`f` 文件、`D` 命中 `skip` 的目录 —— **列出来但不进去**。
+    `D` 不能藏起来：和本地 `_LIST_SKIP` 的「不扫描」语义对齐，藏了会让人
+    以为树里根本没这个目录。
+    """
+    cli, s = _sftp(cfg)
+    out = []
+    try:
+        stack = [(str(remote), "", 1)]
+        while stack:
+            cur, rel, depth = stack.pop()
+            try:
+                attrs = s.listdir_attr(cur)
+            except OSError:
+                continue
+            for a in attrs:
+                sub_rel = (rel + "/" + a.filename) if rel else a.filename
+                full = posixpath.join(cur, a.filename)
+                try:
+                    is_dir = _is_dir(s, full)
+                except OSError:         # 断链 / 权限，跳过这一个就够
+                    continue
+                if not is_dir:
+                    out.append(("f", sub_rel))
+                elif a.filename in skip:
+                    out.append(("D", sub_rel))
+                else:
+                    out.append(("d", sub_rel))
+                    if depth < max_depth:
+                        stack.append((full, sub_rel, depth + 1))
+                if len(out) >= max_entries:
+                    return out
+        return out
+    finally:
+        try:
+            s.close()
+        finally:
+            cli.close()
+
+
 def download(cfg, remote, local, overwrite=False) -> dict:
     """远程单个文件 → 本机。返回 `{path, size}`；已存在且不覆盖时抛 OSError。"""
     if not overwrite and os.path.exists(local):
@@ -889,20 +1172,33 @@ def upload(cfg, local, remote, overwrite=False) -> dict:
 
 
 def exists(cfg, path) -> bool:
+    return kind(cfg, path) != ""
+
+
+def kind(cfg, path) -> str:
+    """远端这个路径是 `"dir"` / `"file"` / `""`（不存在）。
+
+    为什么要有这么个东西：Windows 的 cmd 里没有可靠的「是不是目录」判断 ——
+    `if exist "X\\."` 对**文件**也判真（实测 `Tools\\Tools.gradle\\.` 回 ISDIR），
+    而 `if exist "X\\*"` 一旦和 `&` 拼进一条命令就整段不执行。
+    搜索 / 找文件的命令形态取决于目标是目录还是文件，与其在 cmd 里绕括号，
+    不如 SFTP stat 一次 —— 多一个往返，换掉一整套易碎的 cmd 分支。
+    """
     try:
         cli, s = _sftp(cfg)
     except Exception:           # noqa: BLE001
-        return False
+        return ""
     try:
-        s.stat(str(path))
-        return True
+        st = s.stat(str(path))
     except OSError:
-        return False
+        return ""
     finally:
         try:
             s.close()
         finally:
             cli.close()
+    # 不 import stat：只判目录这一位，够用且少一个依赖
+    return "dir" if (st.st_mode & 0o170000) == 0o040000 else "file"
 
 
 def deploy_rg(cfg, local_bin, arch="") -> dict:
@@ -999,5 +1295,15 @@ def open_shell(cfg, cwd=""):
     chan = cli.invoke_shell(term="xterm", width=200, height=50)
     chan.settimeout(0.0)
     if cwd:
-        chan.send("cd %s 2>/dev/null\n" % _ssh._sh(cwd))
+        if is_win_path(cwd):
+            # 远端是 cmd.exe：它不认单引号，也不认 `2>/dev/null`（那是 sh 的重定向，
+            # cmd 会当成一个叫 "nul" 的怪路径）。原来两条远端共用一个 POSIX 写法，
+            # Windows 那边的结果是 cd 静默失败、终端停在 C:\Users\<user> —— 之后每条
+            # 命令都在错目录里跑，观感就是"敲了没反应"（jv 那台实测）。
+            # `/d` 不能省：cmd 的 cd 不带 /d 换不了盘符。
+            # 结尾必须是 **`\r`**：真 PTY 上的 Enter 就是 CR，发 `\n` 只是把
+            # 光标移到下一行，cmd 认为这一行还没打完 —— 和 `_shell_send` 同一个坑。
+            chan.send('cd /d "%s"\r' % win_cmd_path(cwd))
+        else:
+            chan.send("cd %s 2>/dev/null\n" % _ssh._sh(cwd))
     return cli, chan

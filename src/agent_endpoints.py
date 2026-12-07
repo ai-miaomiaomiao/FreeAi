@@ -65,6 +65,10 @@ def normalize(raw) -> list:
             # has_key=False 才是"省略"，此时 api_key 无意义
             "has_key": "api_key" in ep,
             "api_key": str(ep.get("api_key") or "").strip(),
+            # 这个网关认不认多模态图片。默认 true（老配置不带这个字段，
+            # 行为必须和以前一样）；显式写 false 的网关，发图前就会被拦住，
+            # 免得白传十几万字符 base64、换回一句「没看到图片」。
+            "vision": ep.get("vision") is not False,
         })
     return out
 
@@ -72,7 +76,8 @@ def normalize(raw) -> list:
 def for_public(cfg) -> list:
     """给前端的那一份：**绝不回传明文 api_key**，只报有没有配。"""
     return [{"id": ep["id"], "name": ep["name"], "base_url": ep["base_url"],
-             "models": ep["models"], "has_key": bool(ep["has_key"] and ep["api_key"])}
+             "models": ep["models"], "has_key": bool(ep["has_key"] and ep["api_key"]),
+             "vision": ep.get("vision") is not False}
             for ep in (cfg or {}).get("endpoints") or []]
 
 
@@ -92,7 +97,8 @@ def for_edit(cfg) -> list:
         out.append({"id": ep["id"], "name": ep["name"],
                     "base_url": ep["base_url"],
                     "models": list(ep.get("models") or []),
-                    "key_mode": mode})
+                    "key_mode": mode,
+                    "vision": ep.get("vision") is not False})
     return out
 
 
@@ -150,10 +156,12 @@ def resolve(cfg, ep_id) -> dict:
     if ep is None:
         if eid:
             print("[warn] 端点 %r 不存在（配置里没有这一项），退回默认网关" % eid)
-        return {"base_url": base, "api_key": key, "endpoint": ""}
+        return {"base_url": base, "api_key": key, "endpoint": "",
+                "vision": (cfg or {}).get("vision") is not False}
     return {
         "base_url": ep["base_url"],
         # 省略 api_key = 沿用全局那把；显式 "" = 这个网关不带 key
         "api_key": ep["api_key"] if ep["has_key"] else key,
         "endpoint": ep["id"],
+        "vision": ep.get("vision") is not False,
     }

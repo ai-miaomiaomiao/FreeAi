@@ -35,6 +35,30 @@ TTL = 8.0
 MAX_ENTRIES = 24
 
 
+def evict_key(d: dict) -> None:
+    """从 d 里摘一条最该丢的快照（调用方持锁）。
+
+    **不摘全局最旧的**：key 的第一段就是工作区标识，一律按时间摘的话，切走的那个
+    工作区会被新工作区攒的几条挤掉，切回去又是一次同步重扫（svn 2.4 秒、git
+    20~30 秒）—— 那正是"来回切很慢"的来源。改成优先从「条数最多的工作区」里
+    摘最旧的，只有每个工作区都只剩 1 条时才退回全局最旧。
+    """
+    if not d:
+        return
+    groups = {}
+    for k, v in d.items():
+        groups.setdefault(str(k).split("|", 1)[0], []).append(
+            (v.get("at") or 0, k))
+    multi = [g for g in groups.values() if len(g) > 1]
+    if multi:
+        # 条数最多的桶先削；一样多时削「里面最旧那条」更旧的桶
+        pool = min(multi, key=lambda g: (-len(g), min(g)[0]))
+    else:
+        # 每个工作区都只剩 1 条了：只能按全局最旧
+        pool = [it for g in groups.values() for it in g]
+    d.pop(min(pool)[1], None)
+
+
 class Snap:
     """一组内存快照。每个插件（或每类动作）一个实例。
 
@@ -55,9 +79,7 @@ class Snap:
     def put(self, key: str, result: dict, ms: float, error: str = "") -> None:
         with self._lock:
             if len(self._d) >= self.max and key not in self._d:
-                oldest = min(self._d.items(),
-                             key=lambda kv: kv[1].get("at") or 0)[0]
-                self._d.pop(oldest, None)
+                evict_key(self._d)
             self._d[key] = {"at": time.time(), "ms": ms,
                             "result": result, "error": error}
 

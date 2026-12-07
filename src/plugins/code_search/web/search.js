@@ -549,7 +549,7 @@ function toggleFold(key, row, body) {
  * `pad` 是左内边距（px），由调用方按层级给 —— CSS 里原来写死 `padding-left:
  * 26px`，于是不管属主文件在第几层，命中行都从同一个 x 起，看不出它属于谁。
  */
-function findHitLine(text, col, len, lineNo, path, pad) {
+function findHitLine(text, col, len, lineNo, path, pad, colText) {
   const d = document.createElement("div");
   d.className = "frl";
   if (pad) d.style.paddingLeft = pad + "px";
@@ -559,14 +559,22 @@ function findHitLine(text, col, len, lineNo, path, pad) {
   d.appendChild(no);
 
   const s = String(text || "");
-  // col 是相对**原始行**的偏移，而 text 已经 strip 过左空白，
-  // 直接用会错位。这里退化成"在裁剪后的文本里找它第一次出现的位置"，
-  // 找不到就整行不高亮 —— 高亮错位比不高亮更让人困惑。
+  // col 是相对**原始行**的偏移，而 text 已经 strip 过左空白，直接用会错位。
+  // 后端给 colText（已扣掉左侧空白）时直接用它；老后端没有这个字段，
+  // 退回"在裁剪后的文本里找它第一次出现的位置"，找不到就整行不高亮 ——
+  // 高亮错位比不高亮更让人困惑。
   let st = -1, en = -1;
   if (len > 0) {
-    const probe = s.slice(Math.max(0, col), col + len);
-    st = probe ? s.indexOf(probe) : -1;
-    if (st >= 0) en = st + len;
+    const ct = Number(colText);
+    if (colText !== undefined && colText !== null && Number.isFinite(ct)
+        && ct >= 0 && ct < s.length) {
+      st = ct;
+      en = Math.min(ct + len, s.length);
+    } else {
+      const probe = s.slice(Math.max(0, col), col + len);
+      st = probe ? s.indexOf(probe) : -1;
+      if (st >= 0) en = st + len;
+    }
   }
   if (st < 0) {
     d.appendChild(document.createTextNode(s));
@@ -705,7 +713,7 @@ function paintText(query, res) {
         // 一个文件命中太多就不全铺开：先给前 20 条，剩下的靠点文件名看全部
         const shown = f.matches || [];
         for (const m of shown.slice(0, 20)) {
-          fbody.appendChild(findHitLine(m.text, m.col, m.len, m.line, f.path, hitPad));
+          fbody.appendChild(findHitLine(m.text, m.col, m.len, m.line, f.path, hitPad, m.colText));
         }
         if (shown.length > 20) {
           const more = document.createElement("div");

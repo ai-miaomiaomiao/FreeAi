@@ -1189,7 +1189,8 @@ $("sessBtn").addEventListener("click", () => {
       d.innerHTML = '<span class="arrow"></span><span class="ico">' +
         (opened ? "🗂" : "💬") + '</span><span class="nm"></span>';
       d.querySelector(".nm").textContent =
-        s.title + "  （" + s.messages + " 条 · " + fmtNum(s.tokens) + " tk）";
+        s.title + "  （" + s.messages + " 条 · " + fmtNum(s.tokens) + " tk" +
+        (s.cache_ratio ? " · 命中 " + Math.round(s.cache_ratio * 100) + "%" : "") + "）";
       d.title = opened ? "已在标签栏打开，点击切换" : "点击打开到标签栏";
       d.addEventListener("click", () => openSessionInto(s, opened));
       return d;

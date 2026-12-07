@@ -38,6 +38,13 @@ async function refreshScripts() {
       row.className = "vrow";
       row.title = "点击填入终端并执行";
       row.appendChild(document.createTextNode("▶ " + (it.name || it.path)));
+      // 本地和 ssh:// 的脚本排在同一个列表里，不标出来只能靠读路径分辨。
+      if (it.remote) {
+        const tag = document.createElement("span");
+        tag.className = "vtag";
+        tag.textContent = "远程";
+        row.appendChild(tag);
+      }
       const sub = document.createElement("div");
       sub.className = "sub";
       sub.textContent = it.path;

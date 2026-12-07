@@ -404,6 +404,8 @@ TOOL_SCHEMAS = [
                 "精确替换文件里的一小段内容：old_str 换成 new_str。"
                 "old_str 必须与文件中现有内容逐字符一致（含缩进），并带足上下文保证唯一。"
                 "只能改当前工作区里的文件。"
+                "文件多大都能改（几十 MB 也行）；万一真超了上限，报错里会明说，"
+                "按它给的兜底走，别自己去拼 python 脚本改文件。"
             ),
             "parameters": {
                 "type": "object",
@@ -457,7 +459,8 @@ TOOL_SCHEMAS = [
                     "name": {"type": "string",
                              "description": "文件名或通配式，如 agent_llm.py、*.gradle"},
                     "path": {"type": "string",
-                             "description": "从哪个目录开始找，不给则用当前工作区"},
+                             "description": "从哪个目录开始找，多个用逗号分隔；"
+                                            "不给则用当前工作区"},
                     "limit": {"type": "integer", "description": "最多返回几个，默认 50"},
                 },
                 "required": ["name"],

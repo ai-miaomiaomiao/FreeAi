@@ -30,7 +30,7 @@ status）。每一轮新消息都从 `entry_stage = prepare` 重进，prepare �
 - 只 import `cli` 的 `Client / load_cfg / base_url`，不改 `cli.py`。
 - 确认卡片（`run_command` 的危险命令确认）**一律按拒绝回答**：无人值守时
   自动放行等于把用户的手点没了。拒绝用的是卡片上的真实选项「拒绝执行」，
-  免得白等 600 秒。
+  免得白等到超时。
 
 用法见 `test_loop.bat`；参数见 `--help`。
 """
@@ -591,7 +591,7 @@ class Round:
         # 由 run_round 的 feed 打一行工具名就够（24 小时日志不能无限长）。
 
     def _auto_answer(self, ask: dict) -> None:
-        """无人值守：确认卡按拒绝，其它卡片挑第一个选项，别让整轮卡 600 秒。"""
+        """无人值守：确认卡按拒绝，其它卡片挑第一个选项，别让整轮卡到超时。"""
         aid = str(ask.get("id") or "")
         kind = str(ask.get("kind") or "")
         opts = [str(o) for o in (ask.get("options") or [])]
@@ -694,7 +694,7 @@ def script_line() -> str:
             "done / fail / skip，并把路径填进 `logs`；只打了 "
             "`===== case NN end rc=` 却漏打 VERDICT 的，按 fail 落账并在 note 里注明；\n"
             "  4. **test 阶段可以直接 `run_command` / `run_script` 跑 python 测试脚本**"
-            "（这一步工具表里没有 adb 工具，但 adb 插件有 HTTP 接口："
+            "（这一步工具表里没有 device / adb 工具，但 adb_tools 插件有 HTTP 接口："
             "`POST /api/plugin/adb_tools/<fn>`，脚本内部走它就行）。\n"
             % (where, plat))
 
@@ -716,7 +716,7 @@ def kickoff_msg(md: str) -> str:
             "**执行阶段（test）的工具表里没有 adb / gradle / svn 工具**：只有读 / 写 / "
             "`run_command` / `run_script` / `image`。碰设备两条路，按顺手选：\n"
             "  ① 直接 `run_command` 跑 python 测试脚本，脚本内部 "
-            "`POST /api/plugin/adb_tools/<fn>` 走 HTTP 打 adb 插件；\n"
+            "`POST /api/plugin/adb_tools/<fn>` 走 HTTP 打 adb_tools 插件；\n"
             "  ② 需要留下可复跑的命令入口时，写成 `t_<用例号>_<动作>.bat` 再 call 它。\n"
             "两条路都必须让脚本自己判完、把 `VERDICT=` 写进 `.ai/test/logs/` 的日志，"
             "AI 只跑脚本、读落盘日志判验收。"

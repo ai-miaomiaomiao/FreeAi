@@ -28,6 +28,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import os
 import posixpath
@@ -81,7 +82,7 @@ def join(root: str, rel: str) -> str:
         base = u.path.rstrip("/")
         return "%s://%s%s" % (u.scheme, u.netloc,
                               posixpath.join(base, rel) if rel else base)
-    if os.name == "nt" or "\\" in root:
+    if _plat.is_win() or "\\" in root:
         out = os.path.join(root, rel.replace("/", os.sep)) if rel else root
         return out
     return posixpath.join(root, rel) if rel else root

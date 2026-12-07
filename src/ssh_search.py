@@ -266,6 +266,25 @@ def _connect(cfg, timeout=12):
     return cli
 
 
+def decode_output(raw) -> str:
+    """远程输出解码：先 UTF-8，不成再按 GBK。
+
+    为什么不能只写 `utf-8` + `replace`：中文 Windows 的 cmd / PowerShell 输出
+    是 GBK，`replace` 会把整串变成 `ϵͳҲָ·` 这种乱码 —— 用户看到的报错等于没写。
+    顺序必须 UTF-8 优先：GBK 的判定范围很松，反过来先试 GBK 会把真 UTF-8 的
+    中文解成别的字，而且不抛异常，错了也看不出来。
+    """
+    if isinstance(raw, str):
+        return raw
+    data = bytes(raw or b"")
+    for enc in ("utf-8", "gbk"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", "replace")
+
+
 def run(cfg, command, timeout=60) -> tuple:
     """在远程执行一条命令，返回 (退出码, stdout, stderr)。异常向上抛。"""
     cli = _connect(cfg)
@@ -273,8 +292,8 @@ def run(cfg, command, timeout=60) -> tuple:
         _in, out, err = cli.exec_command(command, timeout=timeout)
         rc = out.channel.recv_exit_status()
         return (rc,
-                out.read().decode("utf-8", "replace"),
-                err.read().decode("utf-8", "replace"))
+                decode_output(out.read()),
+                decode_output(err.read()))
     finally:
         try:
             cli.close()
@@ -307,10 +326,10 @@ def run_cancellable(cfg, command, timeout=60, should_cancel=None) -> tuple:
                     pass
                 return -2, "".join(buf), "".join(ebuf) or "已取消"
             if ch.recv_ready():
-                buf.append(ch.recv(65536).decode("utf-8", "replace"))
+                buf.append(decode_output(ch.recv(65536)))
                 continue
             if ch.recv_stderr_ready():
-                ebuf.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+                ebuf.append(decode_output(ch.recv_stderr(65536)))
                 continue
             if ch.exit_status_ready():
                 break
@@ -323,9 +342,9 @@ def run_cancellable(cfg, command, timeout=60, should_cancel=None) -> tuple:
                 break
             time.sleep(0.1)
         while ch.recv_ready():
-            buf.append(ch.recv(65536).decode("utf-8", "replace"))
+            buf.append(decode_output(ch.recv(65536)))
         while ch.recv_stderr_ready():
-            ebuf.append(ch.recv_stderr(65536).decode("utf-8", "replace"))
+            ebuf.append(decode_output(ch.recv_stderr(65536)))
         try:
             code = ch.exit_status
         except Exception:               # noqa: BLE001

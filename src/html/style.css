@@ -272,6 +272,12 @@
     font-size: 10px; user-select: none;
   }
   .vrow .sub { color: var(--muted); font-size: 11px; }
+  /* 脚本来源标记：recent 里本地和 ssh:// 的记录是混着排的，光看路径前缀
+     扫不出来（模型和人都一样），所以给远程那条挂一个角标。 */
+  .vrow .vtag {
+    margin-left: 6px; padding: 0 4px; border-radius: 3px;
+    border: 1px solid currentColor; font-size: 10px; opacity: .75;
+  }
   .vgroup {
     padding: 5px 10px 2px; font-size: 11px; color: var(--muted);
     font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -384,7 +390,10 @@
   .panel-head button.on { color: var(--accent); }
   .panel-title { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 
-  .panel-body { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  /* position: relative 是给浮层用的定位基准：26-pending.js 的 .pend-dock 现在
+   position:absolute，要有个"最近的定位祖先"当边。以前不带 position，它只能往上找
+   到更外层去定位。 */
+.panel-body { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
 
   /* 折叠后只留一条窄边 + 竖排标题。
      **必须同时写 min-width**：上面 `.panel-files { min-width:150px }` /
@@ -575,6 +584,15 @@
     border-radius: 2px;
   }
   .ed-find-mark.hidden { display: none; }
+
+  /* 查找「当前命中」：直接包在 .ed-hl 的文本上，位置由排版给出。
+     只设背景色和圆角 —— 加 padding / border / line-height 都会撑开行盒，
+     把 .ed-hl 与 textarea 的行对齐弄坏（那是叠层编辑器唯一的硬约束）。 */
+  .ed-hl mark.ef-hit {
+    background: rgba(76, 141, 255, .26);
+    border-radius: 2px;
+    color: inherit;
+  }
 
   /* ---- 补全下拉框（插件 auto_code / autoCode）----
      贴在光标右下角。位置是 JS 算出来的：textarea 拿不到光标的像素坐标，
@@ -1395,9 +1413,31 @@
      出现（失败的必然已经有结果），所以不用管两者优先级。 */
   .tool-row.running .tn { color: var(--ok); }
   .tool-row.failed .tn { color: var(--danger); }
+  /* 失败行：原因必须整句看得见。默认单行 + 省略号，参数一长（todo 的 plans 动辄
+     几百字）就把结果列压到几个字宽，界面上只剩「→ 失败」，看不出为什么失败。
+     失败的必然已经有结果、也不会再看参数，所以收起参数列、改成块级换行，
+     把「→ 失败：plans 必须是数组…」完整铺出来。 */
+  /* pre-wrap 而不是 normal：失败时结果列里除了摘要还有一段 detail（真正的
+     报错原文，见 agent_llm.py 的 _result_detail），用的是 "\n" 分隔 ——
+     normal 会把它压成空格，多行报错糊成一整段。 */
+  .tool-row.failed {
+    display: block; white-space: pre-wrap; overflow: visible; text-overflow: clip;
+  }
+  .tool-row.failed > span { display: inline; overflow: visible; text-overflow: clip; }
+  .tool-row.failed .ta { display: none; }
   .tool-row .ta { color: var(--muted); }
   .tool-row .tr { color: var(--ok); }
   .tool-row .tr.bad { color: var(--danger); }
+  /* 耗时（运行中每秒走字，跑完定格）。不参与收缩：参数一长就会把结果列
+     压成零宽，耗时再被压掉就等于没显示。tabular-nums 让数字逐秒跳动时
+     不跟着抖宽度。 */
+  .tool-row .tt {
+    color: var(--muted); flex: 0 0 auto; font-variant-numeric: tabular-nums;
+  }
+  /* 没耗时（历史轨迹 / 还没定位到节点）就不占位，别让 gap 多留一道缝 */
+  .tool-row .tt:empty { display: none; }
+  /* 展开后参数和结果铺成多行，光一个「10m」看不出是什么，补个前缀 */
+  .tool-row.expanded .tt::before { content: "用时 "; }
   /* 展开态：整行允许折行，把参数和结果完整露出 */
   .tool-row.expanded {
     display: block; white-space: pre-wrap; word-break: break-all;
@@ -1466,6 +1506,10 @@
     border: 1px solid var(--border); border-radius: 10px;
     background: rgba(255, 255, 255, .03); font-size: 12.5px;
   }
+  /* ai 任务台窗口里的那一份（37-detached.js 的 #dtTodo / dtPaintTodo）：
+     它钉在窗口最上面、流程进度条上方，所以要补上边距 —— 上面那条 margin
+     的「上 0」是给主界面消息区用的。 */
+  #dtTodo { margin-top: 8px; }
   .todo-dock-head {
     display: flex; align-items: center; gap: 6px;
     font-weight: 600; cursor: pointer; user-select: none;
@@ -2049,7 +2093,7 @@
      .bubble / .tool-row / .stat-row，别再另写一份"简化版排版"。 */
   /* 屏外消息行按需渲染：任务台一轮能铺二十来条，每条几十个子节点（工具行 /
      气泡 / 阶段结论），翻过页以后屏外那些行还在参与布局与绘制。
-     口径和主界面 `.sess-panel > .row`（style.css:2254）一致，**必须落在「行」上**，
+     口径和主界面 `.sess-panel > .row`（style.css:2583）一致，**必须落在「行」上**，
      不能落在外层滚动容器 `.dt-log` 上 —— 容器永远在视口里，写在它上面一次都
      跳不过去，反倒把滚动从合成层降级成主线程滚动（滑起来发涩）。
      `auto <长度>` 里的 auto 是"记住这一行上次的实际高度"：滚过一次之后不再按
@@ -2063,7 +2107,7 @@
   /* 钉底那一瞬（换会话 / 首次打开）要拿真实高度：屏外行按 120px 估高，
      scrollHeight 就偏小，贴底贴不到底。只在 JS 钉底期间（约 300ms）加，
      结束或用户一动滚轮就摘掉，交回上面的按需渲染。
-     口径同主界面 `.sess-panel > .row.cv-hold`（style.css:2309）。 */
+     口径同主界面 `.sess-panel > .row.cv-hold`（style.css:2594）。 */
   .dt-log.cv-hold .dt-msg { content-visibility: visible; }
   /* 正在写的那一行不加：它在底部、通常就在视口里，加不加都一样；去掉可以避免
      "刚追加的一段还没被记住高度"时把底部位置估歪（光标 / 自动跟随跟着跳）。 */
@@ -2409,6 +2453,12 @@
     line-height: 1.5; cursor: pointer;
   }
   .diff-nav button:hover { border-color: var(--accent); color: var(--accent); }
+  /* 「忽略 LF/CRLF」开着时的样子。必须看得出来 —— 这个开关会改变"有没有差异"
+     本身，跟普通按钮混在一起，用户会以为 diff 算错了。 */
+  .diff-nav button.on {
+    border-color: var(--accent); color: var(--accent);
+    background: rgba(127,127,127,.16);
+  }
   /* 跳到的那一处：左右两格各描一圈。用 outline 而不是 box-shadow ——
      每个 .diff-cell 本身已经有 inset 阴影表示增/删，box-shadow 会把它盖掉。 */
   .diff-cell.diff-focus { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -2504,6 +2554,9 @@
 .lazy-hint .dim { font-size: 12px; opacity: .75; }
 .sess-body {
   flex: 1 1 auto; min-height: 0; min-width: 0; flex-direction: column;
+  /* 「↓ 回到底部」的定位基准（.sess-down 是 absolute）：不给 relative 的话，
+     它会一路往上层找定位祖先，按钮就飘到整个页面右下角去了。 */
+  position: relative;
   /* 默认隐藏：switchTab 会把它设成内联 display:flex。
      不这么写的话，首次渲染时 N 个会话面板会同时展开，
      既叠成一团，又要同时铺 N 份历史，页面直接卡死。 */
@@ -2517,6 +2570,27 @@
   /* 滚到头之后别把滚动链甩给父级：父级本来就不能滚，传上去只是白跑一遍命中测试 */
   overscroll-behavior: contain;
 }
+/* 主会话区的「跳到最新」：和任务台的 #bdChat > .dt-down（:2172）同一套 ——
+   往上翻看历史时浮出来，贴底就藏起。
+   底部不用算 composer 高度（任务台那边要 --dt-cm-h，因为输入区在同一个
+   #bdChat 里）：这边输入区在 .sess-body 之外、所有会话共用一套，所以 12px
+   天然就贴在消息区下沿。.todo-dock 常驻在上方，不会挡。
+   显隐类 .hidden 由 25-tabs.js 的 paintSessDown 切，判据是 tab.autoScroll。 */
+.sess-down {
+  position: absolute; right: 18px; bottom: 12px;
+  width: 32px; height: 32px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); background: var(--panel);
+  color: var(--text); font-size: 15px; line-height: 1; cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .28); z-index: 6;
+}
+.sess-down:hover { background: var(--hover); border-color: var(--accent); }
+.sess-down.hidden { display: none; }
+/* 消息贴底：内容不足一屏时，让空白留在上方而不是下方。
+   不能用 justify-content: flex-end —— 内容溢出时 flex 会把顶部内容
+   裁到滚动区之外，滚不回来（flex 的已知行为）。::before + margin-top:auto
+   只在有剩余空间时撑开，溢出时高度塌成 0，滚动范围不变。 */
+.sess-panel::before { content: ""; margin-top: auto; }
 /* 按需渲染（跳过屏外内容的布局与绘制）**必须落在消息行上**，不能落在滚动容器
    自己身上 —— 容器永远在视口里，写在它上面的 content-visibility:auto 一次都
    跳不过去，反倒把整个滚动容器 containment 化（滚动从合成层降级成主线程滚动，
@@ -2529,6 +2603,15 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
+/* 正在写的那一行不参与跳过渲染：它每拍都在长高，按 contain-intrinsic-size
+   估出来的高度一定偏小，视口就会停在半路（表现：底部一大片空白、最后一行被
+   裁在下面），而且每次回填真实高度都是一次没人接管的布局变化。
+   口径对齐任务台的 .dt-msg.live。类由 02-segs-paint.js 铺实时行时加，
+   这一轮写完时摘（主界面段铺在 .inner 里，真正被估高的是外层 .row）。 */
+.sess-panel > .row.live {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
 /* Ctrl+F / 系统查找需要搜到屏外内容（Chrome 本就会把它临时渲染出来），
    关掉只用于对比测试。 */
 .sess-panel.cv-off > .row { content-visibility: visible; }
@@ -2537,6 +2620,12 @@
    脚下"长出来"，把正在看的位置顶走。渲染过一次之后尺寸就记住了，
    再交回自动跳过也不会跳。 */
 .sess-panel > .row.cv-hold { content-visibility: visible; }
+/* 容器级那条：pinBoxBottom 的完整档（收尾重铺 / 切会话 / 首次打开）把 cv-hold
+   加在滚动容器本身（= .sess-panel）上，要的是「这一层所有屏外行都拿真实高度」，
+   逐行加做不到。口径同任务台 `.dt-log.cv-hold .dt-msg`（本文件 :2111）。
+   代价是这 300ms 内屏外行都参与布局、滑起来涩一点，所以只在那一瞬加，
+   流式仍走轻量档。 */
+.sess-panel.cv-hold > .row { content-visibility: visible; }
 
 /* ---------- 会话管理弹窗里的两个表 ---------- */
 /* 表 1「当前会话」= 标签栏正开着的；表 2「历史会话」= 全量但没开的。

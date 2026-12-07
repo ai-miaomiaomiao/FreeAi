@@ -17,8 +17,6 @@
     tools.json   每个工具的 description + 各参数 description
     system.json  系统提示里的固定段落（工具使用约定、本机可写目录说明）
     init.json    首次进工作区时"整理记忆"用的 prompt 与记忆模板
-    stages.json  多步流程里每一步的提示词，键是 `<模式id>.<阶段id>`；
-                 没配的阶段回退到 modes/*.json 里那份。值为数组 = 一行一项
 """
 
 from __future__ import annotations

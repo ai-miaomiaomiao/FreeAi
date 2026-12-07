@@ -18,32 +18,60 @@ from __future__ import annotations
 import os
 import time
 
+from .._shared import wspath      # 相对路径的基准是工作区根，不是进程 cwd
 from . import _index
 
 NAME = "autoCode"
 DESCRIPTION = "代码补全：按工程关键词索引给候选（编辑器里 Ctrl+Space，输入时自动弹）"
+
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "code_complete",
+#         "description": (
+#             "按工程关键词索引补全标识符：给一个前缀，返回工作区里以它开头"
+#             "（或驼峰匹配）的词，带类型和定义位置。适合确认"
+#             "「这个工程里那个类/方法/字段到底叫什么」。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "prefix": {"type": "string",
+#                            "description": "要补全的前缀，比如 UserRepo"},
+#                 "limit": {"type": "integer", "description": "最多返回多少条，默认 30"},
+#                 "rebuild": {
+#                     "type": "boolean",
+#                     "description": "强制重建索引（刚改过代码、想立刻看到新词时用）",
+#                 },
+#             },
+#             "required": ["prefix"],
+#         },
+#     },
+# }
 
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "code_complete",
         "description": (
-            "按工程关键词索引补全标识符：给一个前缀，返回工作区里以它开头"
-            "（或驼峰匹配）的词，带类型和定义位置。适合确认"
-            "「这个工程里那个类/方法/字段到底叫什么」。"
+            "Complete identifiers from the project's keyword index: given a prefix, return the words in "
+            "the workspace that start with it (or camel-case match), with kind and definition site. Good "
+            "for confirming \"what is that class/method/field in this project actually called\"."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "prefix": {"type": "string",
-                           "description": "要补全的前缀，比如 UserRepo"},
-                "limit": {"type": "integer", "description": "最多返回多少条，默认 30"},
+                           "description": "The prefix to complete, e.g. UserRepo"},
+                "limit": {"type": "integer", "description": "Max results, default 30"},
                 "rebuild": {
                     "type": "boolean",
-                    "description": "强制重建索引（刚改过代码、想立刻看到新词时用）",
+                    "description": "Force a rebuild of the index (when you just changed code and want "
+                                   "the new words immediately)",
                 },
             },
-            "required": ["prefix"],
+            "required": ["prefix", "limit", "rebuild"],
         },
     },
 }
@@ -79,7 +107,7 @@ def _resolve_root(args: dict, ctx: dict | None = None) -> str:
         if root and root != "*" and os.path.isdir(str(root)):
             return os.path.abspath(str(root))
 
-    return os.getcwd()
+    return wspath.base_of(args, ctx) or os.getcwd()
 
 
 def _limit(value) -> int:
@@ -145,7 +173,10 @@ def _do_complete(args: dict, ctx: dict | None = None) -> dict:
     root = _resolve_root(a, ctx)
     prefix = str(a.get("prefix") or "").strip()
     try:
-        idx = _index.get_index(root, force=bool(a.get("rebuild")))
+        # wait：首次请求最多等这么久（见 _index.BUILD_WAIT）。等不到就先给
+        # 占位索引，索引在后台线程接着建 —— 扫盘绝不能落在请求线程里。
+        idx = _index.get_index(root, force=bool(a.get("rebuild")),
+                               wait=_index.BUILD_WAIT)
     except OSError as e:
         return {"ok": False, "error": "建立索引失败：%s" % e}
 
@@ -163,6 +194,8 @@ def _do_complete(args: dict, ctx: dict | None = None) -> dict:
         "words": len(idx["words"]),
         "files": idx["files"],
         "buildMs": idx.get("build_ms", 0),
+        # 索引还没建好（占位），前端据此显示「索引构建中」，别拿空词表当结论
+        "building": bool(idx.get("building")) or _index.is_building(root),
     }
 
 
@@ -171,14 +204,18 @@ def _status(root: str, idx: dict) -> dict:
     # 「为什么没有驼峰 / 模糊候选」要能查：lookup 里那道 FUZZY_MAX_WORDS 守卫
     # 一过就只剩前缀匹配。原来 status 不带这个标记，前端也无从显示。
     degraded = words > _index.FUZZY_MAX_WORDS
+    # built_at 为 0 = 还没建过（占位索引）。直接相减会算出天文数字，
+    # 前端拿它渲染「xx 之前更新」会爆掉，所以没建过就给 None。
+    built_at = idx.get("built_at") or 0
     return {
         "ok": True,
         "scope": root,
         "files": idx["files"],
         "words": words,
-        "builtAt": idx["built_at"],
-        "age": int(time.time() - idx["built_at"]),
+        "builtAt": built_at,
+        "age": int(time.time() - built_at) if built_at else None,
         "buildMs": idx.get("build_ms", 0),
+        "building": _index.is_building(root),
         "degraded": degraded,
         "fuzzyOff": ("词表 %d 个，超过 %d，只做前缀匹配"
                      % (words, _index.FUZZY_MAX_WORDS)) if degraded else "",
@@ -232,7 +269,8 @@ def status(payload: dict) -> dict:
     args = dict(payload or {})
     root = _resolve_root(args)
     try:
-        idx = _index.get_index(root)
+        # wait=0：状态查询绝不等索引，建的进度看返回里的 building
+        idx = _index.get_index(root, wait=0)
     except OSError as e:
         return {"ok": False, "error": "建立索引失败：%s" % e}
     return _status(root, idx)
@@ -242,9 +280,12 @@ def rebuild(payload: dict) -> dict:
     args = dict(payload or {})
     root = _resolve_root(args)
     try:
-        idx = _index.get_index(root, force=True)
+        # 只等一个 BUILD_WAIT：大工程本来就要 30 秒以上，在这里死等等于把
+        # 这个请求（以及排在他后面的所有请求）一起拖住，正是要治的毛病。
+        idx = _index.get_index(root, force=True, wait=_index.BUILD_WAIT)
     except OSError as e:
         return {"ok": False, "error": "重建索引失败：%s" % e}
     out = _status(root, idx)
-    out["rebuilt"] = True
+    # 还在建就说还在建：rebuilt=True 而词表其实是旧的，前端会以为点了没反应
+    out["rebuilt"] = not out["building"]
     return out

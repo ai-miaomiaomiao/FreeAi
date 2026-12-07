@@ -15,6 +15,7 @@ r"""类索引 + FQN 直击 —— 「转到定义」的第 4 项移植。
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import hashlib
 import json
@@ -100,7 +101,7 @@ def build(root: str, rg: str, ai_dir: str = "") -> dict:
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
+                creationflags=(_plat.no_window()))
             out = proc.stdout.read()
             proc.wait(timeout=120)
             if proc.returncode in (0, 1):

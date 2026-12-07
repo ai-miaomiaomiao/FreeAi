@@ -40,24 +40,49 @@ EDITOR = {
     "icons": {"kt": "K", "kts": "K"},
 }
 
+# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
+# SCHEMA = {
+#     "type": "function",
+#     "function": {
+#         "name": "colorize_kotlin",
+#         "description": (
+#             "分析 Kotlin 源码的词法结构，返回每个语法单元的类型"
+#             "（关键字、字符串、注释、数字、注解等）。"
+#             "可用于统计代码构成，或给编辑器上色。"
+#         ),
+#         "parameters": {
+#             "type": "object",
+#             "properties": {
+#                 "code": {"type": "string", "description": "Kotlin 源码内容"},
+#                 "path": {"type": "string",
+#                          "description": "或者给一个 .kt/.kts 文件路径，自动读取（与 code 二选一）"},
+#                 "max_bytes": {"type": "integer",
+#                               "description": "读取文件的上限字节数，默认 300000"},
+#             },
+#         },
+#     },
+# }
+
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "colorize_kotlin",
         "description": (
-            "分析 Kotlin 源码的词法结构，返回每个语法单元的类型"
-            "（关键字、字符串、注释、数字、注解等）。"
-            "可用于统计代码构成，或给编辑器上色。"
+            "Analyse the lexical structure of Kotlin source and return the type of every syntactic unit "
+            "(keyword, string, comment, number, annotation, etc.). Useful for measuring what the code "
+            "consists of, or for colouring an editor."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "Kotlin 源码内容"},
+                "code": {"type": "string", "description": "Kotlin source content"},
                 "path": {"type": "string",
-                         "description": "或者给一个 .kt/.kts 文件路径，自动读取（与 code 二选一）"},
+                         "description": "Or give a .kt/.kts file path and it is read automatically "
+                                        "(either this or code)"},
                 "max_bytes": {"type": "integer",
-                              "description": "读取文件的上限字节数，默认 300000"},
+                              "description": "Byte cap when reading the file, default 300000"},
             },
+            "required": ["code", "path", "max_bytes"],
         },
     },
 }

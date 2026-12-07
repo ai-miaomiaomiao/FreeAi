@@ -275,9 +275,13 @@ _LOGIN_CACHE = {}
 def _form_hint(html: str) -> str:
     """从登录页 HTML 里抠出表单 action 和字段名，拼成一句"照着发"的提示。
 
-    为什么值得抠：内网站点未登录时回的是 200 + 登录表单，模型只知道"要登录"，
-    但不知道该 POST 到哪、字段叫 authenticity_token 还是 username。
-    回带这两个信息，它就不用再抓一次 DOM 去猜，一次就能写出可用的登录脚本。
+    为什么值得抠：内网站点未登录时回的是 200 + 登录表单，用户配
+    fetch_profiles 时要写 user_field / pass_field / csrf_field，这三个名字就在
+    表单里 —— 报出来，配 profile 不用再抓一次 DOM。
+
+    但别说成"照着发"：说过一次，模型就绕开 login_profile 自己用 requests 拼
+    一遍 POST，拿到的 cookie 不进 _LOGIN_CACHE，每次都重登，还容易在 CSRF 上卡住。
+    这段是给**用户配 profile** 用的字段清单。
     """
     h = html or ""
     m = _FORM_RE.search(h)
@@ -299,7 +303,8 @@ def _form_hint(html: str) -> str:
             break
     if not action and not names:
         return ""
-    return ("；表单可以照这个发：action=%s fields=[%s]"
+    return ("。该站登录表单：action=%s fields=[%s]"
+            "（配 fetch_profiles 用，不用自己发这个表单）"
             % (action or "?", ", ".join(names) or "?"))
 
 
@@ -375,12 +380,13 @@ def _looks_blocked(text: str, html: str = "") -> str:
         return ""
     # 文案要给"下一步怎么做"，不是"为什么不行" —— 只写"去传 cookie"，而模型手上
     # 根本没有 cookie，它就会当成死路放弃（实测：撞 Redmine 后直接换来源）。
+    # 也不能写 login_profile="名字" 这种占位符：模型不知道本机配了哪几个名字，
+    # 只能猜一个再失败一次。具体名字由 agent_actions 按 host 匹配后前置补上。
     return ("页面是登录/验证/拦截页，不是正文（命中 %s，全文仅 %d 字）。"
-            "① 手上已有 cookie 就传 cookie 参数；"
-            "② 内网站点配过 fetch_profiles 的，传 login_profile=\"名字\" 让工具自己"
-            "登录（凭据在 agent_config.json 里，**不要在这里传账号密码**）；"
-            "没配就先让用户加一条；"
-            "③ 只有连登录页都不是（SSO / 验证码 / Cloudflare）才换来源。"
+            "① 内网站点：本机 fetch_profiles 里配过它的，传 login_profile=<profile 名> "
+            "让工具自己登录（凭据在 agent_config.json 里，**不要在这里传账号密码**）；"
+            "② 手上已有 cookie 才传 cookie 参数；"
+            "③ 只有连登录页都不是（SSO / 验证码 / Cloudflare）才换来源"
             "%s" % (" / ".join(hits[:4]), len(s), _form_hint(html)))
 
 
@@ -609,7 +615,8 @@ def fetch(url: str, max_text: int = MAX_TEXT, cookie=None, headers=None,
         # 显式 cookie 优先：手上现成的登录态比自动登录更可信，也更好排查。
         if render:
             return {"ok": False, "url": url,
-                    "error": "render 模式带不了 cookie，登录态页面请去掉 render 再传 login"}
+                    "error": "render 模式带不了 cookie，登录态页面请去掉 render "
+                             "再传 login_profile"}
         name = str(login.get("name") or "")
         hit = _LOGIN_CACHE.get(name) if name else None
         if hit and hit[1] > time.time():

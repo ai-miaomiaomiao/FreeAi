@@ -15,8 +15,8 @@
 
 1. **UIA pattern**（`tap ref=N`）—— Invoke / Toggle / SetValue，**不移动光标**，
    不抢焦点。窗口可以被别的窗口挡住照样能点。是首选。
-2. **PostMessage**（`tap ref=N` 回落到坐标时先试这个）—— 不抢焦点，但只对
-   吃 WM_LBUTTONDOWN 的老式控件有效。
+2. **PostMessage**（`tap ref=N` 回落到坐标时先试这个）—— 不抢焦点；目标会
+   自动下钻到 Chromium / Electron 的渲染子窗口，老式 Win32 控件照旧发顶层。
 3. **SendInput**（`tap x= y=` 明确给定坐标 / ref 用不了时）—— 真的移动鼠标、
    抢焦点。**会打断用户正在做的事**，返回里会明确标出这一条走的哪层。
 
@@ -38,123 +38,11 @@ from . import _winshot
 
 NAME = "win_tools"
 
-# 能力声明：内核按能力找提供者（agent_plugins.find_by_cap），改工具名不用动内核。
-# 「winui」= 能看 / 操作本机桌面。目前没有内核链路依赖它，先声明着，
-# 免得将来又要在内核里写死 has_tool("win")。
-TOOL_CAPS = {
-    "win": ["winui"],
-}
+DESCRIPTION = ("底层实现：本机 Windows 桌面的控件表（ui）、点按（tap ref=N，走 UIA）、"
+               "截屏（screen_shot）。模型侧没有独立工具名，由 device 工具 `serial=\"win\"` "
+               "转发；界面面板也直连本插件。列窗口 / 输入文字 / 滚轮 / 快捷键的实现仍在，"
+               "只是模型侧不再暴露（要时用 EXPOSE 或内部调用）")
 
-DESCRIPTION = ("操作本机 Windows 桌面：列窗口、dump 控件树、点按钮、输入文字、"
-               "滚轮、截屏。对标 adb，只是对象是这台电脑而不是安卓设备。"
-               "**看界面优先用 ui**（约 1~2KB），比截图省 100 倍；"
-               "**点按钮用 tap ref=N** —— 走 UIA 的 Invoke，不移动你的鼠标。"
-               "**按 ref 操作完全不需要窗口在前台**：ui / tap ref / text ref / "
-               "screen_shot 都按句柄直接读写，窗口在后台、被别的窗口盖住都行。"
-               "只有 tap x= y=（真移光标）/ key / scroll 用系统级 SendInput，"
-               "必须窗口在前台，否则打到的是盖在上面的那个窗口 —— 这类回落"
-               "返回里会点名实际落到谁身上。"
-               "过程证据采集（人操作、我在旁记录）不在这里，用 handoff 的 capture。")
-
-SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "win",
-        "description": DESCRIPTION,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["windows", "ui", "tap", "text", "key",
-                             "scroll", "focus", "screen_shot",
-                             "clicktext", "clickid", "batch"],
-                    "description": "要做的操作。"
-                                   "**windows** 列顶层窗口（hwnd/标题/进程/矩形/是否前台）；"
-                                   "**ui** 把窗口的控件树 dump 成一张表"
-                                   "（ref/类型/文本/id/中心坐标/可用操作），点之前先用它拿 ref；"
-                                   "**tap** 按 ref 或 x,y 点（hold=长按毫秒，double=双击，"
-                                   "right=右键）；给 ref 时自动挑最不打搅你的方式"
-                                   "（Invoke/Toggle 不移动光标），给 x,y 则是真实鼠标点击；"
-                                   "**text** 往当前焦点或 ref 输入文字（ValuePattern 优先，"
-                                   "回退逐字 SendInput，中文/emoji 都能发）；"
-                                   "**key** 发组合键，如 ctrl+s / alt+tab / enter；"
-                                   "**scroll** 滚轮（direction=up/down/left/right，amount=格数）；"
-                                   "**focus** 把窗口提到前台；"
-                                   "**screen_shot** 截一张图，返回路径后用 image 工具看"
-                                   "（不给 hwnd 就截整块虚拟屏，含副屏）；"
-                                    "**clicktext** 按文本一次找控件并点击（自动 dump → 查 → "
-                                    "ref → 点，比「先 ui 再 tap」省一轮，也不会拿到过期 ref）；"
-                                    "**clickid** 同上，按控件 id；"
-                                    "**batch** 一次跑多步（见 batch 参数）。",
-                },
-                "hwnd": {"type": "integer",
-                         "description": "目标窗口句柄（windows 返回的 hwnd）。"
-                                        "不给就用 title 找，再不给就用前台窗口"},
-                "title": {"type": "string",
-                          "description": "按标题子串找窗口（忽略大小写），"
-                                         "多个命中取最上面那个"},
-                "filter": {"type": "string",
-                           "description": "ui 用：只列文本 / id 含这个子串的控件"
-                                          "（一屏几十个时用它收窄，填界面上真实看得到的字）"},
-                "all": {"type": "boolean",
-                        "description": "ui 用：连不可操作的容器 / 自绘区域一起列出来，"
-                                       "用来判断「某块东西在不在」。"
-                                       "判断存在性优先用它 —— 输出约 2KB，比截图省 100 倍"},
-                "limit": {"type": "integer",
-                          "description": "ui 用：最多列几个控件。默认 400，上限 2000。"
-                                         "没列全时表尾会报剩余数"},
-                "budget": {"type": "integer",
-                           "description": "ui 用：这次 dump 最多花多少毫秒（默认 5000）。"
-                                          "控件特别多的窗口（浏览器 / 大型 IDE）调大它，"
-                                          "否则表尾控件轮不到"},
-                "batch": {"type": "array",
-                          "description": "一次做多步（**优先用它**）：每项是一串 "
-                                         "`action k=v ...`，如 "
-                                         "[\"focus hwnd=123\", \"tap ref=8\", "
-                                         "\"clicktext=Plugins\", \"ui filter=plugin\"]。"
-                                         "ref 只在同一次 dump 之后有效，跨调用会失效 —— "
-                                         "所以「dump → 点」必须串在同一个 batch 里。"
-                                         "任何一步失败就停，返回每步结果。",
-                          "items": {"type": "string"}},
-                "ref": {"type": "integer",
-                        "description": "ui 返回的 ref（只在最近几次 dump 内有效）。"
-                                       "tap / text / focus 用它定位控件"},
-                "x": {"type": "integer",
-                      "description": "屏幕坐标 x（虚拟屏绝对像素，多屏可能是负数）"},
-                "y": {"type": "integer", "description": "屏幕坐标 y"},
-                "hold": {"type": "integer",
-                         "description": "tap 用：按住多少毫秒（长按）"},
-                "double": {"type": "boolean", "description": "tap 用：双击"},
-                "button": {"type": "string", "enum": ["left", "right", "middle"],
-                           "description": "tap 用：哪个键，默认 left"},
-                "text": {"type": "string", "description": "text 用：要输入的文字"},
-                "key": {"type": "string",
-                        "description": "key 用：组合键，如 ctrl+s、alt+tab、enter、f5"},
-                "direction": {"type": "string",
-                              "enum": ["up", "down", "left", "right"],
-                              "description": "scroll 用：往哪个方向滚"},
-                "amount": {"type": "integer",
-                           "description": "scroll 用：滚几格，默认 3（一格=120）"},
-                "keep": {"type": "integer",
-                         "description": "screen_shot 用：截图最多留几张，默认 20"},
-                "tag": {"type": "string",
-                        "description": "screen_shot 用：文件名后缀，方便区分（如 before/after）"},
-                "full": {"type": "boolean",
-                         "description": "screen_shot 用：存原始分辨率，不缩到长边 1920。"
-                                        "默认会缩（整屏 4480x1440 缩到 1920x617，"
-                                        "体积从 618KB 降到 150KB 量级）—— 只有真要"
-                                        "逐像素抠细节时才加它"},
-                "max_side": {"type": "integer",
-                             "description": "screen_shot 用：自定义长边上限（像素），"
-                                            "0 = 不缩。一般不用给，默认 1920 够看"},
-            },
-            "required": ["action"],
-        },
-    },
-}
-
-#: 走 HTTP 暴露给界面的动作（工具调用不走这里）。
 EXPOSE = {
     "windows": "给界面用：列顶层窗口",
     "screen_shot": "给界面用：截一张本机画面",
@@ -291,6 +179,9 @@ def do_ui(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": "找不到窗口",
                 "content": "先用 action=windows 看有哪些窗口，"
                            "再用 hwnd=... 或 title=... 指定一个。"}
+    # 最小化时 Chromium 会销毁渲染子窗口、UIA 树也退化成空壳，dump 出来
+    # 没有可点的东西。SW_SHOWNOACTIVATE 只把窗口显示出来，不激活、不抢前台。
+    _wininput.restore_noactivate(w["hwnd"])
     limit = args.get("limit") or 0
     try:
         limit = int(limit)
@@ -351,7 +242,10 @@ def do_ui(args: dict, ctx: dict) -> dict:
 
 
 def _tap_by_ref(ref: int, args: dict) -> dict:
-    """按 ref 点：先 UIA pattern，再 PostMessage，最后 SendInput。"""
+    """按 ref 点：先 UIA pattern，再 PostMessage —— 两条都不动光标。
+
+    刻意不回落真实鼠标：动用户鼠标属于要他本人点头的操作，统一走 action=mouse。
+    """
     how = ""
     holder = str(args.get("button") or "left").lower()
     if holder in ("right", "middle"):
@@ -374,6 +268,7 @@ def _tap_by_ref(ref: int, args: dict) -> dict:
     # `_uia.foreground()`，微信在后台时消息就打到用户正在用的那个窗口上了。
     own = _uia.owner_hwnd(ref)
     win = _uia.pick_window(hwnd=own) if own else {}
+    post_err = ""
     if win:
         ok, err = _wininput.post_click(win["hwnd"], cx, cy)
         if ok:
@@ -382,25 +277,25 @@ def _tap_by_ref(ref: int, args: dict) -> dict:
                                % (win.get("title") or "")[:40],
                     "content": "UIA 那条路不通（%s），改走 PostMessage。"
                                "如果界面没反应，说明它不认这条消息 —— "
-                               "用 tap x=%d y=%d 走真实鼠标点击。" % (uia_err, cx, cy)}
+                               "确实要按坐标点就用 action=mouse、x=%d y=%d。"
+                               % (uia_err, cx, cy)}
+        post_err = err or ""
 
-    # 第三层：SendInput（真动鼠标）
-    n = _wininput.click(cx, cy, button=holder,
-                        double=bool(args.get("double")),
-                        hold=int(args.get("hold") or 0))
-    ok = n > 0
-    return {"ok": ok, "via": "SendInput",
-            "summary": "已点击（SendInput，**移动了鼠标**）" if ok else "点击失败",
-            "content": ("" if ok else "SendInput 没有发出事件（权限 / UIPI？）")
-                       + "\n★ 这一下是真的移动鼠标点的，坐标 %d,%d。" % (cx, cy)
-                       + _hit_hint(cx, cy, own)}
+    # 到此为止，不回落真实鼠标：那会动用户的光标，得他本人点头才做（action=mouse）。
+    why = uia_err + ("；PostMessage 也没走通：%s" % post_err if post_err else "")
+    return {"ok": False, "via": "", "summary": "点不动这个控件",
+            "content": ("UIA 与 PostMessage 都没能点到它（%s）。\n"
+                        "确实要按坐标点就用 action=mouse、x=%d y=%d —— "
+                        "那会移动鼠标，执行前会先问过用户。" % (why, cx, cy))}
 
 
-def _tap_by_coords(args: dict) -> dict:
+def do_mouse(args: dict, ctx: dict) -> dict:
+    """按屏幕坐标点一下 —— **真的会移动鼠标**，门面层执行前必须先问过用户。"""
     x = args.get("x")
     y = args.get("y")
     if x is None or y is None:
-        return {"ok": False, "summary": "缺少坐标", "content": "tap 需要 ref 或 x/y。"}
+        return {"ok": False, "summary": "缺少坐标",
+                "content": "mouse 需要 x / y（屏幕绝对像素）。"}
     try:
         x, y = int(x), int(y)
     except (TypeError, ValueError):
@@ -415,8 +310,9 @@ def _tap_by_coords(args: dict) -> dict:
                             double=bool(args.get("double")))
     ok = n > 0
     return {"ok": ok, "via": "SendInput",
-            "summary": "已点击 %d,%d（SendInput）" % (x, y) if ok else "点击失败",
+            "summary": "已点击 %d,%d（SendInput，移动了鼠标）" % (x, y) if ok else "点击失败",
             "content": ("" if ok else "SendInput 没有发出事件（权限 / UIPI？）")
+                       + "\n★ 这一下是真的移动鼠标点的，坐标 %d,%d。" % (x, y)
                        + _hit_hint(x, y)}
 
 
@@ -426,9 +322,11 @@ def do_tap(args: dict, ctx: dict) -> dict:
         ref = int(ref or 0)
     except (TypeError, ValueError):
         ref = 0
-    if ref:
-        return _tap_by_ref(ref, args)
-    return _tap_by_coords(args)
+    if not ref:
+        return {"ok": False, "summary": "tap 需要 ref",
+                "content": ("tap 只用 ref（ui 返回的那个）点，走 UIA / PostMessage，不移动鼠标。\n"
+                            "要按坐标点请用 action=mouse —— 那会移动鼠标，执行前先问用户。")}
+    return _tap_by_ref(ref, args)
 
 
 def do_text(args: dict, ctx: dict) -> dict:
@@ -453,12 +351,8 @@ def do_text(args: dict, ctx: dict) -> dict:
         # 窗口还在后台，字全打进原来那个前台窗口（实测微信发消息踩过）。
         own = _uia.owner_hwnd(ref)
         win = _activate_window(own)
-        tgt = _uia.act(ref, how="focus")
-        if not tgt.get("ok"):
-            rect = _uia.element_rect(ref)
-            if rect.get("ok"):
-                _wininput.click(rect["center"][0], rect["center"][1])
-                time.sleep(0.05)
+        # SetFocus 失败也不回落到"点一下"—— 那会动用户的光标。
+        _uia.act(ref, how="focus")
 
     ok, err = _wininput.type_text(s)
     return {"ok": ok, "via": "SendInput",
@@ -591,6 +485,7 @@ _ACTIONS = {
     "windows": do_windows,
     "ui": do_ui,
     "tap": do_tap,
+    "mouse": do_mouse,
     "text": do_text,
     "key": do_key,
     "scroll": do_scroll,
@@ -601,12 +496,11 @@ _ACTIONS = {
 
 def _precheck(action: str, args: dict) -> str:
     """纯参数校验：能在这里判出来的错，别拖到调用 win32 之后。"""
-    if action == "tap":
-        has_ref = bool(args.get("ref"))
-        has_xy = args.get("x") is not None and args.get("y") is not None
-        if not has_ref and not has_xy:
-            return ("tap 需要 ref（ui 返回的）或 x / y 坐标；"
-                    "两者都不给就不知道点哪里。")
+    if action == "tap" and not args.get("ref"):
+        return ("tap 需要 ref（ui 返回的）：它走 UIA / PostMessage，不移动鼠标。\n"
+                "要按坐标点用 action=mouse，那会移动鼠标、执行前先问用户。")
+    if action == "mouse" and (args.get("x") is None or args.get("y") is None):
+        return "mouse 需要 x / y（屏幕绝对像素）。"
     if action == "text" and args.get("text") is None:
         return "text 把要输入的内容放在 text 参数里。"
     if action == "key" and not str(args.get("key") or "").strip():

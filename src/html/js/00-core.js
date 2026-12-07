@@ -229,9 +229,15 @@ async function api(path, body, opts = {}) {
       path: apiPath, ms: ms, status: status || 0, err: errName || "",
     });
   };
-  const init = { method: body === undefined ? "GET" : "POST", headers: {} };
+  // body 为 null 也算「不带 body」，一律 GET。调用点写 `api(path, null, {ws})`
+  // 表达的是"我只想传 ws 选项"，以前被判成 POST，打到只注册了 GET 的路由上
+  // 就是 404 —— `/api/chat/live` 那条幽灵 404（status 404，1943ms / 3599ms）
+  // 就是这么来的：后端 do_POST 里没有这个路由，而它每次都能"跑满"才回。
+  // 全工程只有一处传 null，且没有「必须 POST 但不需要 body」的调用点。
+  const hasBody = body !== undefined && body !== null;
+  const init = { method: hasBody ? "POST" : "GET", headers: {} };
   if (S.token) init.headers["Authorization"] = "Bearer " + S.token;
-  if (body !== undefined) {
+  if (hasBody) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }

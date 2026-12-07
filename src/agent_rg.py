@@ -6,11 +6,13 @@
 
 查找顺序：
   1. 环境变量 ``RG_PATH`` / ``RIPGREP_PATH``（显式指定，坏了也认）
-  2. ``<应用根>/ripgrep/rg`` 或 ``rg.exe``（随仓库下载的那份）
+  2. ``<应用根>/ripgrep/`` 下与当前平台同名的那份 —— Windows ``rg.exe``、
+     macOS ``rg.macos``、其他 POSIX ``rg``（见 ``_CAND_NAMES``）
   3. ``PATH`` 里的 ``rg``
 
-Windows 上仓库里就是 ``rg.exe``；Linux/macOS 需要对应平台的二进制，放同一个
-目录即可（记得 ``chmod +x``）。
+三个名字必须分开：仓库 ``ripgrep/`` 里同时躺着 Linux ELF ``rg`` 和 Windows PE
+``rg.exe``，只看「文件在不在 + 可执行位」来挑平台并不可靠（mac 上会挑中 ELF，
+见 ``_CAND_NAMES`` 的注释）。
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 
 #: 应用根目录（src 的上一级）。仓库自带的 ripgrep 在它的 ripgrep/ 下。
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -43,8 +46,16 @@ _found = ""
 #: 0.5 秒变成十几秒，还一句错都不报（实测踩过，见 code_search 的计时）。
 _WIN_EXE = (".exe", ".bat", ".cmd", ".com")
 
-#: 仓库自带二进制的探测顺序：Windows 先认 `.exe`，别被同目录的 ELF 版 `rg` 骗了。
-_CAND_NAMES = ("rg.exe", "rg") if os.name == "nt" else ("rg", "rg.exe")
+#: 仓库自带二进制的探测顺序。**名字即平台，一个平台只认一个名字。**
+#:
+#: 以前 POSIX 上是 ("rg", "rg.exe")，靠 `_runnable()` 的可执行位把关。macOS 上
+#: 这不够：`rg` 是 Linux ELF，只要它的可执行位被打开（`platforms/README.md:30`
+#: 里 zip 的权限位就写成 0o755，从共享目录全量覆盖也可能带来 755），mac 就会挑中
+#: 它 —— `exec format error`，所有调用方静默退回自遍历，一次搜索从 0.5 秒变成
+#: 十几秒且不报错。现在 darwin 只认 `rg.macos`，误选在结构上不可能。
+_CAND_NAMES = (("rg.exe", "rg") if os.name == "nt"
+               else ("rg.macos",) if sys.platform == "darwin"
+               else ("rg",))
 
 
 def _runnable(path: str) -> bool:

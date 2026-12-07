@@ -13,6 +13,7 @@ r"""Android SDK 源码兜底 —— 「转到定义」的第 5 项移植。
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import json
 import os
@@ -378,11 +379,14 @@ def platforms(sdk: str) -> list:
 
 
 def _item(path: str, line: int, col: int, text: str, lines) -> dict:
+    raw = text or ""
     return {
         "path": path,
         "line": line,
         "col": col,
-        "text": (text or "").strip()[:200],
+        # col 相对原始行，text 已 strip —— 前端高亮要用扣掉缩进的这一份
+        "colText": max(0, col - (len(raw) - len(raw.lstrip()))),
+        "text": raw.strip()[:200],
         "word": "",
         "scope": _search.enclosing_scope(lines, line - 1),
         "package": _search.package_of(lines),
@@ -415,8 +419,7 @@ def _search_dir(src_dir: str, word: str, rg: str, limit: int, deadline: float) -
            "--max-count", "50", "-F", "-e", word, src_dir]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                creationflags=(subprocess.CREATE_NO_WINDOW
-                                               if os.name == "nt" else 0))
+                                creationflags=(_plat.no_window()))
         out = proc.stdout.read()
         proc.wait(timeout=timeout)
     except Exception:              # noqa: BLE001

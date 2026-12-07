@@ -28,7 +28,7 @@ import json
 import os
 
 NAME = "keymap"
-DESCRIPTION = "可自定义快捷键：Ctrl+A 全选 / Ctrl+D 删行 / Ctrl+S 保存"
+DESCRIPTION = "可自定义快捷键：Ctrl+A 全选 / Ctrl+D 删行 / Ctrl+/ 注释 / Ctrl+S 保存"
 
 #: 左侧活动栏的图标。`after="files"` 让它紧跟在文件树后面。
 # hidden=True：不占活动栏，从 ⚙「设置」菜单进入（"⌨ 快捷键"）。
@@ -47,6 +47,8 @@ WEB = {"js": ["keymap.js"], "css": ["keymap.css"], "load": "always"}
 DEFAULTS = {
     "editor.selectAll": "Ctrl+A",
     "editor.deleteLine": "Ctrl+D",
+    "editor.lineComment": "Ctrl+/",
+    "editor.blockComment": "Ctrl+Shift+/",
     "editor.save": "Ctrl+S",
 }
 
@@ -55,6 +57,8 @@ DEFAULTS = {
 CATALOG = [
     {"id": "editor.selectAll", "label": "全选", "scope": "编辑器 / 终端 / 会话"},
     {"id": "editor.deleteLine", "label": "删除当前行", "scope": "编辑器"},
+    {"id": "editor.lineComment", "label": "切换行注释", "scope": "编辑器"},
+    {"id": "editor.blockComment", "label": "切换块注释", "scope": "编辑器"},
     {"id": "editor.save", "label": "保存当前文件", "scope": "编辑器"},
 ]
 

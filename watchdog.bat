@@ -37,7 +37,8 @@ exit /b 1
 
 :pyw_ok
 
-rem 已经在跑就别再起第二个（否则两个看门狗会互相把服务重启来重启去）
+rem Do not start a second one: two watchdogs would both resume the tray and
+rem interleave the same log.
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"name='pythonw.exe' or name='python.exe'\" | Where-Object { $_.CommandLine -like '*watchdog.py*' } | Select-Object -First 1 -ExpandProperty ProcessId" > "%TEMP%\_wd.txt" 2>nul
 set /p WD_PID=<"%TEMP%\_wd.txt"
 del "%TEMP%\_wd.txt" 2>nul
@@ -47,12 +48,17 @@ if defined WD_PID (
   exit /b 0
 )
 
+rem Bring the service up first: --once starts it when the port is free and never
+rem kills anything (the resident watchdog only observes). Detached, otherwise
+rem this window would sit here up to 45s waiting for the port.
+start "" /b "%PYW%" "%~dp0src\watchdog.py" --once
+
 echo 启动看门狗...
 start "" /b "%PYW%" "%~dp0src\watchdog.py"
 
 timeout /t 2 /nobreak >nul
 echo.
-echo 看门狗已拉起。它会盯着 %AGENT_PORT%，服务挂掉后自动重启。
+echo 看门狗已拉起。它会盯着 %AGENT_PORT%，服务不再应答时只记日志、不自动重启。
 echo   看日志： type .ai\watchdog.log
 echo   看状态： python src\watchdog.py --status
 echo   停掉它： 任务管理器结束 pythonw.exe（服务本身不受影响）

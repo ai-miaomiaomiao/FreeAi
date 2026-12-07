@@ -588,6 +588,36 @@ def _check_md(path: str):
     return True, ""
 
 
+def _check_crlf(path: str) -> dict:
+    """`.bat` / `.cmd` 必须是 CRLF。
+
+    判据和 write_file 落盘拦截共用 core.bare_lf_count —— 两处各写一套的话，
+    会出现「写入被拒、check_files 却说没事」的两种结论。
+    """
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        return {"file": path, "kind": "crlf", "ok": False,
+                "supported": True, "output": "读失败：%s" % e}
+    if not raw.strip():
+        return {"file": path, "kind": "crlf", "ok": False, "supported": True,
+                "output": ("0 字节空文件：cmd 跑它什么都不做、还返回 0，"
+                           "看起来像成功，实际没干活。")}
+    # 按 utf-8 容错解码只为数换行，GBK 的 bat 也不会数错
+    bad = core.bare_lf_count(raw.decode("utf-8", "replace"))
+    if bad:
+        # 这里**不判失败**：run_script 执行前会就地转成 CRLF（见 launcher.do_run），
+        # 裸 LF 已经不影响运行。判红只会让交付自检长期挂着存量脚本，把模型逼去
+        # 「手工转一下」—— 那条路写出过 open(p,'wb').write(open(p,'rb').read())，
+        # 先截断后读，直接把脚本清成 0 字节。
+        return {"file": path, "kind": "crlf", "ok": True, "supported": True,
+                "output": ("有 %d 行是裸 LF；run_script 执行前会自动转成 CRLF，"
+                           "不影响运行。想彻底干净就用 write_file 重写一遍。" % bad)}
+    return {"file": path, "kind": "crlf", "ok": True,
+            "supported": True, "output": ""}
+
+
 def check_file(path: str) -> dict:
     """按后缀分派。返回 {file, kind, ok, supported, output}。
 
@@ -620,6 +650,8 @@ def check_file(path: str) -> dict:
         ok, out = _check_md(path)
         return {"file": path, "kind": "markdown", "ok": ok,
                 "supported": True, "output": out}
+    if ext in core._CRLF_ONLY_EXTS:
+        return _check_crlf(path)
     if ext in _STRUCT_EXTS:
         ok, out = check_structure(path)
         return {"file": path, "kind": "structure", "ok": ok,

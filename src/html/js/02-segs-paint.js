@@ -1,4 +1,52 @@
 /**
+ * 毫秒 → `8s` / `1m20s` / `1h05m`，和 `30-chat.js` 的 `fmtToolDur` 同一格式。
+ *
+ * 同页面加载时就复用那一份（格式只有一处实现）；只有独立页面没加载 30-chat.js
+ * 时才走下面的兜底 —— 引擎不该因为少一个展示函数就整块渲染抛掉。
+ */
+function segRunDur(ms) {
+  if (typeof fmtToolDur === "function") return fmtToolDur(ms);
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return sec + "s";
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
+  if (m < 60) return r ? m + "m" + (r < 10 ? "0" : "") + r + "s" : m + "m";
+  return Math.floor(m / 60) + "h" + (m % 60) + "m";
+}
+
+// ---- run_script 运行期「最后一行」 ---------------------------------------
+// 后端 launcher 跑脚本期间一条事件都不发，卡片上只有入参 —— 只有秒表在跳的话
+// 「编译到一半」和「卡死」在界面上一模一样。主界面（30-chat.js 的 chatTool）
+// 和任务台（下面 runTick 遍历 runRows）都调这里，只维护一份实现。
+// 节流按行节点记（WeakMap）：节点被重铺换掉就自动清，不用手工维护。
+// 写 .tr 是安全的：运行期间段的 result 恒为空，跑完由结果覆盖。
+const segProbeAt = new WeakMap();
+function segsProbeRunLine(el, s) {
+  if (!el || !s || s.name !== "run_script" || !s.run) return;
+  if (typeof api !== "function") return;      // 独立页面没加载 00-core.js
+  const now = Date.now();
+  if (now - (segProbeAt.get(el) || 0) < 2000) return;
+  segProbeAt.set(el, now);
+  api("/api/plugin/launcher/progress", {}).then((r) => {
+    // `/api/plugin/<名>/<fn>` 的响应是 {ok, result}，插件的返回值在 result 里
+    // （web_agent._handle_plugin_call）。直接读 r.running 恒 undefined，
+    // 结果是这个函数安静地什么都不做。
+    const p = (r && r.result) || {};
+    // 这中间可能已经跑完 / 节点被重铺：两种情况都别再写，免得盖掉真结果
+    if (!p.running || !s.run || !el.isConnected) return;
+    const tr = el.querySelector(".tr");
+    if (!tr) return;
+    const line = String(p.line || "");
+    // 一行都没出来也要有个数：那正是「卡住了」最可疑的样子，
+    // 只显示省略号跟没做这件事一样。
+    const age = Number(p.age) || 0;
+    tr.textContent = line
+      ? "\u2026 " + line + "（" + (age < 1 ? "刚刚" : Math.round(age) + "s 前") + "）"
+      : "\u2026 还没输出（" + Math.round(Number(p.elapsed) || 0) + "s）";
+  }).catch(() => {});
+}
+
+/**
  * 会话渲染引擎：把后端的 live 快照（`segs`）铺成 DOM。
  *
  * 主界面和任务台以前各写了一份：任务台是 `37-detached.js` 的 dtPaintChat（增量），
@@ -48,6 +96,49 @@ function segsPainter(o) {
   // 那条路 —— 但它的 st.history 一旦被谁填上，`hist.map(o.msgKey)` 会直接
   // TypeError（undefined is not a function）整次 paint 抛掉。给个兜底。
   const msgKey = o.msgKey || ((m, i) => String((m && (m.id || m.sid)) || i));
+
+  // ---- 引擎侧秒表 --------------------------------------------------------
+  // 带 t（起跑毫秒）的运行段由这里走字。任务台 / 独立窗口只轮询快照，paint 只在
+  // 有新数据时才被调一次 —— 秒数得引擎自己数，否则那一行永远只有"在跑"，没有
+  // "跑了多久"。只接管带 t 的段：主界面 SSE 路径的段没有 t，它有自己的 chatTool
+  // 秒表，两边都写会每秒跳两下。
+  const runRows = new Map();          // 行节点 → 段对象
+  let runTimer = 0;
+
+  function runTick() {
+    const now = Date.now();
+    for (const [el, s] of runRows) {
+      // 整块重铺 / 被折掉之后节点已经不在文档里：从表里摘掉，别对着野节点写
+      if (!el.isConnected) { runRows.delete(el); continue; }
+      const tt = el.querySelector(".tt");
+      if (tt) tt.textContent = segRunDur(now - (Number(s.t) || now));
+      // 秒表只说明「进程还活着」，说明不了「跑到哪一行」。任务台只轮询快照、
+      // 拿不到 SSE，不在这里补的话它永远只有秒表（主界面那条路径在 chatTool 里）。
+      segsProbeRunLine(el, s);
+    }
+    // 一行运行中的都没有就把表停了，空转一秒一次没意义
+    if (!runRows.size && runTimer) { clearInterval(runTimer); runTimer = 0; }
+  }
+
+  /** 登记一行由引擎计时的工具行（表第一次非空时才起定时器）。 */
+  function runTrack(el, s) {
+    if (!el || !s) return;
+    runRows.set(el, s);
+    if (!runTimer) {
+      // 先写一笔再起表：否则登记之后要等满 1 秒才有数字，那一行会先空一拍
+      runTick();
+      runTimer = setInterval(runTick, 1000);
+    }
+  }
+
+  /** 跑完 / 不归引擎管的段：摘掉，并把总耗时定格回段模型。 */
+  function runUntrack(el, s) {
+    if (el) runRows.delete(el);
+    // 起跑时刻还在段里就顺手写回 dur：展开工具行（放开折叠上限）会整块重铺，
+    // makeTraceRow 读的就是 s.dur —— 不留这一笔，重建出来的行就没有耗时。
+    if (s && s.t && !s.dur) s.dur = Date.now() - Number(s.t);
+    if (!runRows.size && runTimer) { clearInterval(runTimer); runTimer = 0; }
+  }
 
   /**
    * 某一段的稳定身份（`kind` + 工具 id + 下标）。
@@ -270,7 +361,19 @@ function segsPainter(o) {
     }
     const live = st.live || "";
     const segs = st.segs || [];
-    if (!st.running && !live && !segs.length) return;
+    if (!st.running && !live && !segs.length) {
+      // 这一轮写完了：把 live 类摘掉，让这一行回到「记住高度、屏外可跳过」的常态
+      if (st.liveOuter) {
+        st.liveOuter.classList.remove(o.liveClass);
+        st.liveOuter = null;
+        // 摘类这一瞬这一行从 `content-visibility: visible` 回到 `auto`：没记过
+        // 高度时先按 96px 估，随后真实高度再回填 —— 两次布局变化，中间没有任何
+        // 人接管，于是底部留出「记住高度 - 实际内容」的空白、最后一行被裁在下面。
+        // 补一次完整档（light=false）：它会给容器加 cv-hold 拿真实高度。
+        if (o.pinBottom) o.pinBottom(log, false);
+      }
+      return;
+    }
     if (!st.liveEl) {
       const row = o.makeLiveRow();
       // 调用方把「实时行」指到日志容器本身（主界面就是这样：段直接铺在 .inner 里，
@@ -289,6 +392,22 @@ function segsPainter(o) {
       }
     }
     const el = st.liveEl;
+
+    // 实时这一行**外层**的 .row 不能参与 content-visibility 估高（配套规则见
+    // style.css 的 `.sess-panel > .row.live`）：它每拍都在长高，按估算（或上次
+    // 记住的）高度定位必然偏小，视口就停在半路 —— 屏内一大片空白、最后一行被
+    // 裁在下面。主界面把 liveEl 预置成 .inner（不新建行），所以这件事不能写在
+    // 上面「新建实时行」那个分支里：那条路主界面走不到。
+    if (o.liveClass && el.closest) {
+      // 只要消息区那一层的行（`.sess-panel > .row`）：任务台的 dt-msg 也带
+      // liveClass，别顺带给它套一层用不上的类。
+      const outer = el.closest(".sess-panel > .row");
+      if (outer && outer !== st.liveOuter) {
+        if (st.liveOuter) st.liveOuter.classList.remove(o.liveClass);
+        outer.classList.add(o.liveClass);
+        st.liveOuter = outer;
+      }
+    }
 
     // 有 segs 就按它铺「工具→文字→工具→文字」，和主界面一样穿插；
     // 没有（后端还没更新 / 老数据）退回"工具全堆上面 + 一整段正文"。
@@ -351,7 +470,7 @@ function segsPainter(o) {
             st.toolRows.push({ i: i, el: null });
           } else {
             const row = o.makeTraceRow({ name: s.name, args: s.args, result: s.result,
-                                         run: s.run });
+                                         run: s.run, dur: s.dur });
             if (s.ok === false) row.classList.add("failed");
             el.appendChild(row);
             // 三个文本节点在这里查一次存着：下面「内容逐段更新」每帧都会遍历全部
@@ -367,7 +486,11 @@ function segsPainter(o) {
           // 阶段分隔 / 结论：一行（点开看全文），不当正文铺
           const d = o.makeStageLine(s);
           el.appendChild(d);
-          st.segEls[i] = { kind: "stage", el: d };
+          // 两个子节点先查好存着：下面「内容逐段更新」每拍都要用，段一多
+          // 每拍 2×N 次 querySelector 是白烧（300 段 = 600 次/帧）
+          st.segEls[i] = { kind: "stage", el: d,
+                           sum: d.querySelector("summary"),
+                           body: d.querySelector(".stage-done-body") };
         } else {
           // 每段正文一个气泡：和主界面「工具→文字→工具→文字」长得一样
           const d = document.createElement("div");
@@ -438,21 +561,36 @@ function segsPainter(o) {
             n.tr = n.el.querySelector(".tr");
           }
           const tn = n.tn, ta = n.ta, tr = n.tr;
-          if (tn) tn.textContent = s.name || "";
-          if (ta) ta.textContent = s.args ? "(" + s.args + ")" : "";
-          if (tr) tr.textContent = s.result ? "\u2192 " + s.result : "";
+          // 值没变就别写：`textContent=` 会先把子文本节点摘掉再建一个新的，
+          // 每写一次就把这一行的布局判脏一次。工具行是全屏最长的几条
+          // （args / result 动辄几 KB），几十行一起判脏，下一帧就得整块重排 ——
+          // 而工具行的内容在 args / result 到达之后就再也不变了。
+          const nm = s.name || "";
+          if (tn && tn.textContent !== nm) tn.textContent = nm;
+          const arg = s.args ? "(" + s.args + ")" : "";
+          if (ta && ta.textContent !== arg) ta.textContent = arg;
+          // 运行中的行不归这里管：主界面由 chatTool 的秒表写 .tt，任务台 / 独立
+          // 窗口由下面引擎自己的秒表写。这里每帧照 s.result 重铺 —— 运行期间
+          // s.result 恒为空，等于把「运行中 8s」抹成空白，跑完（run=false）才归这里管。
+          const res = s.result ? "\u2192 " + s.result : "";
+          if (!s.run && tr && tr.textContent !== res) tr.textContent = res;
           n.el.classList.toggle("failed", s.ok === false);
           // 必须走 toggle：段结构没变时这一支才更新状态，漏了它就永远停在绿色
           n.el.classList.toggle("running", !!s.run);
+          // 秒表：带 t（起跑毫秒）的运行段交给引擎自己数 —— 任务台 / 独立窗口
+          // 只轮询快照，paint 不是每秒都来；不带的立刻摘掉，主界面那一支有
+          // chatTool 的 _tick，两边都写会每秒跳两下。
+          if (s.run && s.t) runTrack(n.el, s);
+          else runUntrack(n.el, s);
         } else if (n.kind === "stage") {
-          const sum = n.el.querySelector("summary");
+          const sum = n.sum || (n.sum = n.el.querySelector("summary"));
           const lb = o.stageLabel ? o.stageLabel(s) : "";
           if (sum && lb && sum.textContent !== lb) sum.textContent = lb;
           // 以前这里用 textContent 直接覆盖：把阶段行里 mdToHtml 渲染好的
           // .stage-done-body 打回纯文本，下一拍重铺又渲染回 md，再下一拍再被打回 ——
           // 长结论在两种形态之间来回切换，每切一次整块重排。
           // 改成和正文段同一套 _mdSrc/_mdHtml 缓存。
-          const body = n.el.querySelector(".stage-done-body");
+          const body = n.body || (n.body = n.el.querySelector(".stage-done-body"));
           if (body) o.mdInto(body, s.text || "");
         } else {
           // 这一段交给 worker 渲染：mdInto 内部按 _mdSrc 挡住没变的段

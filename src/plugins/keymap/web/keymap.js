@@ -22,6 +22,8 @@
 var KEYMAP = {
   "editor.selectAll": "Ctrl+A",
   "editor.deleteLine": "Ctrl+D",
+  "editor.lineComment": "Ctrl+/",
+  "editor.blockComment": "Ctrl+Shift+/",
   "editor.save": "Ctrl+S",
 };
 
@@ -335,12 +337,152 @@ function keymapSaveAction() {
   return true;
 }
 
+/** 按文件名判注释符号。
+ *
+ *  返回 `{line, block}`：`line` 是行注释前缀（"" = 该语言没有行注释），
+ *  `block` 是块注释的一对符号（null = 没有块注释）。判不出来的一律按 C 系
+ *  处理（`//` 加一对块注释符号）—— 编辑器里 90% 的文件都是 C 系，猜错也只是注释
+ *  符号不对，撤销一次就行。
+ */
+function kmCommentSym(path) {
+  const name = String(path || "").split(/[\\/]/).pop().toLowerCase();
+  const ext = name.indexOf(".") >= 0 ? name.split(".").pop() : name;
+
+  const HASH = ["py", "sh", "bash", "zsh", "fish", "yaml", "yml", "toml", "ini",
+    "conf", "cfg", "properties", "r", "rb", "pl", "ps1", "mk", "dockerfile",
+    "makefile", "env"];
+  const HTML = ["xml", "html", "htm", "svg", "vue", "markdown", "md"];
+  const DASH = ["lua", "sql", "hs"];
+
+  if (ext === "py") return { line: "#", block: ['"""', '"""'] };
+  if (HASH.indexOf(ext) >= 0) return { line: "#", block: null };
+  if (HTML.indexOf(ext) >= 0) return { line: "", block: ["<!--", "-->"] };
+  if (DASH.indexOf(ext) >= 0) return { line: "--", block: ["--[[", "]]"] };
+  return { line: "//", block: ["/*", "*/"] };
+}
+
+/** 切换行注释：没选区动当前行，有选区动覆盖到的每一行。
+ *
+ *  全部已注释 → 取消；否则全部加上。缩进保留（符号插在缩进之后），
+ *  空行跳过 —— 给空行加注释只会把文件弄脏。
+ *  html / xml / md 这类没有行注释的语言，退化成用块注释符号逐行包裹。
+ */
+function kmToggleLineComment() {
+  const ta = $("edArea");
+  if (!ta || document.activeElement !== ta) return false;
+  const e = ed();
+  if (!e) return false;
+
+  const sym = kmCommentSym(e.path);
+  const v = ta.value;
+  const st = ta.selectionStart, en = ta.selectionEnd;
+  // 选区的"最后一个字符"：没有选区就是光标本身。
+  // 用它算末行，是为了"从行首选到下一行行首"时不要把下一行算进来。
+  const lastPos = en > st ? en - 1 : st;
+  const from = v.lastIndexOf("\n", st - 1) + 1;
+  let to = v.indexOf("\n", lastPos);
+  if (to < 0) to = v.length;
+
+  const lines = v.slice(from, to).split("\n");
+  const live = lines.filter(function (l) { return !!l.trim(); });
+  if (!live.length) return true;                 // 整段都是空行，没什么可注释的
+
+  const ln = sym.line;
+  const bs = sym.block ? sym.block[0] : "//";
+  const be = sym.block ? sym.block[1] : "*/";
+  // 全都有注释符号 → 这次是取消
+  const on = live.every(function (l) {
+    const body = l.replace(/^\s*/, "");
+    return ln ? body.indexOf(ln) === 0 : body.indexOf(bs) === 0;
+  });
+
+  const out = lines.map(function (l) {
+    const m = l.match(/^(\s*)([\s\S]*)$/);
+    const ind = m[1], body = m[2];
+    if (!body.trim()) return l;                  // 空行原样保留
+    if (!on) return ln ? ind + ln + " " + body : ind + bs + " " + body + " " + be;
+    if (ln) {
+      const t = body.indexOf(ln) === 0 ? body.slice(ln.length) : body;
+      return ind + t.replace(/^ /, "");          // 顺手吃掉注释后面那个空格
+    }
+    let t = body;
+    if (t.indexOf(bs) === 0) t = t.slice(bs.length);
+    if (t.slice(-be.length) === be) t = t.slice(0, -be.length);
+    return ind + t.trim();
+  });
+
+  const seg = out.join("\n");
+  ta.value = v.slice(0, from) + seg + v.slice(to);
+  if (en > st) {
+    // 有选区：整段保持选中，方便接着再按一次取消
+    ta.selectionStart = from;
+    ta.selectionEnd = from + seg.length;
+  } else {
+    // 无选区：光标跟着本行的长度变化平移，别跳到行首
+    const col = st - from;
+    const first = out[0] || "";
+    const shift = first.length - lines[0].length;
+    ta.selectionStart = ta.selectionEnd = from + Math.max(0, Math.min(col + shift, first.length));
+  }
+  keymapAfterEdit(ta);
+  return true;
+}
+
+/** 切换块注释：有选区包一对，已经包着就剥掉；没选区插一对空注释，
+ *  光标停在两个符号正中间，直接打字就行。
+ */
+function kmToggleBlockComment() {
+  const ta = $("edArea");
+  if (!ta || document.activeElement !== ta) return false;
+  const e = ed();
+  if (!e) return false;
+
+  const sym = kmCommentSym(e.path);
+  const pair = sym.block || ["/*", "*/"];
+  const bs = pair[0], be = pair[1];
+  const v = ta.value;
+  const st = ta.selectionStart, en = ta.selectionEnd;
+
+  if (st === en) {
+    const ins = bs + "  " + be;
+    ta.value = v.slice(0, st) + ins + v.slice(en);
+    ta.selectionStart = ta.selectionEnd = st + bs.length + 1;
+    keymapAfterEdit(ta);
+    return true;
+  }
+
+  const sel = v.slice(st, en);
+  const lead = sel.match(/^\s*/)[0];
+  const tail = sel.slice(lead.length).match(/\s*$/)[0];
+  const body = sel.slice(lead.length, sel.length - tail.length);
+
+  let nu;
+  if (body.length >= bs.length + be.length
+      && body.indexOf(bs) === 0 && body.slice(-be.length) === be) {
+    const inner = body.slice(bs.length, body.length - be.length);
+    nu = lead + inner.replace(/^ /, "").replace(/ $/, "") + tail;
+  } else {
+    nu = lead + bs + " " + body + " " + be + tail;
+  }
+  ta.value = v.slice(0, st) + nu + v.slice(en);
+  ta.selectionStart = st;
+  ta.selectionEnd = st + nu.length;
+  keymapAfterEdit(ta);
+  return true;
+}
+
 // ---- 登记到内核 ----
 keymapRegister("keymap", {
   id: "editor.selectAll", label: "全选", when: "global", run: keymapSelectAll,
 });
 keymapRegister("keymap", {
   id: "editor.deleteLine", label: "删除当前行", when: "editor", run: keymapDeleteLine,
+});
+keymapRegister("keymap", {
+  id: "editor.lineComment", label: "切换行注释", when: "editor", run: kmToggleLineComment,
+});
+keymapRegister("keymap", {
+  id: "editor.blockComment", label: "切换块注释", when: "editor", run: kmToggleBlockComment,
 });
 keymapRegister("keymap", {
   id: "editor.save", label: "保存当前文件", when: "global", run: keymapSaveAction,

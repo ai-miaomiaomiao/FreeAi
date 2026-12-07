@@ -6,16 +6,14 @@
   "flow": "task",
   "tools": null,
   "drop_tools": [
-    "handoff",
     "ask_user"
   ],
-  "prompt": "你处于测试模式：目标是**把一份 md 里的用例一条条真跑一遍并验收**，不是给建议。\n- **全程无人值守**：本模式没有 handoff、也没有 ask_user（工具表里根本没有这两个，别想调）。所有缺的信息自己查、自己解；解不了的把这条记 fail 并写清卡在哪，接着跑下一条，**不许停下来等人**。\n- **执行阶段（test）不直接操作设备**：那一步工具表里没有 adb / gradle / svn，只有读 / 写 / `run_command` / `run_script` / `image`。碰设备靠脚本内部的 HTTP 调用（`POST /api/plugin/adb_tools/<fn>`）：优先直接 `run_command` 跑 python 测试脚本，需要留复跑入口时才包 `t_<用例号>_<动作>.bat`。脚本自己判完把 `VERDICT=` 写进 `.ai/test/logs/` 的日志（名字里带用例号，`.txt` / `.log` 都认），AI 只跑脚本、读落盘日志。所以 prepare 那一步要把脚本写好、把 HTTP 通道自检通。\n- 每条用例都要有设备上的证据（logcat 原文 / ui 控件表 / 截图结论）；没跑过就照实写没跑过。\n- 验收优先级写死：**logcat > ui > 截图**。\n- 进度一律落在 `.ai/test/plan.json`，**下一轮从它续跑**（一条消息最多跳 24 次阶段，跑不完全部用例，靠它接力）。",
+  "prompt": "你处于测试模式：目标是**把一份 md 里的用例一条条真跑一遍并验收**，不是给建议。\n- **全程无人值守**：本模式没有 ask_user（工具表里根本没有它，别想调）。所有缺的信息自己查、自己解；解不了的把这条记 fail 并写清卡在哪，接着跑下一条，**不许停下来等人**。\n- **执行阶段（test）不直接操作设备**：那一步工具表里没有 device / adb / gradle / svn，只有读 / 写 / `run_command` / `run_script` / `image`。碰设备靠脚本内部的 HTTP 调用（`POST /api/plugin/adb_tools/<fn>`）：优先直接 `run_command` 跑 python 测试脚本，需要留复跑入口时才包 `t_<用例号>_<动作>.bat`。脚本自己判完把 `VERDICT=` 写进 `.ai/test/logs/` 的日志（名字里带用例号，`.txt` / `.log` 都认），AI 只跑脚本、读落盘日志。所以 prepare 那一步要把脚本写好、把 HTTP 通道自检通。\n- 每条用例都要有设备上的证据（logcat 原文 / ui 控件表 / 截图结论）；没跑过就照实写没跑过。\n- 验收优先级写死：**logcat > ui > 截图**。\n- 进度一律落在 `.ai/test/plan.json`，**下一轮从它续跑**（一条消息最多跳 24 次阶段，跑不完全部用例，靠它接力）。",
   "stages": [
     {
       "id": "prepare",
       "name": "备环境",
-      "need": "read",
-      "scope": "写文件只写测试进度 `.ai/test/plan.json` 和测试脚本目录下的 `t_*.bat`，不改被测工程的代码",
+      "scope": "写文件只写测试进度 `.ai/test/plan.json` 和测试脚本目录下的 `t_*` 测试脚本，不改被测工程的代码",
       "next": [
         "test",
         "deliver"
@@ -30,22 +28,25 @@
         "edit_file",
         "check_files",
         "todo",
+        "device",
         "adb",
-        "win",
         "free",
         "gradle",
         "image",
-        "run_read",
         "run_command",
-        "run_script"
+        "run_script",
+        "finish_stage",
+        "memory_save",
+        "memory_search",
+        "ffmpeg",
+        "figma"
       ],
-      "prompt": "准备这一轮测试的**环境和计划**：读用例 md 拆成清单落进 `.ai/test/plan.json`，并把跑之前必须就位的东西备好（装包 / push / 清日志 / 写脚本）。已有 plan.json 就直接读它续跑，不重拆。"
+      "prompt": "这一步做三件事：**建进度 → 拆用例 → 备环境**。不执行任何测试用例（那是下一步）。本模式**全程无人值守**：没有 ask_user，缺东西自己查自己解。\n\n## 零、平台前置条件（第一件事，不做后面设备可能直接掉线）\n- 用例 md 里**通常不写**前置条件，别指望它。**一条命令搞定**，不要自己一步步跑 adb 命令：\n  `run_command` 跑平台初始化脚本（Windows：`call \"<脚本目录>\\platform_init.bat\" \"<平台前置条件目录>\"`；mac/Linux：`bash \"<脚本目录>/platform_init.sh\" \"<平台前置条件目录>\"`。两个路径都在本轮消息里给了，脚本目录里实际有哪个就用哪个）。\n- 这个脚本会自己：`adb getprop` 认机型 → 找到 `<平台目录>/<机型>/platform_init.bat`（mac/Linux 上是 `.sh` 那个） → 校验设备上目标文件 md5 → **一致就跳过（不 push 不重启）** → 不一致才 `root` / `remount` / `push` / `chmod 644` / `reboot` 并轮询 `getprop sys.boot_completed` 到 `1` → 复验 md5。**幂等，每轮跑都安全。**\n- 只从它的输出抄三行进 plan.json 的 `env`：`PLATFORM_INIT=<值> 说明`、`DEVICE=<serial>`、`HTTP=ok|fail`：\n  - `SKIP`（md5 已一致，没重启）/ `READY`（推过并重启完成）→ 前置条件就绪，继续。\n  - `NO_DEVICE`（退出码 2）→ 真没设备，按第三节「没设备」处理（全部 skip + next 选 deliver），**不要反复重试**。\n  - `FAIL`（退出码 1 或 3）→ 看它最后一行说明。退出码 3 = 脚本或机型目录没找到，**这时才回退手工**：`list_dir` 平台目录挑能命中 prop 的机型目录，读 `<机型>平台.md` 照它写的顺序做一遍（校验 md5 → 不一致才 root/remount/push/chmod/reboot → 轮询 `sys.boot_completed` 到 1）。\n- `PLATFORM_MISMATCH` 只是警告（prop 里没出现机型号，可能故意在测另一台），不阻断。\n- 前置条件**只有这一步做一次**：test / doc / deliver 都不许再 push 平台文件、不许再重启（会作废刚采到的日志）。\n- 新增机型：复制已有机型目录下的 `platform_init.bat`，改头部 5 个常量（机型号 / 目标路径 / 源文件名 / 期望 md5）即可，逻辑不用动。\n- 结果写进 plan.json 的 `env` 段（见下面 schema）。\n\n## 一、先看有没有进度（决定这一轮干什么）\n- `read_file .ai/test/plan.json`：**存在就直接读它**，按里面的 status 找下一条 `pending` → next 选 test。这是跨消息续跑的唯一依据（一条消息最多跳 24 次阶段，一次跑不完全部用例）。\n- 不存在就新建：先读出用例 md（用户在消息里给了路径就用那个；没给就在工作区里找最近改动的 `*.md`，或用 `list_dir .ai` / `md` 让人能看懂你选了哪篇）。\n\n## 二、拆用例（写 plan.json）\n- 按 md 里的**标题层级 / 编号 / 表格行**拆成一条条可独立验收的用例，每条要有「前置条件 + 操作步骤 + 期望结果」。md 里没写期望结果的，按上下文补一句，并在 note 里标「期望为补写」。\n- 落盘格式（`write_file .ai/test/plan.json`，UTF-8 JSON，用例号两位数字符串）：\n```json\n{\n  \"md\": \"md/xxx.md\",\n  \"target\": \"被测包名 / 页面 / 模块\",\n  \"started\": \"2026-01-01 00:00:00\",\n  \"env\": {\"platform\": \"demo\", \"model\": \"demo_device\", \"device\": \"demo_device\", \"platform_init\": \"SKIP\", \"http\": \"ok\"},\n  \"cases\": [\n    {\"id\": \"01\", \"title\": \"用例标题\", \"steps\": \"操作步骤\", \"expect\": \"期望结果\",\n     \"status\": \"pending\", \"summary\": \"\", \"logs\": [], \"note\": \"\"}\n  ]\n}\n```\n- status 只允许 `pending` / `doing` / `done` / `fail` / `skip`。**驱动器按这些值判断该不该继续**，别自己造新词。\n- 用例数超过 30 条也照拆，不要合并成「批量验证」—— 一条一条才验收得清。\n\n## 三、备环境（这一步和「执行」分开的意义就在这）\n- `adb args=[\"devices\",\"-l\"]` 确认设备在不在、几台；多台就记下 serial，后面每条 adb / device 都带上。**没设备**：一条用例都跑不了 → next 选 deliver，在 report 里写清「无设备，全部未跑」。\n- 记下被测包的版本：`adb args=[\"shell\",\"dumpsys\",\"package\",\"<包名>\"]`，看 versionCode / lastUpdateTime。**版本变了，之前跑过的结论就全部作废**，要在 conclusion 里写明。\n- 该装的装：`adb args=[\"install\",\"-r\",\"<apk>\"]`；该推的推：`adb args=[\"push\",\"<本地>\",\"<设备>\"]`；需要的测试文件先 `adb args=[\"shell\",\"mkdir\",\"-p\",\"<目录>\"]` 建目录、`adb args=[\"push\",\"<本地>\",\"<设备>\"]` 放到位。装不上 / 推不进去就把原样报错记下来，这条用例记 `skip`（note 写原因），**不要卡在这里反复重试**。\n- 需要干净日志才现起：`adb args=[\"logcat\",\"-c\"]`（**会毁掉设备上现有日志**，一次就够，别每条用例都清）。\n\n## 四、写测试脚本 + 自检 HTTP 通道（**这一步最关键**）\n- **为什么必须在这步做完**：执行阶段（test）的工具表里**没有 device / adb**，只有读 / 写 / `run_command` / `image`。所有碰设备的动作都要靠测试脚本里走 HTTP 打 adb_tools 插件。**这个通道不通，后面一条用例都跑不了**，而 test 阶段已经没工具去修它了。\n- **HTTP 通道已经被顺手验过了**：平台初始化脚本末行会打 `HTTP=ok|fail`（它内部调了脚本目录里的 HTTP 客户端 `demo`），**`ok` 就直接记 `env.http = \"ok\"`，不用再跑一遍**。\n- 只有 `HTTP=fail` 才单独复核：`run_command` 按宿主跑脚本目录里的 `demo`（Windows `call \"<脚本目录>\\demo.bat\" devices`，mac/Linux `bash \"<脚本目录>/demo.sh\" devices`），看是真连不上还是脚本路径不对。\n  - 报 `login failed` / 连不上 8000 → 服务没起或密码不对。**在本阶段用 adb 的 args 透传兜底**把前置条件做完（push / 装包），然后在 conclusion 里写明「HTTP 通道不通，改用 adb 兜底，test 阶段将无法执行」，next 选 test 试探一轮；仍不通则下一轮直接 deliver 并在 report 里写清基础设施故障。\n- **再写脚本**：`list_dir` + `search_text` 看脚本目录（消息里写着 `脚本目录：...`）有没有能复用的现成脚本（`demo` 是零依赖 HTTP 客户端，`common_adb` 是 adb 直连封装；`.bat` / `.sh` 都算，按宿主用对的那个）。命中就复用，没有再新增。\n- 新增命名 `t_<用例号>_<动作>.py`（跨平台首选，`run_command` 跑 `python3`）或 `t_<用例号>_<动作>.bat`（仅 Windows），落脚本目录。`.bat` 必须纯 ASCII + CRLF（中文注释会被 cmd 从多字节中间切开当命令执行）；`.py` / `.sh` 用 UTF-8 + LF。\n- **脚本必须自己判完再退出**：一个脚本把「操作 + 取日志 + 判关键字」做完，末行打印 `VERDICT=PASS|FAIL 原因`（`echo` / `print` 都行），退出码 0 通过、非 0 失败。执行那一步只需要 `run_command` 跑一下、看这行和落盘日志，不用每轮让 AI 调十几个工具。\n- **按用例批量建脚本**：这一步尽量把**所有**用例的脚本都写出来（一条用例一个），别只写第一条就交棒 —— test 阶段一轮跑好几条就靠这个。\n- 脚本输出落 `.ai/test/logs/`，`logcat_start` / `logcat_search` 的原始日志落 `.ai/temp/logcat/current.log`（插件自动落盘，别自己 pull）。\n\n## 五、交棒\n- 清单建好（或读到了）→ next 选 test。\n- md 里一条可验收的用例都拆不出来（纯说明性文档）→ next 选 deliver，conclusion 开头写「无需改动：<原因>」，并在 report 里说明这篇文档不可测试。\n- conclusion 写：用例 md 路径、plan.json 路径、共拆出几条、当前 pending 的是哪几条、设备 serial 与包版本、备好了哪些环境（装包 / push / 清日志）、复用了 / 新建了哪些脚本。"
     },
     {
       "id": "test",
       "name": "执行验收",
-      "need": "work+verify",
-      "scope": "写文件只写进度文件 `.ai/test/plan.json` 和测试脚本目录下的 `t_*.bat`，写文档只在「写小结」，不改被测工程的代码",
+      "scope": "写文件只写进度文件 `.ai/test/plan.json` 和测试脚本目录下的 `t_*` 测试脚本，写文档只在「写小结」，不改被测工程的代码",
       "next": [
         "doc",
         "test",
@@ -60,18 +61,22 @@
         "write_file",
         "edit_file",
         "check_files",
-        "run_read",
         "run_command",
         "run_script",
         "todo",
-        "image"
+        "image",
+        "finish_stage",
+        "free",
+        "memory_save",
+        "memory_search",
+        "ffmpeg",
+        "figma"
       ],
-      "prompt": "执行下一条 pending 用例：**优先复用现成脚本，直接用 `run_command` / `run_script` 跑它、看输出**。本阶段没有 adb / gradle / svn / web 工具（工具表里根本没有，别想调）——碰设备靠脚本内部的 HTTP 调用（`POST /api/plugin/adb_tools/<fn>`），需要留复跑入口时才包一层 `t_<用例号>_<动作>.bat`。脚本的日志落到 `.ai/test/logs/`，**文件名里要带用例号**（`case_01.log`、`01-launch_speed.txt` 都认，后缀 `.txt` / `.log` 均可），末行必须打印 `VERDICT=PASS|FAIL|SKIP 原因`（python 直接 print，不必包 bat）；驱动器每轮结束按这些文件自动回写 plan.json 的状态，你只需补一句 `note`。只打了 `===== case NN end rc=` 却没打 VERDICT 的会按 fail 落账。一轮尽量多跑几条，跑不动就交棒。"
+      "prompt": "执行**下一条** `pending` 用例：**写脚本 → 跑脚本 → 看它的输出** → 回写 plan.json。一轮能跑几条就跑几条，跑不动就交棒。\n\n## 零、本阶段的工具边界（先认清，别撞墙）\n- 工具表里**只有**：读（`read_file` / `search_text` / `list_dir` / `find_files` / `diff_text`）、写（`write_file` / `edit_file` / `check_files`）、跑（`run_command`）、看截图（`image`）、`todo`。\n- **没有 `device`、没有 `adb`、没有 `gradle`、没有 `svn`、没有 `remote_*`、没有 `web_search` / `fetch_url`、也没有 `run_script`**。别调，调了就是参数错误、白烧一轮。\n- 碰设备的**唯一通道**：`run_command` 跑一个测试脚本（`.py` 跨平台首选，`.bat` 仅 Windows），脚本内部用 HTTP 打 `POST /api/plugin/adb_tools/run`（和工具表里的 adb / device 是同一份实现，只是换了个入口）。\n- 为什么这么设计：一台设备一轮要点十几下，逐次调工具又慢又碎、中断一次就得从头再来；写成脚本之后**它自己判完才退出**，AI 只看 exit code + 末行结论 + 落盘日志，一轮能过好几条用例。\n\n## 一、挑用例\n- `read_file .ai/test/plan.json`，取第一条 `status=pending` 的用例，把它改成 `doing` 再动手（防止中断后重复跑）。\n- **一次只跑一条**：同时点三处，出问题就说不清是哪一处引起的。这条真的不需要动设备（纯接口 / 纯文件）才例外。\n\n## 二、写脚本（HTTP 调 adb_tools）\n- **先找现成的**：`list_dir` + `search_text` 看消息里给的**脚本目录**（`test_script_dir`）有没有能复用的。`demo` 就是零依赖的 HTTP 客户端（纯 Python + 标准库），直接调它就行（Windows `call` / mac · Linux `bash`），不要再自己写一遍登录：\n  ```text\n  # 按宿主调脚本目录里那个客户端（Windows 是 demo.bat，mac/Linux 是 demo.sh），参数完全一样\n  demo devices\n  demo ui filter=V61 limit=20\n  demo tap x=84 y=102\n  demo swipe up from_x=783 from_y=390 span=0.53\n  demo logcat lines=200 level=E\n  demo shot\n  ```\n  环境变量 `FREEAI_HOME`（工程根）/ `FREEAI_PORT`（默认 8000）/ `FREEAI_PASS`（没设就读 `agent_config.json` 的 password）。\n- 新建脚本命名 `t_<用例号>_<动作>.py`（跨平台首选，`run_command` 跑 `python3`）或 `t_<用例号>_<动作>.bat`（仅 Windows），落脚本目录。`.bat` 必须**纯 ASCII + CRLF**（中文注释会被 cmd 从多字节中间切开当命令执行）；`.py` / `.sh` 用 UTF-8 + LF。\n- **脚本必须自己判完再退出**：操作 + 取证据 + 比对关键字都在脚本里做完，末行打印 `VERDICT=PASS|FAIL 原因`，退出码 0 表示通过、非 0 表示失败。别把「点了没点中」这种判断留到下一轮让 AI 猜。\n- **输出一律落盘**，别只在终端里刷一遍就没了：\n  ```text\n  demo ui filter=V61 > \"$LOG\" 2>&1                              # mac/Linux\n  call \"<脚本目录>\\demo.bat\" ui filter=V61 > \"%LOG%\" 2>&1       # Windows\n  ```\n  日志放 `.ai/test/logs/<用例号>-<动作>.txt`（每跑一次追加，带时间戳）。这些文件是 doc 那步写小结的原料，也是出问题时唯一能回查的东西。\n- 点界面：先 `demo ui filter=<界面上的真实文字>` 拿控件表，用表里的 `center=(x,y)` 再 `tap`。**别从截图上目测坐标** —— 1080 宽上看偏一点就是几十像素，「点不进去」多半就是这么来的。目标不在当前这屏就先 `swipe` 再找。\n- **需要等状态稳定 / 连续采样**：**不要**在脚本里拼 `for` / `while` 死循环等（没有间隔、超时会被杀）。用插件自带的流：`demo logcat_start`（可选 `package=` / `tag=`）→ 操作 → `demo logcat_stop`，原始日志**自动落盘**到 `<工作区>/.ai/temp/logcat/current.log`，之后用 `read_file` 配 `offset` 读尾部、用 `search_text` 搜关键字。本模式喊不到人，全靠这个。\n\n## 三、验收（优先级写死：logcat > ui > 截图）\n- **1. logcat**：关键字在落盘日志里出现没出现、哪个 tag、什么时刻。脚本里自己判关键字（Windows `findstr`，mac/Linux `grep`），AI 只读 `VERDICT` 行和对应的日志片段。**这是唯一算数的功能验收**。\n- **2. ui**：日志里一个字都没有时才退到这一级 —— 控件在不在、文案变没变（`demo ui`）。\n- **3. 截图**：只反映渲染（花屏 / 位置 / 颜色）。`demo shot` 拿路径后用 `image` 看。**截图通过 ≠ 逻辑通过**（回调没触发、参数传错，画面上往往一模一样），所以它在最后一级。\n- 三级都没证据 → 结论写「无法验收：<为什么>」，status 记 `fail`，**不要**记成 done。\n- 脚本报「HTTP 连不上」/ `login failed`：先 `demo devices` 单独试一次。8000 服务没在跑就是基础设施问题 —— 把所有 pending 记 `skip`（note 写「HTTP 通道不通」），next 选 deliver，**别在一条用例上反复重试**。\n\n## 四、回写 plan.json + 保留现场\n- **状态回写由驱动器兜底**：每轮结束它扫 `.ai/test/logs/*.txt` 里的 `VERDICT=` 行，自动把 plan.json 对应那条改成 done / fail / skip，并把日志路径填进 `logs`。你只需要 ① 保证脚本的 `VERDICT=` 打对了、日志落盘到 `.ai/test/logs/<用例号>-*.txt`（文件名必须以两位数用例号开头）；② 补一句 `note`（时刻 + tag + 原文，或失败原因）—— 这行驱动器不写，留着它下轮只能看到干巴巴的状态。\n- 测试脚本（`t_*`）和 `.ai/test/logs/*.txt` **都要留着**，不要跑完删 —— 最后一轮汇总要靠它们复述「到底怎么验的」。\n- 发现是**产品缺陷**：照实记 `fail`，把日志原文和复现步骤写进 note，不要顺手去改被测工程 —— 这个模式只验收、不改人家代码。\n\n## 五、交棒\n- 这条要写小结 → next 选 doc（写完小结 doc 会自己回到 test 接着跑）。\n- 这条不需要单独小结（skip / 纯重复）→ next 选 test 接着跑下一条；已经跑完全部 → next 选 deliver。\n- conclusion 写：跑了用例几（标题）、**新建/改了哪个脚本**、**脚本的原始输出关键几行**（含 `VERDICT=` 那行）、验收证据原文、日志落盘路径、status 改成了什么、还有几条 pending、下一个要跑的用例号。"
     },
     {
       "id": "doc",
       "name": "写小结",
-      "need": "work",
       "scope": "写文件只写 `测试结果/cases/` 下的小结，不改被测工程的代码",
       "next": [
         "test",
@@ -85,17 +90,20 @@
         "diff_text",
         "write_file",
         "edit_file",
-        "run_read",
+        "run_command",
         "check_files",
         "image",
-        "todo"
+        "todo",
+        "finish_stage",
+        "free",
+        "memory_save",
+        "memory_search"
       ],
-      "prompt": "给刚跑完的一条用例写小结（`测试结果/cases/NN-*.md`），并把 plan.json 的 summary 指过去。只写 md，不执行测试、不改业务代码。失败用例的原始日志驱动器已经归档到 `测试日志/<用例集>/<YYYYMMDD>/`，写证据时引用那个路径。"
+      "prompt": "给**刚跑完的那条用例**写一篇小结，只写 md，不跑测试、不改业务代码。\n- 落盘 `测试结果/cases/<用例号>-<标题切片>.md`（如 `测试结果/cases/03-切页音乐不停.md`），标题不要带空格和标点。\n- 固定四段，短句为主：\n  - **用例**：原文抄一遍（前置条件 / 步骤 / 期望）；\n  - **怎么跑的**：用了哪个脚本 / 点了哪几个坐标 / 关键命令原文；\n  - **结果**：通过还是失败，**证据原文**（logcat 的 tag + 时刻 + 那几行，或 ui 控件表差异、截图结论）；\n  - **判断**：通过就一句话说明“凭什么算通过”；失败就写清是产品缺陷还是用例本身写错了，别含糊。\n- 写完把 `plan.json` 里这条的 `summary` 改成这篇的相对路径 —— 汇总那步靠它找齐所有小结。\n- **失败用例的日志已由驱动器归档**：`测试日志/<用例集>/<YYYYMMDD>/`（如 `测试日志/KC1J0101-V80/20261105/`），里面对应的 `<用例号>-*.txt` 就是原始日志。写「证据原文」时引用这个路径，不要只写 `.ai/test/logs/...`（那是工作副本，会被下一轮覆盖）。\n- 只写这一条，不要顺手把别的用例也写了；一轮可以写整批，但一轮要交棒，别 next 选 doc 兜圈。\n- conclusion 写：新建了哪篇（路径）、plan.json 改了哪条、还有几条 pending。"
     },
     {
       "id": "deliver",
       "name": "汇总交付",
-      "need": "work",
       "next": [],
       "tools": [
         "list_dir",
@@ -105,11 +113,12 @@
         "diff_text",
         "write_file",
         "edit_file",
-        "run_read",
+        "run_command",
         "check_files",
-        "todo"
+        "todo",
+        "finish_stage"
       ],
-      "prompt": "全部用例走完了：把 `测试结果/cases/` 下的各条小结汇总成 `测试结果/<用例集>_<年>_<月日>_<时分>测试结果.md`（例 `测试结果/KC1J0101-V80_2026_1105_1740测试结果.md`，时分取当前时间 —— 同一天多轮各存一份；同一分钟内重跑才同名、那时才**追加** `## R2` 段，不要覆盖前几轮）交给用户，不要再碰设备。失败清单里的日志证据指向归档目录 `测试日志/<用例集>/<YYYYMMDD>/` 下的 `<用例号>-*.txt`。"
+      "prompt": "全部用例走完了：把各条小结汇总成**一份给用户读的报告**，落 `测试结果/<用例集>_<年>_<月日>_<时分>测试结果.md`（例 `测试结果/KC1J0101-V80_2026_1105_1740测试结果.md`；用例集名取 plan.json 的 `md` 去掉扩展名，时分取当前时间 —— 同一天多轮各存一份）。不碰设备、不再跑用例、不改被测工程（本模式没有 ask_user —— 有疑问写进报告的「没验到的部分」）。\n- **同一分钟内重跑才会同名，那时才追加，不覆盖**：新起一段 `## R2`（轮次号取 plan.json 的 `round`，或已有最大序号 +1），把这一轮的结论表接在下面 —— 用户要的是「一轮轮往上加」；隔了分钟就是新文件，各存一轮，不要往上一轮的报告里续。\n- 先 `read_file .ai/test/plan.json` 拿全量状态（`logs` 字段里就是驱动器回写的日志路径），再逐篇读 `测试结果/cases/*.md`（缺哪篇就在报告里标出来，不要编）。\n- 报告结构：\n  1. **一句话结论**：跑了几条、通过几条、失败几条、跳过几条，整体过没过；\n  2. **结果表**：用例号 / 标题 / 结果 / 证据位置（一行一条，最多三列信息）；\n  3. **失败清单**：每条写清现象、复现步骤、关键日志原文 —— 用户会拿这段去报缺陷；每条的日志证据**指向归档目录** `测试日志/<用例集>/<YYYYMMDD>/` 下对应的 `<用例号>-*.txt`（驱动器已自动拷好，直接引用，不要重抄一遍）；\n  4. **没验到的部分**：跳过 / 无法验收的用例和原因（缺设备、缺环境、用例不可测）；\n  5. **建议下一步**（可选，短）：哪条最该先修。\n- 报告只写结论和证据，**不要复述各篇小结的全文** —— 那是附件。\n- **memory 参数必填**：填一句「以后还用得上」的经验（≤20 字，命令用法 / 环境坑 / 固定事实），框架在交棒时自动落进 AI 记忆；这次没有可记的就传空串（空串不写）。顺手给 `memory_weight`（泛用性 0-100：跨工程通用 70-90、单工程常用 50-70、一次性 20-40），不填按 60 —— 全填同一个分数等于没排序。\n- 然后调用 finish_stage，conclusion 写这份报告的核心结论（数字 + 失败清单 + 报告路径），next 留空。"
     }
   ]
 }

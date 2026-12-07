@@ -12,6 +12,7 @@
 """
 
 from __future__ import annotations
+import platform_compat as _plat
 
 import glob
 import os
@@ -43,7 +44,7 @@ def _rm(path: str) -> None:
 
 
 def _flags() -> int:
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return _plat.no_window()
 
 
 def grab(adb: str, pre: list, out_path: str, timeout: float = GRAB_TIMEOUT) -> str:

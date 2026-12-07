@@ -41,6 +41,12 @@ let GIT_LAST = 0;           // 上次刷新的时间戳（节流）
 let GIT_ERR = "";           // 上次刷新失败的错误原文（空 = 上次成功）
 let GIT_AGAIN = false;      // busy 期间又被要求刷一次，结束后来补
 let GIT_SNAP = {};          // 后端这次给的是哪份快照（{at,age_ms,stale}）
+//: 每个工作区各存一份显示状态（切走时收进来、切回来时换出去）。
+//: 切工作区在界面上该是「换一屏内容」，不该是「重新扫一遍盘」：AOSP 一次全量
+//: status 20~30 秒，来回切就是白等。只在 WS handler 里换入换出，上面那些全局
+//: 变量不改成分桶 Map —— 那样得动几十处读写点。
+const GIT_BY_WS = new Map();  // ws → {tree, repos, counts, roots, remote, snap, sel, open}
+let GIT_WS_SHOWN = "";        // 现在画在屏幕上的是哪个工作区的数据
 //: 后端给了旧快照之后补拉真结果的那次定时。照 `svn.js` 的
 //: `scheduleSvnStalePickup` 的做法，但**不做多轮重试** —— git 的 status
 //: 比 svn 贵一个数量级（远程 AOSP 一次 20-30s），补拉两三次等于白占
@@ -870,30 +876,59 @@ function initGitView() {
     if (b) b.style.opacity = "0.5";
   }
 
-  // 切工作区：折叠 / 勾选都是上一个工作区的绝对路径，必须清掉
-  WS_HANDLERS.git = () => {
-    GIT_OPEN.clear();
-    GIT_SEL.clear();
-    GIT_TREE = [];
-    GIT_REPOS = [];
-    GIT_ROOTS = [];
+  // 换入换出：把上一个工作区画着的东西整份收进 GIT_BY_WS，再换出新工作区那份。
+  function gitSwapWs() {
+    const next = String((typeof S !== "undefined" && S && S.workspace) || "");
+    if (GIT_WS_SHOWN && GIT_WS_SHOWN !== next) {
+      GIT_BY_WS.set(GIT_WS_SHOWN, {
+        tree: GIT_TREE, repos: GIT_REPOS, counts: GIT_COUNTS, roots: GIT_ROOTS,
+        remote: GIT_REMOTE, snap: GIT_SNAP,
+        sel: new Set(GIT_SEL), open: new Set(GIT_OPEN),
+      });
+      // 只留最近 6 个：每份是一整棵改动树，全留着内存会一直涨
+      while (GIT_BY_WS.size > 6) GIT_BY_WS.delete(GIT_BY_WS.keys().next().value);
+    }
+    const c = GIT_BY_WS.get(next);
+    GIT_TREE = c ? (c.tree || []) : [];
+    GIT_REPOS = c ? (c.repos || []) : [];
+    GIT_COUNTS = c ? (c.counts || {}) : {};
+    GIT_ROOTS = c ? (c.roots || []) : [];
+    GIT_REMOTE = !!(c && c.remote);
+    GIT_SNAP = c ? (c.snap || {}) : {};
     GIT_ERR = "";
-    GIT_SNAP = {};
+    GIT_SEL.clear();
+    if (c && c.sel) for (const p of c.sel) GIT_SEL.add(p);
+    GIT_OPEN.clear();
+    if (c && c.open) for (const p of c.open) GIT_OPEN.add(p);
+    GIT_WS_SHOWN = next;
+  }
+
+  // 切工作区：折叠 / 勾选存的是绝对路径，跨工作区留着就是埋雷；树和快照
+  // 按工作区各留一份（见 gitSwapWs），切回来先画缓存、后台再补。
+  WS_HANDLERS.git = () => {
+    gitSwapWs();
     GIT_EPOCH += 1;
     if (GIT_STALE.timer) { clearTimeout(GIT_STALE.timer); GIT_STALE.timer = null; }
     GIT_STALE.pickupAt = 0;
-    const list = el("gitList");
-    if (list) {
-      list.innerHTML = "";
-      list.appendChild(emptyBox("切换工作区，正在重新扫描…"));
+    if (GIT_TREE.length || GIT_REPOS.length) {
+      // 切走过的工作区、树还在手上：立刻画出来，refreshGit 的结果一两秒后覆盖。
+      renderGitTree();
+      const sum = el("gitSummary");
+      if (sum) sum.textContent = (GIT_REPOS.length + " 个仓库") + gitSnapTail(GIT_SNAP);
+    } else {
+      const list = el("gitList");
+      if (list) {
+        list.innerHTML = "";
+        list.appendChild(emptyBox("切换工作区，正在重新扫描…"));
+      }
+      const sum = el("gitSummary");
+      if (sum) sum.textContent = "扫描中…";
     }
-    const sum = el("gitSummary");
-    if (sum) sum.textContent = "扫描中…";
-    // 先让后端在新工作区里开跑（它立即返回），再正常刷新 ——
-    // 大工作区里这一下能把"扫描中"的时间压掉一半以上。
+    // 先让后端在新工作区里开跑（立即返回），再正常刷新。
     gitWarm();
-    // fresh：换了工作区，上一份快照属于别的工作区，不能拿来用
-    refreshGit(true, true);
+    // force 跳节流；**不 fresh** —— 后端快照 key 里带 ai_dir，不会拿到别的工作区的
+    // 结果，而 fresh 会强制同步重算（AOSP 20~30 秒），正好抵消掉"切过去秒开"。
+    refreshGit(true, false);
   };
 }
 

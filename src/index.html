@@ -177,7 +177,7 @@
             <button class="tbtn mini" id="svnMaintain" title="维护：cleanup / 扫描与清理未纳入版本 / 撤销全部改动">维护…</button>
             <!-- 「自动」只管后台触发；打开视图那一次是必定刷的（见 svn.js 的
                  refreshSvnOnShow），所以关掉它也不影响点进来看到最新改动。 -->
-            <button class="tbtn mini" id="svnAuto" title="自动刷新：保存文件 / 窗口回到前台时重扫（打开本视图时总会刷一次）">自动</button>
+            <button class="tbtn mini" id="svnAuto" title="自动刷新：保存文件 / 窗口回到前台 / 每 30 秒兜底重扫（打开本视图时总会刷一次）">自动</button>
             <button class="tbtn mini" id="svnOpts" title="显示选项：是否显示未纳入版本 / 已忽略，自定义排除目录">⚙</button>
             <button class="tbtn mini" id="svnRefresh" title="刷新">↻</button>
           </div>
@@ -293,6 +293,7 @@
              没得后退时是禁用的 —— 那个灰状态本身就是"这里能不能退"的提示。 -->
         <button class="tbtn mini" id="edBack" title="后退（Alt+←）" disabled>←</button>
         <button class="tbtn mini" id="edForward" title="前进（Alt+→）" disabled>→</button>
+        <button class="tbtn mini" id="edReload" title="重新加载：从磁盘重读当前文件">↻</button>
         <span class="spacer"></span>
         <!-- 底栏信息：编码 / 换行风格，点一下就能切（保存时按它写回） -->
         <span class="ed-info" id="edInfo"></span>
@@ -327,6 +328,7 @@
               <span class="ef-count" id="efCount">0/0</span>
               <button class="ef-btn" id="efPrev" title="上一个（Shift+Enter）">↑</button>
               <button class="ef-btn" id="efNext" title="下一个（Enter）">↓</button>
+              <button class="ef-btn" id="efToggleReplace" title="展开/收起替换（Ctrl+H）">▾</button>
               <button class="ef-btn" id="efClose" title="关闭（Esc）">×</button>
             </div>
             <div class="ef-row hidden" id="efReplRow">
@@ -422,6 +424,14 @@
         <button id="chatToggle" title="折叠 / 展开">›</button>
       </div>
       <div class="panel-body">
+        <!-- 固定待办带：所有会话里「正在等我」的选择题 / 人工作业都画在这里。
+             换标签、刷新、切工作区都还在，不再跟着某一轮的流跑（换会话看不见、
+             刷新靠补画、任务台串台全治好了）。
+             **它是浮层、不占位**：默认折成一行「待办 N 件 ▸」，点标题才展开成
+             38vh 的浮层盖在会话区上 —— 以前占文档流，把标签栏和消息区整个往下顶。
+             top 由 26-pending.js 的 pdDockTop() 按平台算（主界面要让过标签栏）。
+             内容由 26-pending.js 轮询 /api/pending 画，这里只是个空容器。 -->
+        <div class="pend-dock hidden" id="pendDock"></div>
         <!-- 多标签页：每个会话一个标签，各自有独立的消息区和输入框 -->
         <div class="sess-tabs" id="sessTabs"></div>
         <div class="sess-panels" id="sessPanels"></div>
@@ -570,6 +580,7 @@
 <script src="/html/js/10-login.js"></script>
 <script src="/html/js/20-workspace.js"></script>
 <script src="/html/js/25-tabs.js"></script>
+<script src="/html/js/26-pending.js"></script>
 <script src="/html/js/30-chat.js"></script>
 <script src="/html/js/35-task.js"></script>
 <script src="/html/js/37-detached.js"></script>
