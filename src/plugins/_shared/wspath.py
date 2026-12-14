@@ -16,6 +16,10 @@ from __future__ import annotations
 import os
 
 try:
+    import path_fix              # 路径归一：和内置文件工具同一套判据
+except Exception:                # noqa: BLE001  单独跑测试脚本时可能不在 sys.path
+    path_fix = None
+try:
     import ssh_workspace as _ssh
 except Exception:                    # noqa: BLE001  单独跑测试脚本时可能不在 sys.path
     _ssh = None
@@ -70,28 +74,71 @@ def _abs_on_remote(ws: str, p: str):
         return None
 
 
+def _is_abs(p: str) -> bool:
+    """绝对路径。判据走 `path_fix.is_abs`：Python 3.14 起 Windows 上
+    `os.path.isabs("/home/x")` 返回 False，可那个写法在 cmd 里就是从当前
+    盘符根往下找，当成相对路径拼 base 会拼出个谁都不认识的东西。"""
+    if path_fix is not None:
+        return path_fix.is_abs(p)
+    return os.path.isabs(p) or p.startswith("/")
+
+
+def _pf_side_is_local(p: str, base: str) -> bool:
+    """`p` 该走**本机**还是远端：拿 base 对应的远端配置问 `path_fix`
+    （判据和内置文件工具同一份，含"本机确实有这个文件"的交叉验证）。
+
+    问不出来（path_fix 没装、base 解析不了）一律当远端 —— 那正是改动前的
+    行为，宁可照旧也不要把远端文件静默读成本机那份。
+    """
+    if path_fix is None or _ssh is None:
+        return False
+    try:
+        cfg = _ssh.target(base)
+    except Exception:                # noqa: BLE001
+        cfg = None
+    if not cfg:
+        return False
+    return path_fix.side_of(p, {"remote": cfg}) == path_fix.LOCAL
+
+
 def abs_path(raw, args=None, ctx=None) -> str:
     """入参路径 → 绝对路径（远程工作区则仍是 `ssh://` 标识）。
 
     · 空串原样返回（调用方自己给默认值）
-    · 绝对路径原样返回（`~` 展开，`ssh://` 一个字符都不动）
+    · `ssh://` 标识：工作区是**本机**时迁到它的镜像目录
+      （`<应用根>/history/<工作区名>`），否则一个字符都不动
+    · 绝对路径原样返回（`~` 展开）
     · 相对路径拼 `base_of()`；**拿不到工作区才**回落到进程目录
+
+    「这是本机还是远端的路径」统一交给 `path_fix`（和内置文件工具同一套判据）：
+    远端没有、本机却有同名的，就走本机；反过来本机模式的远端路径落到镜像目录。
     """
     p = str(raw or "").strip()
     if not p:
         return ""
+    base = base_of(args, ctx)
     if is_remote(p):
+        # 本机会话里拿到别的会话的 `ssh://` 标识：落到它的镜像目录，别去
+        # abspath 一个名字里带冒号的怪路径（那必然 isdir 为假）
+        if base and not is_remote(base) and path_fix is not None:
+            hit = path_fix.to_local_path(p)
+            if hit:
+                return hit
         return p
 
     p = os.path.expanduser(p)
-    base = base_of(args, ctx)
     if not base:
         return os.path.abspath(p)
     if is_remote(base):
         hit = _abs_on_remote(base, p)
         if hit:
             return hit
-        return p if os.path.isabs(p) else _join_remote(base, p)
-    if os.path.isabs(p):
-        return os.path.abspath(p)
+        if _pf_side_is_local(p, base):
+            return os.path.abspath(p)
+        return p if _is_abs(p) else _join_remote(base, p)
+    if _is_abs(p):
+        if os.path.exists(p):
+            return os.path.abspath(p)
+        mapped = path_fix.remote_to_local(p) if path_fix is not None else ""
+        return mapped or os.path.abspath(p)
     return os.path.abspath(os.path.join(base, p))

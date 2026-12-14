@@ -33,6 +33,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -61,6 +62,8 @@ except Exception:
 # 于是历史对话"凭空消失"（其实是换了地方）。
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(CODE_DIR)
+
+import wshome  # noqa: E402  工作区数据根：<应用根>/history/<工作区名>
 
 # 把 Python 的字节码缓存也挪进 .ai —— 用户删掉 .ai 就等于清理干净
 sys.pycache_prefix = os.path.join(ROOT_DIR, ".ai", "__pycache__")
@@ -139,7 +142,9 @@ DEFAULTS = {
     # 思考强度（透传给上游的 `reasoning_effort`）。**它同时决定界面上有没有
     # 「思考过程」**：同一网关下，不带这个参数时 `reasoning_content` 每片都是
     # 空字符串 —— 字段在、值空，前端那块就永远不出现，看着像"思考过程又没了"。
-    # 实测 deepseek-v4.1-flash：不带=0 字，high=129 字（带 tools 1292 字）。
+    # 实测 deepseek-v4.1-flash：不带=0 字，high=129 字（带 tools 1292 字），
+    # max=282 字（同一句提问，约 high 的两倍）。
+    # 默认 high —— max 更长也更慢，要更长思考就在任务台下拉里自己选。
     # 不想付思考的 token / 延迟就填 ""（或 off），网关不认这个名字时
     # agent_llm 会自动去掉再重试，不会因此整轮失败。
     "reasoning_effort": "high",
@@ -929,7 +934,7 @@ def _shell_pump_pty(job_id, master, pid) -> None:
     照原样交给前端，判哨兵 / 判空只用去掉 `\\r` 的副本 `probe`**。
 
     复位仍然靠哨兵，不照抄远程那条「认提示符」：本机 zsh 的 PS1 是
-    `dev@localhost web %`（只有目录名、结尾 `%`），`_shell_track_cwd`
+    `user@MacBook web %`（只有目录名、结尾 `%`），`_shell_track_cwd`
     认不出来，照抄的结果是 busy 恒为 True、界面上永远「运行中」。
     """
     # buffering=0：readline 照样可用，但不攒第二层缓冲 —— PTY 的输出是
@@ -1711,6 +1716,30 @@ def _remote_fs_ws(cfg, remote_path) -> str:
                                cfg.get("user"), remote_path)
 
 
+def _all_remote_ws_roots(ident) -> list:
+    """指定远程机器上**所有已登记**的工作区根路径，用于删除保护。
+
+    为什么读登记表而不是 `current_workspace()`：后者是会话级状态，跑批处理 /
+    自动化脚本时它指向的根本不是要删的那个工作区，于是"保护工作区根"这句
+    话彻底落空。删除是不可逆的，判据必须来自磁盘上的登记表，不能来自内存状态。
+    """
+    want = tuple(ident)
+    roots = []
+    for ws in ssh_workspace.list_workspaces():
+        # ★ list_workspaces() 返回的是 dict（{ws, host, port, user, root, ...}），
+        #   不是字符串。早先这里对 dict 调 parse() 会抛异常，被下面的 except
+        #   静默吞掉 → roots 恒为空 → "保护工作区根"整段形同虚设。
+        #   这种"保护代码自己抛异常再自己吞掉"是最坏的写法：它看起来在工作。
+        if not isinstance(ws, dict):
+            continue
+        if (ws.get("host"), ws.get("port"), ws.get("user")) != want:
+            continue
+        r = ws.get("root")
+        if r:
+            roots.append(str(r))
+    return roots
+
+
 # ---------------------------------------------------------------------------
 # 远程工作区的终端（文件树里右键「在此打开终端」）
 #
@@ -1730,13 +1759,36 @@ _TERM_CD_BREAK_RE = re.compile(r"[;&|<>`\n]|\$\(")
 def _remote_term_ctx(ws_id, cwd) -> dict | None:
     """终端该在远端跑时返回上下文，否则 None。
 
-    `cwd` 优先：文件树右键「在此打开终端」带的是 `ssh://…/某个子目录`。
-    cwd 是本地路径时才退回工作区标识（远程工作区里新开终端就是这种情况）。
+    `cwd` 优先：文件树右键「在此打开终端」带的是 `ssh://…/某个子目录`；
+    本机脚本 ▶ 运行时带的是本机绝对路径 —— **这种情况必须留在本机**，
+    哪怕会话的活动工作区是 ssh:// 的。
+
+    以前 `cwd` 只判「是不是 ssh://」，判不出就退回工作区标识，于是
+    「远程工作区会话里 ▶ 跑一个本机脚本」被当成远程：命令后半截的
+    `/Users/…/x.py` 交给 Windows 的 cmd，被当成「当前盘符下的相对路径」，
+    变成 `D:\\Users\\…`，报的错与脚本内容毫无关系（实测）。判断依据是
+    **脚本自己在哪里**，不是会话在哪个工作区：
+
+      · cwd 是 ssh://            → 远端
+      · cwd 是本机存在的绝对路径  → 本机（脚本在本地就用本地环境）
+      · cwd 空 / 其他形态         → 沿用工作区标识（远程会话里新开终端）
+
+    为什么要求「存在」：服务器裸路径（`/D:/…`、`/work/…`）在本机同样
+    `os.path.isabs` 成立，只靠形态分不开两台机器。本机存在这个目录 → 是本机
+    目录；不存在 → 不可能是本机要的目录，按会话所在机器走。`_remote_cd` 回给
+    前端的目录本来就已经转成 `ssh://` 标识（`_remote_fs_ws`），所以正常流程里
+    远程 cwd 走的是第一分支，不依赖这道闸门。
     """
     cand = str(cwd or "").strip()
     ws = str(ws_id or "").strip()
-    base = cand if ssh_workspace.is_remote(cand) \
-        else (ws if ssh_workspace.is_remote(ws) else "")
+    if cand and ssh_workspace.is_remote(cand):
+        base = cand
+    elif cand and os.path.isabs(cand) and os.path.exists(cand):
+        # 本机存在这个目录：cwd 已经明确了「在哪台机器上」，不再看会话的 ws。
+        return None
+    else:
+        # 空、相对路径、或本机不存在的绝对路径（服务器裸形态）：按会话所在机器走。
+        base = ws if ssh_workspace.is_remote(ws) else ""
     if not base:
         return None
     info = ssh_workspace.parse(base) or {}
@@ -2265,6 +2317,40 @@ def _flow_nudge(stage, delivered=False, reject="") -> str:
             % (head, tail))
 
 
+# ai: 问答条（kind="ask_done"）里问题和回答各留多长（字符）。卡片标题可能带一串
+# 候选，而这条每轮都要重发，留摘要够模型认出「这件事问过、答案是这个」就够。
+ASK_NOTE_Q_MAX = 200
+ASK_NOTE_A_MAX = 160
+
+
+def _note_ask(sess, kind: str, question, picked) -> None:
+    """把「问了什么、用户怎么答的」落成一条隐藏历史（kind="ask_done"）。
+
+    卡片本身从不进历史（_ask_wait 只推 SSE + 待办带），回答也只是那一轮的工具
+    返回：换一轮模型就完全不知道自己问过，精简档里它会照着同样的选项再问一遍。
+    所以答完在这儿补一条，只给模型看（ui=False）—— 界面上那张卡用户已经点过。
+
+    危险命令确认（kind="confirm"）不记：那是那一轮的机械回执，记下来等于每轮
+    重发一串命令，反倒把精简档的上下文撑回去。
+    """
+    if kind not in ("", "todo"):
+        return
+    q = " ".join(str(question or "").split())
+    a = "；".join(str(x).strip() for x in (picked or []) if str(x).strip())
+    if not q or not a:
+        return
+    if len(q) > ASK_NOTE_Q_MAX:
+        q = q[:ASK_NOTE_Q_MAX] + "…"
+    if len(a) > ASK_NOTE_A_MAX:
+        a = a[:ASK_NOTE_A_MAX] + "…"
+    head = "〔问过用户·清单〕" if kind == "todo" else "〔问过用户〕"
+    try:
+        sess.append("assistant", "%s%s\n答：%s" % (head, q, a),
+                    kind="ask_done", ui=False)
+    except Exception as e:         # noqa: BLE001
+        print("[ask] 记录问答失败 %s: %r" % (getattr(sess, "id", "?"), e))
+
+
 def _flow_note(text, limit=800):
     """模型忘了交棒时的结论占位：取这一步正文的尾部。
 
@@ -2292,6 +2378,15 @@ def _flow_default_next(stage, ctx) -> str:
     nxt_list = [str(x) for x in ((stage or {}).get("next") or ())]
     first = nxt_list[0] if nxt_list else ""
     sid = str((stage or {}).get("id") or "")
+    # ★ 用户在清单卡上把干法定死时（「仅回复 / 只改文档」，agent_actions 的
+    # `_plan_intent` 把它写进 `stage["intent"]`），这条兜底路也得认。
+    # 兜底和 finish_stage 是两条独立通路：模型忘交棒、或交棒被别的闸门拒掉后
+    # 放弃时都会走到这里，而 scan 的 next[0] 就是 apply —— 只改 finish_stage
+    # 那一处，「仅回复」照样会进 apply（用户报的就是这个现象）。
+    _intent = str(((ctx or {}).get("stage") or {}).get("intent") or "")
+    if _intent and _intent in nxt_list:
+        print("[flow] 阶段 %s 没交棒，按用户意图走 %s" % (sid, _intent))
+        return _intent
     # 清单全做完 / 没有清单：跳过「自己」，取后面第一个 —— 忘交棒不等于没干完，
     # 干完了就该往下走，不能因为 apply 排在 next 首位就白转一圈。
     after = [x for x in nxt_list if x != sid]
@@ -2513,12 +2608,7 @@ def _chat_live_reasoning(key, text) -> None:
         j = _CHAT_LIVE.get(key)
         if j is None:
             return
-        cur = str(j.get("reasoning") or "") + str(text)
-        # 和 agent_llm._REASONING_KEEP 同一个口径：只留尾部
-        if len(cur) > 12000:
-            # 掐头之后前面那段整体前移，前端手里的偏移量作废（见 rx）
-            j["rx"] = int(j.get("rx") or 0) + 1
-        j["reasoning"] = cur[-12000:]
+        j["reasoning"] = str(j.get("reasoning") or "") + str(text)
         j["seq"] += 1
 
 
@@ -2950,6 +3040,11 @@ def read_global_ui() -> dict:
     # 界面记忆开关（⚙ 设置里的「记忆界面布局」）。老版本的 ui.json 里没有这个
     # 键，缺省按**开**——已经在用的人不该因为升级一次就丢掉自己的布局。
     data.setdefault("remember_ui", True)
+    # 上下文档位（auto / user / none / lite / notes）也是**全局**偏好，跟模型选择同一套：
+    # 换工作区、新建会话都沿用同一个值。老 ui.json 没这个键 → auto（和它做成
+    # 全局之前那套的默认一致）；手改坏了同样落回 auto。
+    _cm = str(data.get("compact_mode") or "")
+    data["compact_mode"] = _cm if _cm in agent_llm.COMPACT_MODES else "auto"
     return data
 
 
@@ -3014,7 +3109,8 @@ def set_workspace(path: str, roots: list) -> dict:
         # `_resolver` 对「请求的 ws 就是活动根」走快路径，info 是从这里取的，
         # 缺了 remote 就会把 ssh:// 工作区当本地路径 —— 记忆初始化、工具调用
         # 全部退回本地磁盘，一律「路径不存在」。本地工作区时 remote 为 None、
-        # local_dir 为空串（顺手把上一棵远程根的值清掉，别残留）。
+        # local_dir 是那棵树的数据目录（`<应用根>/history/<工作区名>`，本地远程
+        # 都填）—— 上一棵根的值必须一起换掉，别残留。
         WORKSPACE["remote"] = info.get("remote") or None
         WORKSPACE["local_dir"] = info.get("local_dir") or ""
         WORKSPACE["trees"] = trees
@@ -3056,7 +3152,7 @@ def workspace_info(ws: str, roots=None) -> dict:
 
 
 def _remote_info(ws: str) -> dict:
-    """远程工作区（ssh://）：会话/记忆全落在**本地** `.ai/remote/<hash>`。
+    """远程工作区（ssh://）：会话/记忆全落在**本地** `history/<工作区名>/`。
 
     远程只负责跑命令和读写文件 —— 它可能是只读的编译容器，把 sessions.json
     散过去既难维护，换个容器也会全丢。
@@ -3074,8 +3170,8 @@ def _remote_info(ws: str) -> dict:
         # 会读这两个字段，缺了就是 KeyError
         "created_dir": "",
         "created_file": "",
-        # 本机笔记目录（`<应用根>/remote/<工程>`）：会进 system prompt，
-        # AI 想在本机存 md 时用它 —— 带盘符的路径工具会按本机处理。
+        # 工作区数据目录（`<应用根>/history/<工程>`）：会进 system prompt，
+        # AI 写 md / 笔记时用它 —— 带盘符的路径工具会按本机处理。
         "local_dir": ssh_workspace.local_dir_for(ws),
         # 工具层靠它判断"这轮在远程干活"（见 agent_actions 里的 _remote_*）
         "remote": {
@@ -3146,7 +3242,8 @@ TRACE_ITEMS = (
      "每轮对话的完整历史；界面删除只是挪进下面的 old/", False),
     ("old", "已删除会话", os.path.join("sessions", "old"),
      "界面上删掉的会话都在这儿；想找回就复制回上一层", True),
-    ("history", "压缩归档", "history", "上下文被压缩时，被摘要掉的原文另存成 md", True),
+    ("history", "压缩归档", os.path.join("archive", "compact"),
+     "上下文被压缩时被摘要掉的原文；碎片不是会话记录，记录看上面的会话文件", True),
     ("edits", "改动记录", "edits", "每轮改过哪些文件，按会话 id 分目录", True),
     ("tasks", "任务历史", os.path.join("tasks", "history.json"), "任务台跑过的任务", True),
     ("agent", "命令审计", "agent.log", "执行过的命令与结果摘要", True),
@@ -3189,7 +3286,7 @@ def ai_traces(info: dict) -> dict:
     """把工作区 `.ai` 下的留痕整理成界面能直接画的一张表。
 
     为什么要有这个接口：会话删了就是**真删**（`os.remove`，不进回收站），
-    但压缩归档（`.ai/history`）、改动记录（`.ai/edits`）、命令审计还在盘上。
+    但压缩归档（`archive/compact`）、改动记录（`edits`）、命令审计还在盘上。
     这些路径不写出来，用户根本不知道去哪找 —— 所以这里连 `path` 一起给，
     前端点一下就能在资源管理器里定位。**界面上不提供删除入口**：要删就自己
     去文件夹删，免得手滑把历史清空。
@@ -4991,7 +5088,7 @@ class Handler(BaseHTTPRequestHandler):
                 "reasoning_effort": self.cfg.get("reasoning_effort") or "",
                 "context_tokens": self.cfg.get("context_tokens"),
                 # 输出上限：max_tokens 是全局兜底，model_output 是按模型的表。
-                # 两个都回传，配置页才有东西可回显（留空 = 用内置 8192）。
+                # 两个都回传，配置页才有东西可回显（留空 = 用内置 DEFAULT_MAX_OUTPUT）。
                 "max_tokens": self.cfg.get("max_tokens"),
                 "model_output": self.cfg.get("model_output") or {},
                 "fs_roots": self.cfg.get("fs_roots"),
@@ -5000,6 +5097,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 各工作区的 save.json，等于每次都从干净的初始布局开始。
                 # 缺键按 true，见 read_global_ui。
                 "remember_ui": bool(read_global_ui().get("remember_ui", True)),
+                # 上下文档位（全局，存 .ai/ui.json，改它走 /api/compact）：和模型
+                # 一样跨工作区、跨会话，前端据此初始化任务台那个下拉。
+                # 取值见 agent_llm.COMPACT_MODES（五档，含 notes 结论历史）。
+                "compact_mode": str(read_global_ui().get("compact_mode") or "auto"),
                 # 本机能力开关：前端据此决定某些菜单项要不要显示。
                 # 判据必须是**服务端**的平台 —— 浏览器可能跑在另一台机器上
                 # （远程访问时尤其常见），按 navigator.platform 判会判错。
@@ -5233,6 +5334,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 会话级智能体：前端打开会话时据此把选择器拨回去。
                 # 老会话是空串 → 前端落到 /api/modes 的 default。
                 "agent": sess.agent,
+                # 上下文档位（全局，存 .ai/ui.json）：前端打开会话时据此把下拉拨
+                # 回去。不再是会话字段 —— 老会话文件里那份一律忽略。
+                # 取值见 agent_llm.COMPACT_MODES（五档，含 notes 结论历史）。
+                "compact_mode": str(read_global_ui().get("compact_mode") or "auto"),
                 # 这个响应到底是**哪个工作区**的会话：前端拿它跟自己标签的 ws 比，
                 # 对不上就不许铺（宁可留空 + 报错，也不要把别人的对话画进来）。
                 "ws": (ws_info or {}).get("workspace") or "",
@@ -5502,9 +5607,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": f"会话不存在：{sid}"})
                 return
             sess = store.current()
+            # 这个接口的职责只是「切 active」，历史默认**不回**：老版本无条件塞
+            # ui_snapshot()（全量），而前端两处调用都不读 history（20-workspace.js
+            # 的 :1270 / :1274，首屏历史走 /api/session?tail=N 那条）。几千条的老
+            # 会话从会话弹窗切一次，就把整份历史序列化一遍再丢掉 —— 响应体积和
+            # 编码开销全白费，看起来就像「默认加载太多」。
+            # 要历史就带 ?tail=N（只回尾部 N 条）；不带 / 非法值一律回空数组，
+            # 字段名与类型保持不变，老调用方不会因为少了 key 炸掉。
+            try:
+                tail = int((query.get("tail") or ["0"])[0] or 0)
+            except (TypeError, ValueError, IndexError):
+                tail = 0
             self._json(200, {"id": sess.id, "title": sess.title,
-                             # 界面视图（含被压缩掉的原文），见 ui_snapshot
-                             "history": sess.ui_snapshot(),
+                             # ui_slice 返回的是 {history,total,start,has_more}
+                             "history": (sess.ui_slice(tail=tail)["history"]
+                                         if tail > 0 else []),
                              "usage": sess.usage(self.cfg),
                              "sessions": store.list_meta()})
         elif path == "/api/session/compact":
@@ -5535,6 +5652,9 @@ class Handler(BaseHTTPRequestHandler):
             # 和 /api/state 刻意分开：那个是**按工作区**的布局存档，这个是
             # "要不要读那份存档"的开关，本身就该跨工作区。
             self._handle_ui_prefs()
+        elif path == "/api/compact":
+            # 上下文档位（全局，和 /api/model 同一套）。
+            self._handle_set_compact()
         elif path == "/api/state":
             self._handle_save_state()
         elif path == "/api/tasks":
@@ -5795,7 +5915,7 @@ class Handler(BaseHTTPRequestHandler):
         fmt, w, h = agent_image.sniff(blob)
         if fmt not in ("png", "jpeg", "bmp"):
             raise ValueError("认不出的图片格式：%s" % (fmt or "?"))
-        sub = os.path.join(ws_dir, ".ai", "temp", "images")
+        sub = wshome.spot(ws_dir or os.getcwd(), "temp", "images")
         os.makedirs(sub, exist_ok=True)
         path = os.path.join(sub, hashlib.sha1(blob).hexdigest()[:16]
                             + "." + ("jpg" if fmt == "jpeg" else fmt))
@@ -5809,7 +5929,7 @@ class Handler(BaseHTTPRequestHandler):
         """粘贴图目录超量就删最旧的。不清的话一年能堆几个 G。"""
         if not ws_dir:
             return
-        sub = os.path.join(ws_dir, ".ai", "temp", "images")
+        sub = wshome.spot(ws_dir or os.getcwd(), "temp", "images")
         try:
             names = [os.path.join(sub, n) for n in os.listdir(sub)]
         except OSError:
@@ -5964,11 +6084,10 @@ class Handler(BaseHTTPRequestHandler):
             if s is not None:
                 return s
         # 前端还在用一个"这个工作区里已经不存在"的 sid（别的分支留下的、会话被
-        # reset 过、或者工作区换过）—— 直接新建一个空会话的话，用户看到的就是
-        # 「我的对话变成新会话了」。这里的规矩是：
-        #   1. 把老 sid 记进索引（磁盘上还有文件的话，历史立刻跟着回来）；
-        #   2. 但**本轮照旧退到 active 会话上干活**，不替用户凭空造一个新对话；
-        #   3. 标记 placeholder：别让它抢 _INFLIGHT 锁，也别让它进索引。
+        # reset 过、或者工作区换过）。规矩是把这个 sid 救回来、这一轮就写在**它
+        # 自己**身上：以前无论磁盘上有没有文件，最后都 `return store.current()`，
+        # 而 active 仍指着别的会话，这一轮 append 就写进了那里 —— 用户看到的
+        # 就是「空会话里问的话串进了另一个对话」。
         if sid:
             # 名字先留空（= 占位「新会话」）：磁盘上真有文件的话，下面
             # _read_session 会把带标题的那个会话换进来；文件不在就只是个壳子，
@@ -5976,14 +6095,19 @@ class Handler(BaseHTTPRequestHandler):
             s = agent_llm.Session(sid)
 
             # 磁盘上还有这个会话的文件？有就把历史读回来 —— 这才是"救回丢失
-            # 对话"的正路（客户端多半只是缓存了个旧 sid）。
+            # 对话"的正路（客户端多半只是缓存了个旧 sid）。用 old 而不是新壳子：
+            # 标题、所属模式这些元信息只有磁盘上那份带着。
             old = store._read_session(sid)      # noqa: SLF001 —— 同包内部方法
             if old is not None and old.history:
                 print("[agent] 会话 %s 不在当前工作区，已按磁盘文件恢复" % sid)
-                store.attach(old)
-            else:
-                s.placeholder = True
-                store.attach(s, index=False)
+                s = old
+            # 进索引 + 设为 active 两步都要走：attach 会用 _register 填 _store_key
+            # （并发判定要用），select 才会把 active 挪过来；少任何一步，这一轮的
+            # 历史都落到别人身上。新建的 Session 不带 placeholder 标记，
+            # _claim_session 于是正常给它上 _INFLIGHT 锁。
+            s = store.attach(s)
+            store.select(s.id)
+            return s
         return store.current()
 
     def _claim_session(self, sess, wait_sec: float | None = None, on_wait=None) -> bool:
@@ -6006,9 +6130,9 @@ class Handler(BaseHTTPRequestHandler):
         on_wait 每 5 秒回调一次，参数是剩余秒数，用来给前端发「还在等」的提示。
         没有停止标记就立刻返回 False：那是另一个标签页正在跑，属于有意的并发保护。
         """
-        # 占位会话（_sess_for 补建的那种，id 不在磁盘上、历史为空）不加锁：
-        # 那只是"前端还举着一个不存在的 sid"，它后面会立刻退到 active 会话上
-        # 去干活（见 _sess_for），锁它只会把用户卡在"上一条还在进行"。
+        # placeholder 会话（会话被删光时 current() 给的不登记空壳，id 为空）不加锁：
+        # 它没有可写的落点，也永远轮不到它落盘，锁它只会把用户卡在
+        # "上一条还在进行"。
         if getattr(sess, "placeholder", False):
             return True
         key = self._inflight_key(sess)
@@ -6432,7 +6556,7 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         # 探针自己的告警（「⚠ 这次**没有落盘**…请把这条返回原样报给开发者」）是
         # 写给**这一次工具调用**的排查线索，混进摘要 = 让模型把一条内部报错
-        # 当结论转述给用户。真正该看的是 `.ai/probe` 落盘文件，不是这里。
+        # 当结论转述给用户。真正该看的是数据根 probe 下的落盘文件，不是这里。
         text = "\n".join(
             ln for ln in text.splitlines()
             if "原样报给开发者" not in ln
@@ -6443,7 +6567,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(text) > limit:
             text = (text[:limit]
                     + "\n…（时间线共 %d 字，这里只给前 %d 字；完整内容在 "
-                      "`.ai/probe` 落盘里）" % (len(text), limit))
+                      "`<工作区数据目录>/probe` 落盘里）" % (len(text), limit))
         return text
 
     def _kick_handoff_resume(self, ws, sid, entry, digest: str = "") -> bool:
@@ -7208,7 +7332,8 @@ class Handler(BaseHTTPRequestHandler):
         ws_id, _, store = self._req_ws(body)
         sess = self._sess_for(str(body.get("sid") or "").strip(), store)
         try:
-            info = self._compact(sess, force=True, ws=ws_id)
+            info = self._compact(sess, force=True, ws=ws_id,
+                                 mode=sess.compact_mode)
         except Exception as e:
             self._log_error(f"[compact] {type(e).__name__}: {e}", "compact", ws=ws_id)
             self._fail("api", e)
@@ -7319,6 +7444,29 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True,
                          "remember_ui": bool(cur.get("remember_ui", True))})
 
+    # ---- 上下文档位（⚙ 任务台发送区那个下拉）----
+    def _handle_set_compact(self) -> None:
+        """切「历史怎么进上下文」这一档，存进全局 `.ai/ui.json`。
+
+        为什么是**全局**而不是按会话：和模型选择一样是使用偏好 —— 用户切到
+        「精简」是想让之后每一轮都精简，不是只对这一条对话生效。存会话里的话，
+        新建一个会话又要再切一遍，而且两个窗口看到的还不是同一个值。
+        """
+        body = self._read_json()
+        val = str(body.get("compact_mode") or "").strip()
+        if val not in agent_llm.COMPACT_MODES:
+            self._json(400, {"error": "compact_mode 只能是 "
+                                      + " / ".join(agent_llm.COMPACT_MODES)})
+            return
+        try:
+            cur = patch_global_ui({"compact_mode": val})
+        except Exception as e:
+            self._json(500, {"error": f"保存上下文档位失败：{e}"})
+            return
+        print(f"[agent] 上下文档位 -> {val}")
+        self._json(200, {"ok": True,
+                         "compact_mode": str(cur.get("compact_mode") or val)})
+
     # ---- 上下文窗口（右键压缩按钮改）----
     def _handle_set_context(self) -> None:
         """改当前模型的上下文窗口上限，写回 agent_config.json。
@@ -7387,7 +7535,7 @@ class Handler(BaseHTTPRequestHandler):
         B 模型就整轮 400。
 
         留空 / 写 0 = 删掉这个模型的设置，回落到全局 max_tokens，
-        再没有才用内置 8192（`agent_llm.DEFAULT_MAX_OUTPUT`）。
+        再没有才用内置 `agent_llm.DEFAULT_MAX_OUTPUT`（64K）。
         """
         body = self._read_json()
         model = str(body.get("model") or self.cfg.get("model") or "").strip()
@@ -7514,7 +7662,7 @@ class Handler(BaseHTTPRequestHandler):
         if "max_tokens" in body:
             raw_out = body.get("max_tokens")
             if raw_out in ("", None):
-                disk.pop("max_tokens", None)     # 留空 = 回到内置 8192
+                disk.pop("max_tokens", None)     # 留空 = 回到内置 65536
                 changed.append("max_tokens")
             else:
                 try:
@@ -8224,8 +8372,7 @@ class Handler(BaseHTTPRequestHandler):
         index = {}
 
         # 真正会发给模型的名字集合：all_schemas() 里先出现者胜，
-        # 插件与内置同名的那个就会被丢掉（以前 code_search 的 find_symbol
-        # 就是这样，后来内置那份改名 locate_symbol 才两边都活下来）。
+        # 插件与内置同名的那个就会被丢掉（内置在前，插件那份永远调不到）。
         # 界面上两个都列着，但模型只拿到一个 —— 不打标记的话，
         # 看插件页会以为这个工具在生效，实际调到的却是内置实现。
         live = set()
@@ -8315,13 +8462,64 @@ class Handler(BaseHTTPRequestHandler):
         ai_dir = info.get("ai_dir") or ""
         agent_tools.append_log(ai_dir, kind, message)
 
-    def _compact(self, sess, force: bool = False, ws: str = ""):
-        """压缩上下文，并把被压掉的原文归档到 ``.ai/history/``。"""
+    def _compact(self, sess, force: bool = False, ws: str = "", mode: str = "auto"):
+        """压缩上下文，并把被压掉的原文归档到 ``<ai_dir>/archive/compact/``。
+
+        mode 是这个会话的档位，决定自动触发的两条线（见 agent_llm.COMPACT_TRIGGERS）。
+        """
         info = workspace_info(ws, Handler.roots) if ws else current_workspace()
         ai_dir = info.get("ai_dir") or ""
-        hist = os.path.join(ai_dir, "history") if ai_dir else ""
+        hist = agent_llm.compact_archive_dir(ai_dir)
         return agent_llm.maybe_compact(sess, self.cfg, log=print,
-                                       force=force, history_dir=hist)
+                                       force=force, history_dir=hist, mode=mode)
+
+    def _lite_digest(self, sess, ws: str = "") -> None:
+        """精简 / 结论历史档：早轮结论被裁掉后，滚动压成一句摘要带上。
+
+        精简档只带最近 _LITE_TURN_NOTE_MAX 轮结论（见 agent_llm._lite_head），
+        更早的那些原来直接被丢；这里把它们压成一句话，下一轮插在历史最前面，
+        老结论不至于凭空消失。
+
+        滚动而不是一次压完：每次只压「上次压到哪儿之后新溢出」的那几条
+        （攒够 _LITE_DIGEST_STEP 条才动手），旧摘要作为上下文一起喂进去 ——
+        单次输入小、耗时可控，也不至于每轮都多一次上游调用。压失败保留旧摘要，
+        下一轮条件还满足会再试。
+        """
+        if str(getattr(sess, "compact_mode", "")) not in ("lite", "notes"):
+            return None
+        notes = agent_llm.lite_notes_overflow(sess.snapshot())
+        upto = int(getattr(sess, "lite_digest_upto", 0) or 0)
+        if len(notes) - upto < agent_llm._LITE_DIGEST_STEP:
+            return None
+        fresh = notes[upto:]
+        info = workspace_info(ws, Handler.roots) if ws else current_workspace()
+        ai_dir = info.get("ai_dir") or ""
+        hist = agent_llm.compact_archive_dir(ai_dir)
+        # 先归档再摘要：摘要失败时这几条原文还在，能手工捞。
+        agent_llm._archive_history(hist, sess, fresh, print)
+        old = str(getattr(sess, "lite_digest", "") or "")
+        parts = []
+        if old:
+            parts.append("[已有的早期结论摘要]\n" + old)
+        parts.append("[新增的早期结论]\n" + "\n\n".join(
+            agent_llm._content_text(m.get("content")) for m in fresh))
+        try:
+            got = agent_llm.summarize("\n\n".join(parts), self.cfg, log=print)
+        except Exception as e:                 # noqa: BLE001
+            print(f"[lite_digest] 摘要失败，保留旧摘要：{type(e).__name__}: {e}")
+            return None
+        got = (got or "").strip()
+        if not got:
+            print("[lite_digest] 摘要为空，保留旧摘要")
+            return None
+        if len(got) > agent_llm._LITE_DIGEST_MAX_CHARS:
+            got = got[:agent_llm._LITE_DIGEST_MAX_CHARS] + "…"
+        with sess.lock:
+            sess.lite_digest = got
+            sess.lite_digest_upto = len(notes)
+            sess.dirty = True
+        print(f"[lite_digest] 已把前 {len(notes)} 条早轮结论压成 {len(got)} 字摘要")
+        return None
 
     def _exec_tool(self, name: str, args: dict, ctx: dict) -> dict:
         """执行一个工具调用，并记下这一轮的副作用（写过哪些文件）。
@@ -8454,7 +8652,10 @@ class Handler(BaseHTTPRequestHandler):
     _EVIDENCE_TOOLS = {
         "read_file": 8000, "diff_text": 8000,
         "search_text": 3000, "find_files": 2000, "list_dir": 2000,
-        "locate_symbol": 2000, "find_symbol": 2000, "check_files": 1500,
+        "check_files": 1500,
+    # 骨架/最近改动是「下一步往哪读」的线索，不是证据本身：留够看清结论，
+    # 但别让一份骨架占掉别的工具的额度。
+    "outline": 3000, "recent_files": 1500,
     }
     #: 所有阶段合计最多带这么多字进提示词。超了从最早的开始丢：越靠近当前
     #: 这一步的原文越可能被用到（第 1 步读的文件，第 3 步也许只要结论）。
@@ -8510,9 +8711,8 @@ class Handler(BaseHTTPRequestHandler):
         # 提前捕获的话，第二步还在用第一步的工具白名单。
         def _pick():
             sid = (ctx.get("stage") or {}).get("id") or ""
-            got = agent_modes.filter_schemas(
-                agent_actions.all_schemas(),
-                mode_id, sid)
+            full = agent_actions.all_schemas()
+            got = agent_modes.filter_schemas(full, mode_id, sid)
             # 顺手把「这一步到底允许哪些工具」钉到 ctx 上：_exec_tool 拿它做
             # 运行时闸门。只裁工具表**拦不住**模型 —— 上一轮真见过它在「摸现状」
             # 里直接发 edit_file（历史里有这个工具的完整形状，它照着抄），
@@ -8671,8 +8871,8 @@ class Handler(BaseHTTPRequestHandler):
             elif kind == "stats":
                 stats = ev.get("stats") or {}
             elif kind == "reasoning":
-                # 同 stream_agent 的截断口径（12000 字），只用来回传上游
-                reasoning = (reasoning + str(ev.get("text") or ""))[-12000:]
+                # 思考原文全量攒着：回传上游必须和上游发来的一模一样
+                reasoning += str(ev.get("text") or "")
             elif kind == "error":
                 raise RuntimeError(ev["message"])
             elif kind == "final":
@@ -8787,12 +8987,9 @@ class Handler(BaseHTTPRequestHandler):
                 global_memory=agent_tools.read_global_memory(), images=images,
                 edit_note=_edit_note(ai_dir, sess.id), local_dir=local_dir,
                 turn_text=turn_text, mode_prompt=mode_prompt,
-                # AI 记忆每步都带（不再只给交付步）：上限 50 条 × ≤20 字，两份
-                # 全量一千字上下；进 system 会废掉历史前缀缓存，所以走 ai_memory
-                # 挂在 user 消息最前面。
                 stage_note=stage_note,
-                ai_memory=agent_tools.ai_memory_digest(
-                    ctx.get("workspace") or ws))
+                script_freq=agent_tools.script_freq_digest(ws),
+                ai_dir=ai_dir)
             r, st, s2, tr, cd, rs = self._run_agent_once(
                 messages, ctx, stage=stage, flow=flow,
                 seed_files=list(ctx.get("wrote") or []), carry=stats,
@@ -8858,6 +9055,15 @@ class Handler(BaseHTTPRequestHandler):
                 nxt = _flow_default_next(stage, ctx)
             notes.append({"id": stage["id"], "name": stage["name"],
                           "conclusion": conclusion})
+            # ★「精简」档要的各步结论只能从这里拿（同流式那条的说明）：notes
+            # 只在内存里活这一轮，不落一条就永久丢了。ui=False —— 界面上这一步
+            # 已经有「本步完成」卡片。记录失败不能拖垮交棒，所以只 print。
+            if conclusion:
+                try:
+                    sess.append("assistant", conclusion,
+                                kind="stage_done", ui=False)
+                except Exception as e:
+                    print("[flow] 记录阶段结论失败 %s: %s" % (sess.id, e))
             # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：停在本步、不推进。
             # 挂起点记 stage["id"]（本步），不是 nxt —— 人在等，下一步不该开始。
             # 必须排在 `if not nxt` 之前：模型可能先交棒再派活，最后一步 nxt 为空时
@@ -8873,7 +9079,7 @@ class Handler(BaseHTTPRequestHandler):
             # 「还没干完」切成「已交付」。靠 cancel / need 闸门 / 交付核对兜。
             stage_id = nxt
         return "\n\n".join(parts).strip(), steps, stats, trace_all, card, \
-            reasoning_all[-12000:]
+            reasoning_all
 
     # ---- 聊天 ----
     def _handle_chat(self) -> None:
@@ -8894,7 +9100,10 @@ class Handler(BaseHTTPRequestHandler):
             self._release_session(sess)
 
     def _resolve_mode(self, sess, agent):
-        """把「会话级智能体」落地成 (模式 id, 本轮用的 cfg)。"""
+        """把「会话级智能体」落地成 (模式 id, 本轮用的 cfg)。
+
+        顺带把「历史怎么进上下文」这一档钉到本轮上（见下面的全局读）。
+        """
         mid = agent_modes.resolve(agent or sess.agent)
         if sess.agent != mid:
             # agent 变了要落盘（跟着会话走）。append user 本来就会置 dirty，
@@ -8902,6 +9111,10 @@ class Handler(BaseHTTPRequestHandler):
             # 用户下次打开还是旧模式。
             sess.agent = mid
             sess.dirty = True
+        # 上下文档位是**全局**的（存 .ai/ui.json，和模型选择同一套）：每轮开头读
+        # 一次钉在这轮上，中途改只影响下一轮。这里只写内存缓存、不置 dirty ——
+        # 会话文件里不再存这个字段，老会话里那份按全局值忽略。
+        sess.compact_mode = str(read_global_ui().get("compact_mode") or "auto")
         return mid, agent_modes.cfg_for(self.cfg, mid)
 
     def _chat_inner(self, sess, user_text, images, ws_id, store=None,
@@ -8931,7 +9144,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._log_error(f"[chat] 记住活动会话失败：{e}", "chat", ws=ws_id)
         try:
-            self._compact(sess, ws=ws_id)
+            # 自动 / 精简 / 结论历史三档都按各自阈值压缩（精简两档的线低得多：
+            # 0.50 / 60 条，见 agent_llm.COMPACT_TRIGGERS），压完精简两档再把
+            # 被裁掉的早轮结论滚动压成一句（见 _lite_digest，大多数轮次直接
+            # 返回，不花时间）。user / none 两档是用户明确指定了历史怎么进
+            # 上下文，再偷偷压一遍就等于改掉他的选择。
+            _cmode = sess.compact_mode
+            if _cmode in ("auto", "lite", "notes"):
+                self._compact(sess, ws=ws_id, mode=_cmode)
+            if _cmode in ("lite", "notes"):
+                self._lite_digest(sess, ws=ws_id)
             memory, ws = self._memory_text(ws_id)
             _winfo = workspace_info(ws, self.roots) or {}
             _ai_dir = _winfo.get("ai_dir") or ""
@@ -8964,8 +9186,6 @@ class Handler(BaseHTTPRequestHandler):
                    # 远程工作区在本机的数据根：run_command 的 local:true + 空 cwd 用它
                    "local_dir": _winfo.get("local_dir") or "",
                    "session_id": sess.id,
-                   # 本会话按需加载的非常用工具（**同一个 list 对象**）：
-                   # _exec_tool 往里 append，下一轮/下一步组装工具表时带上。
                    # fetch_url / web_search 用它决定走 DeepSeek 官方接口还是本地抓取
                    "cfg": run_cfg,
                    # 本轮的智能体：工具表按它裁剪（_tools_for），
@@ -8980,7 +9200,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 这条 ctx 以前没装，一旦问出去就只能干等满 ASK_MAX_WAIT（2 小时）——
                     # 用户点「停止」也停不下来。非流式没有 SSE 的 cancel 事件
                     # （那个只在流式 ctx 里），用同一个 _stop_requested 判据。
-                    "should_cancel": lambda: self._stop_requested(sess)}
+                    "should_cancel": lambda: self._stop_requested(sess),
+                    # ai: 卡片答完补一条隐藏历史（见 _note_ask）
+                    "ask_note": lambda k, q, a: _note_ask(sess, k, q, a)}
             reply, steps, stats, trace, card, reasoning = self._run_flow(
                 sess, mode_id, run_cfg, user_text, turn_text, images,
                 memory=memory, ws=ws, ai_dir=_ai_dir, ctx=ctx,
@@ -9109,8 +9331,17 @@ class Handler(BaseHTTPRequestHandler):
         _cbox = {}
 
         def _do_compact():
+            # 同 _chat_inner 那道门：三档都按各自阈值压缩（精简 / 结论历史两档
+            # 的线低得多），压完精简两档再把被裁掉的早轮结论滚动压成一句。
+            mode = sess.compact_mode
+            if mode not in ("auto", "lite", "notes"):
+                return
             try:
-                _cbox["info"] = self._compact(sess, ws=ws_id)
+                info = self._compact(sess, ws=ws_id, mode=mode)
+                if info:
+                    _cbox["info"] = info
+                if mode in ("lite", "notes"):
+                    self._lite_digest(sess, ws=ws_id)
             except Exception as exc:                 # noqa: BLE001
                 _cbox["error"] = exc
 
@@ -9199,7 +9430,9 @@ class Handler(BaseHTTPRequestHandler):
                # 不挂在 ctx 的调用点上逐处传，是因为一条流里 stream_agent
                # 会被起 4 次（交棒催办 / 缺实质动作退回），漏一处就少一处
                # 「人做完 AI 接着跑」。
-               "handoff_notes": lambda: agent_handoff.notes_for(_ai_dir, sess.id)}
+               "handoff_notes": lambda: agent_handoff.notes_for(_ai_dir, sess.id),
+               # ai: 卡片答完补一条隐藏历史（见 _note_ask）
+               "ask_note": lambda k, q, a: _note_ask(sess, k, q, a)}
 
         # ---- 多步流程（stages）----
         # 用生成器把「每阶段跑一次 stream_agent」包起来：下面的 for 体不用动，
@@ -9223,8 +9456,8 @@ class Handler(BaseHTTPRequestHandler):
                 local_dir=_winfo.get("local_dir") or "",
                 mode_prompt=agent_modes.prompt_block(mode_id),
                 stage_note=stage_note,
-                ai_memory=agent_tools.ai_memory_digest(
-                    ctx.get("workspace") or ws))
+                script_freq=agent_tools.script_freq_digest(ws),
+                ai_dir=_ai_dir)
 
         def _acc_stats(acc: dict, one: dict) -> dict:
             """把一次 stream_agent 的 stats 累进「本轮各阶段合计」。
@@ -9363,6 +9596,16 @@ class Handler(BaseHTTPRequestHandler):
                     nxt = _flow_default_next(stage, ctx)
                 stage_notes.append({"id": stage["id"], "name": stage["name"],
                                     "conclusion": conclusion})
+                # ★「精简」档要的各步结论只能从这里拿：stage_notes 只在内存里
+                # 活这一轮，结论从来没进过 sessions/*.json 的 history，不落一条
+                # 就是永久丢了。ui=False —— 界面上这一步已经有「本步完成」卡片，
+                # 同一份正文不必再补一遍。记录失败不能拖垮交棒，所以只 print。
+                if conclusion:
+                    try:
+                        sess.append("assistant", conclusion,
+                                    kind="stage_done", ui=False)
+                    except Exception as e:
+                        print("[flow] 记录阶段结论失败 %s: %s" % (sid, e))
                 # ★ 人工作业闸门（兜底，说明见 _handoff_hold）：正常路径走不到
                 # 这里 —— 有未结活时 finish_stage 在工具层就被拒了。能到这一步
                 # 说明模型没交棒、框架正要按默认顺序推进，那也得停在本步。
@@ -9438,8 +9681,7 @@ class Handler(BaseHTTPRequestHandler):
                         answer.append(ev.get("text") or "")
                     elif kind == "reasoning":
                         _chat_live_reasoning(live_key, ev.get("text") or "")
-                        round_reasoning = (round_reasoning
-                                           + str(ev.get("text") or ""))[-12000:]
+                        round_reasoning += str(ev.get("text") or "")
                     elif kind == "stats":
                         # 同下面那条：一轮会有多条 stats 事件（每阶段一条），
                         # 落进历史的必须是累加值，不是最后一条。
@@ -9580,7 +9822,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "reasoning":
                     # 思考过程：推给前端单独一块，同时累一份给界面文件（刷新后还能看）。
                     # **不进 content、不进模型历史** —— 它只回答"这个结论怎么来的"。
-                    round_reasoning = (round_reasoning + str(ev.get("text") or ""))[-12000:]
+                    round_reasoning += str(ev.get("text") or "")
                     _chat_live_reasoning(live_key, ev.get("text") or "")
                     if not gone and not self._sse_send({"reasoning": ev.get("text") or ""}):
                         gone = True
@@ -9871,6 +10113,19 @@ class Handler(BaseHTTPRequestHandler):
                                       % (MAX_UPLOAD_BYTES // 1048576)})
             return
 
+        # 远程工作区必须先分流：`agent_tools.resolve` 对 `ssh://…` 是**原样返回**
+        # （那个标识由服务器自己解释），于是下面的 os.path.dirname / makedirs /
+        # open 全按本机相对路径算 —— 在进程 cwd 下造出
+        # `ssh:/user@host:22/D:/ws/.ai/uploads/…` 这种残骸，文件落在应用根里，
+        # 远程那边一个字节都没有。更糟的是接口还回 200，用户以为传上去了。
+        remote_cfg, remote_path = _remote_fs_cfg(path)
+        if remote_cfg is not None:
+            self._upload_remote(remote_cfg, remote_path, length, overwrite)
+            return
+        if str(path).startswith("ssh://"):
+            self._json(400, {"error": "远程路径无法解析（缺主机或路径）：%s" % path})
+            return
+
         try:
             p = agent_tools.resolve(path, self.roots)
         except agent_tools.ToolError as e:
@@ -9905,10 +10160,71 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "path": p, "size": os.path.getsize(p),
                          "overwritten": existed})
 
+    def _upload_remote(self, cfg, remote_path: str, length: int,
+                       overwrite: bool) -> None:
+        """远程工作区版的上传：请求体先落本机临时文件，再 SFTP `put` 过去。
+
+        为什么不边读边 `write_bytes`：`ssh_workspace.write_bytes` 收的是**整块
+        bytes**，边收边拼等于把一个 N MB 的文件全塞进内存（MAX_UPLOAD_BYTES 是
+        512MB，几个人同时传就能把进程顶掉）。临时文件路线让内存占用回到
+        「一个 64KB 分块」，和本地那条分支的行为一致。
+
+        临时文件放 `tempfile.gettempdir()` 而不是工作区：它只是中转，传完立刻删，
+        不该出现在文件树、也不该占工作区配额。
+        """
+        existed = ssh_workspace.exists(cfg, remote_path)
+        if existed and not overwrite:
+            self._json(400, {"error": "远程已存在：%s" % remote_path})
+            return
+        if remote_path.endswith("/"):
+            self._json(400, {"error": "目标是个目录，不能当成文件写"})
+            return
+
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="upload-", suffix=".part")
+            remaining = length
+            self._body_consumed = True     # 自己边读边写，别再让 _send 去 drain
+            with os.fdopen(fd, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                # 客户端中途断了：宁可报错，也别把一个截断的文件留在服务器上
+                # 冒充上传成功 —— apk / 固件这种半截文件后面只会更难查。
+                self._json(400, {"error": "上传中断：还差 %d 字节没收到" % remaining})
+                return
+            got = ssh_workspace.upload(cfg, tmp_path, remote_path,
+                                       overwrite=overwrite)
+        except OSError as e:
+            self._fail("api", e)
+            return
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        self._json(200, {"ok": True, "path": remote_path, "size": int(got["size"]),
+                         "overwritten": existed, "remote": True})
+
     def _handle_fs_mkdir(self) -> None:
         path = str(self._read_json().get("path") or "")
         if not path:
             self._json(400, {"error": "path 不能为空"})
+            return
+        # ssh:// 不走 agent_tools：它对这些标识是原样返回，`os.makedirs` 会把
+        # 它当相对路径建到进程 cwd 下（和上传那个坑同源）。分流到 SFTP。
+        cfg, rp = _remote_fs_cfg(path)
+        if cfg is not None:
+            try:
+                self._json(200, {"ok": True, "remote": True,
+                                 **ssh_workspace.make_dir(cfg, rp)})
+            except OSError as e:
+                self._json(400, {"error": str(e)})
             return
         try:
             self._json(200, {"ok": True, **agent_tools.make_dir(path, self.roots)})
@@ -9924,12 +10240,29 @@ class Handler(BaseHTTPRequestHandler):
         if not src or not dst:
             self._json(400, {"error": "path 和 to 都不能为空"})
             return
+        cfg, rsrc = _remote_fs_cfg(src)
+        cfg2, rdst = _remote_fs_cfg(dst)
+        if cfg is not None or cfg2 is not None:
+            # 两边必须同一台机器同一个账号：跨主机的"移动"等于下载再上传，
+            # 语义完全不同（还要处理冲突和大文件），不在这里假装支持。
+            if cfg is None or cfg2 is None or \
+                    (cfg.get("host"), cfg.get("port"), cfg.get("user")) != \
+                    (cfg2.get("host"), cfg2.get("port"), cfg2.get("user")):
+                self._json(400, {"error": "远程重命名要求源和目标在同一台远程主机"})
+                return
+            try:
+                self._json(200, {"ok": True, "remote": True,
+                                 **ssh_workspace.rename(cfg, rsrc, rdst)})
+            except OSError as e:
+                self._json(400, {"error": str(e)})
+            return
         try:
             self._json(200, {"ok": True, **agent_tools.rename_path(src, dst, self.roots)})
         except agent_tools.ToolError as e:
             self._json(400, {"error": str(e)})
         except OSError as e:
             self._fail("api", e)
+
 
     def _handle_fs_delete(self) -> None:
         body = self._read_json()
@@ -9940,6 +10273,49 @@ class Handler(BaseHTTPRequestHandler):
         # force：用户自己勾了"强制删除"。永久删除（不进回收站）。
         # 刻意**不做成默认**——误点代价高。
         force = bool(body.get("force"))
+
+        # 远程删除是**真的没有回收站**：本机那条还能指望系统回收站，
+        # SFTP 只有 remove/rmdir。所以这里的保护比本地更保守。
+        #
+        # ★ 血泪教训：这段最早只拿 `current_workspace()` 里那个远程根来比对，
+        #   结果当前工作区是别的（或为空）时保护彻底失效 —— 一次自动化测试就把
+        #   `/D:/workspace/jv` 整棵子树删进去，`.ai` 下 6 个脚本没了。
+        #   现在保护**只认路径自身**，不再依赖任何外部状态：
+        #   ① 所有已登记的远程工作区根（从 ssh_targets 读，不是从当前会话读）；
+        #   ② 层级太浅（`/D:/x` 这种一两段）一律拒绝；
+        #   ③ 盘符根 `/D:/`、文件系统根 `/`；
+        #   ④ force 必须显式给。
+        cfg, rp = _remote_fs_cfg(path)
+        if cfg is not None:
+            target = rp.rstrip("/") or "/"
+            ident = (cfg.get("host"), cfg.get("port"), cfg.get("user"))
+            for root in _all_remote_ws_roots(ident):
+                root = root.rstrip("/") or "/"
+                if target == root or root.startswith(target + "/"):
+                    self._json(400, {"error": "不能删除远程工作区根目录（或它的上级）：%s"
+                                              % rp})
+                    return
+            # 盘根 / 文件系统根
+            if re.fullmatch(r"/(?:[A-Za-z]:)?", target):
+                self._json(400, {"error": "不能删除远程磁盘根目录：%s" % rp})
+                return
+            # 层级保护：`/D:/workspace` 只有两段，删它等于端掉别人的整片工程。
+            # 这类目录不该由这个接口删 —— 远程上误删没有任何找回手段。
+            segs = [x for x in target.split("/") if x]
+            if len(segs) <= 2:
+                self._json(400, {"error": "拒绝删除层级过浅的远程目录（至少要 3 段）：%s"
+                                          % rp})
+                return
+            if not force:
+                self._json(400, {"error": "远程删除不可逆（没有回收站），需要 force=true 确认"})
+                return
+            try:
+                self._json(200, {"ok": True, "remote": True,
+                                 **ssh_workspace.remove_path(cfg, rp)})
+            except OSError as e:
+                self._json(400, {"error": str(e)})
+            return
+
         try:
             # 只保护工作区根目录本身（删掉等于端掉整个项目）。
             # 刻意**不再保护 .ai**：多工作区会在各个目录下留一堆 .ai，
@@ -10485,11 +10861,44 @@ class Handler(BaseHTTPRequestHandler):
                 "rg": lines[i + 1] if len(lines) > i + 1 else "",
                 "pre": lines[:max(0, i - 1)], "error": ""}
 
+    def _ssh_rg_win(self, cfg, *cands) -> dict:
+        """Windows 远端找 rg：只探测 / 复用，**不上传**。
+
+        内置那份 ripgrep 是 Linux ELF，传到 Windows 上只会 exec format error，
+        所以这条路上没有 `deploy_rg` 分支。`cands` 是已知的候选路径（工作区自己
+        填的、同机条目里登记过的），按顺序回落。返回 `{rg, error}`，`rg` 空 =
+        一处都没有。
+        """
+        try:
+            # `where` 找不到时 rc=1、out 为空，正好不用解析错误信息
+            rc, out, err = ssh_workspace.run(cfg, "where rg 2>nul", timeout=20)
+        except Exception as e:                  # noqa: BLE001
+            return {"rg": "", "error": "%s: %s" % (type(e).__name__, e)}
+        lines = [ln.strip() for ln in (out or "").strip().splitlines() if ln.strip()]
+        if rc == 0 and lines:
+            return {"rg": lines[0], "error": ""}
+        for c in cands:
+            c = str(c or "").strip()
+            if c:
+                return {"rg": c, "error": ""}
+        return {"rg": "", "error": "Windows 远端请自行安装 rg 并填完整路径"}
+
     def _ssh_auto_rg(self, ws, cur) -> dict:
         """给**已登记**的工作区把 rg 配好：先探测，真没有才把内置那份传上去。
 
         存量机器用这条路（加工作区那次失败 / 漏配 / 换了台机），不用删了重加。
+
+        Windows 远端只探测 / 复用（见 `_ssh_rg_win`），**不上传** —— 内置那份
+        是 Linux ELF。没找到就报错返回，不拦着工作区继续用。
         """
+        if ssh_workspace.is_win_path(cur.get("root") or ""):
+            got = self._ssh_rg_win(cur, cur.get("rg") or "")
+            if not got.get("rg"):
+                return {"ok": False, "action": "", "rg": "",
+                        "error": got.get("error") or "没找到 rg"}
+            if got["rg"] != (cur.get("rg") or ""):
+                ssh_workspace.set_rg(ws, got["rg"])
+            return {"ok": True, "action": "found", "rg": got["rg"], "error": ""}
         scan = self._ssh_scan(cur, cur.get("rg") or "")
         if not scan.get("ok"):
             return {"ok": False, "action": "", "rg": "",
@@ -10551,39 +10960,74 @@ class Handler(BaseHTTPRequestHandler):
                              "error": chk.get("error") or "连接失败"})
             return
 
-        # 目录一律让远端 shell 求值，别自己拼：
-        #   · 空      → `cd ~`，拿家目录（第一次进来不知道路径就靠它）
-        #   · `~/x`   → shell 展开；SFTP 不认 `~`，不展开会变成根目录下一个
-        #               叫 `~` 的文件夹，列目录只会得到"目录不存在"
-        #   · 相对路径 → 按家目录展开，符合直觉
-        #   · 绝对路径 → 顺便验一下真的存在（以前直接登记，等列目录才报错）
-        spec = raw_root or "~"
-        if re.search(r"[;&|`$\n]", spec):
-            self._json(400, {"error": "远程目录里不能有 ; & | ` $ 这些字符"})
-            return
-        if spec.startswith("~"):
-            spec = "$HOME" + spec[1:]
-        scan = self._ssh_scan(
-            cfg, rg, 'cd "%s" && pwd -P' % spec.replace('"', '\\"'))
-        root = (scan["pre"][-1].strip() if scan["pre"] else "")
-        if not root:
-            if not scan.get("ok"):
-                print(f"[warn] 展开远程目录失败：{scan.get('error')}")
-            self._json(200, {
-                "ok": False,
-                "error": ("远程目录不存在：%s" % raw_root) if raw_root
-                         else "连上了但拿不到家目录（服务器没给 $HOME？），请手动填远程目录"})
-            return
-        root = "/" + root.strip().strip("/")
+        # 同一台机器已登记过的条目：root / rg 都在里面（编辑时优先用 old_ws
+        # 那份，其次按 host:port —— 多个目录共用一条机器级配置）。
+        same = (ssh_workspace.target(old_ws)
+                if ssh_workspace.is_remote(old_ws) else None) or \
+               ssh_workspace.target("ssh://%s@%s:%d/" % (user, host, port)) or {}
+        # 远端是 Windows（OpenSSH for Windows，默认 shell 是 cmd.exe）：没有
+        # `pwd -P`、也没有 `$HOME`，走 shell 只会换回一句 GBK 的「系统找不到指定
+        # 的路径。」。盘符路径本身已经说清目标在哪 —— 直接换算成 SFTP 路径，用
+        # list_dir 验存在，和「浏览…」（_handle_ssh_browse）同一套写法。
+        win = ssh_workspace.is_win_path(raw_root) or (
+            (not raw_root or raw_root == "~")
+            and ssh_workspace.is_win_path(same.get("root") or ""))
+        scan = {"ok": True, "rg": "", "arch": "", "pre": [], "error": ""}
+        if win:
+            target = ssh_workspace.win_sftp_path(
+                raw_root if raw_root and raw_root != "~" else (same.get("root") or ""))
+            if not target or target == "/":
+                self._json(200, {"ok": False, "error":
+                                 "Windows 远端请手动填远程目录（如 D:\\work\\proj）"})
+                return
+            try:
+                ssh_workspace.list_dir(cfg, target)
+            except Exception as e:              # noqa: BLE001
+                self._json(200, {"ok": False,
+                                 "error": "远程目录不存在：%s（%s）" % (target, e)})
+                return
+            root = target
+        else:
+            # 目录一律让远端 shell 求值，别自己拼：
+            #   · 空      → `cd ~`，拿家目录（第一次进来不知道路径就靠它）
+            #   · `~/x`   → shell 展开；SFTP 不认 `~`，不展开会变成根目录下一个
+            #               叫 `~` 的文件夹，列目录只会得到"目录不存在"
+            #   · 相对路径 → 按家目录展开，符合直觉
+            #   · 绝对路径 → 顺便验一下真的存在（以前直接登记，等列目录才报错）
+            spec = raw_root or "~"
+            if re.search(r"[;&|`$\n]", spec):
+                self._json(400, {"error": "远程目录里不能有 ; & | ` $ 这些字符"})
+                return
+            if spec.startswith("~"):
+                spec = "$HOME" + spec[1:]
+            scan = self._ssh_scan(
+                cfg, rg, 'cd "%s" && pwd -P' % spec.replace('"', '\\"'))
+            root = (scan["pre"][-1].strip() if scan["pre"] else "")
+            if not root:
+                if not scan.get("ok"):
+                    print(f"[warn] 展开远程目录失败：{scan.get('error')}")
+                self._json(200, {
+                    "ok": False,
+                    "error": ("远程目录不存在：%s" % raw_root) if raw_root
+                             else "连上了但拿不到家目录（服务器没给 $HOME？），请手动填远程目录"})
+                return
+            root = "/" + root.strip().strip("/")
 
-        # 表单没填 ripgrep 时自动配一个：远端已经有（含上次本应用传的）就直接用它，
-        # 真的一处都没有才把仓库里那份 Linux 版传上去。
-        # **失败不阻塞登记** —— 搜索慢一档总比工作区加不进来好，结果放在
+        # 表单没填 ripgrep 时自动配一个：
+        #   · posix   远端已经有（含上次本应用传的）就直接用它，真的一处都没有
+        #             才把仓库里那份 Linux 版传上去；
+        #   · Windows 只探测 / 复用同机条目里那份，**不上传**（内置的是 ELF）。
+        # 两条都**失败不阻塞登记** —— 搜索慢一档总比工作区加不进来好，结果放在
         # 返回体的 rg_auto 里，前端照实提示。
         rg_auto = {"found": "", "uploaded": False, "path": "", "reused": False,
                    "error": ""}
         if not rg:
-            if scan.get("rg"):
+            if win:
+                got = self._ssh_rg_win(cfg, same.get("rg") or "")
+                rg = got.get("rg") or ""
+                rg_auto["found"] = rg
+                rg_auto["error"] = got.get("error") or ""
+            elif scan.get("rg"):
                 rg = scan["rg"]
                 rg_auto["found"] = rg
             else:
@@ -11210,7 +11654,7 @@ def main() -> int:
             root = str(root or "").strip()
             if not root or root.startswith("ssh://"):
                 continue
-            ai = os.path.join(root, ".ai")
+            ai = wshome.home(root)
             if not os.path.isdir(ai):
                 continue
             for plugin in ("svn_tools", "git_tools"):
@@ -11328,7 +11772,7 @@ def _refresh_active_workspace_once() -> None:
     ws = str(st.get("active") or "").strip()
     if not ws or ws.startswith("ssh://"):
         return                  # 远程工作区的 .ai 不在本地，插件自己按需取
-    ai = os.path.join(ws, ".ai")
+    ai = wshome.home(ws)
     if not os.path.isdir(ai):
         return
     with _PANEL_TOUCH_LOCK:

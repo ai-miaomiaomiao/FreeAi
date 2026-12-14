@@ -13,6 +13,7 @@ import platform_compat as _plat
 
 import fnmatch
 import functools
+import json
 import os
 import posixpath
 import re
@@ -83,103 +84,12 @@ def _ssh_candidates(info, scope, needle, include, exclude, regex, ignore_case):
 NAME = "code_search"
 DESCRIPTION = "代码符号搜索：跨文件找定义与引用（零索引、按需扫描）"
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "find_symbol",
-#         "description": (
-#             "在工程里查找某个符号的定义或引用（纯文本匹配，不需要语言服务）。"
-#             "适合跨文件定位「这个类是哪个文件定义的」「谁在用这个方法」。"
-#             "★ 找代码**优先用它**：大工程上比 findstr / grep -r 快得多，而且会把"
-#             "结果分成「定义」和「引用」；工作区在远程共享（\\\\主机\\...）时会自动"
-#             "走 SSH 在服务器本机遍历，只把命中行传回来。"
-#             "一次只查一个符号，多个关键词分几次调用 —— 不要退回 run_command 跑 findstr。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "symbol": {"type": "string", "description": "要查的符号名"},
-#                 "mode": {
-#                     "type": "string",
-#                     "enum": ["definitions", "references", "both"],
-#                     "description": "查定义、查引用，还是都要（默认 both）",
-#                 },
-#                 "scope": {
-#                     "type": "string",
-#                     "description": "搜索根目录，默认当前工作区",
-#                 },
-#                 "max_results": {"type": "integer",
-#                                 "description": "最多返回多少条，默认 40"},
-#                 "case_sensitive": {"type": "boolean", "description": "区分大小写"},
-#                 "use_variants": {
-#                     "type": "boolean",
-#                     "description": "把 getter/setter 形态一起搜（Kotlin 的 `val canAccept` "
-#                                    "在 Java 侧是 `getCanAccept()`），默认 true",
-#                 },
-#                 "include": {"type": "string",
-#                             "description": "只搜这些文件，逗号分隔（多个是「或」）：*.kt,device。"
-#                                            "要「某个目录里的某种文件」写成一个 glob：device/**/*.kt"},
-#                 "exclude": {"type": "string",
-#                             "description": "不搜这些文件/目录，逗号分隔：*.c,out,vendor"},
-#                 "regex": {"type": "boolean",
-#                           "description": "把 symbol 当正则表达式（默认当符号名，会展开 getter/setter 变体）"},
-#                 "whole_word": {"type": "boolean",
-#                                "description": "整词匹配，默认 true；关掉后 *.kt 这类片段也能命中"},
-#             },
-#             "required": ["symbol"],
-#         },
-#     },
-# }
-
-SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "find_symbol",
-        "description": (
-            "Find a symbol's definition or references inside the project (plain text matching, no language service). ★ **Prefer it for finding code**: much faster than findstr / grep -r on large projects, and it splits the result into \"definitions\" and \"references\"; on a remote workspace it traverses over SSH on the server."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "symbol": {"type": "string", "description": "The symbol name to look up"},
-                "mode": {
-                    "type": "string",
-                    "enum": ["definitions", "references", "both"],
-                    "description": "Definitions, references, or both (default both)",
-                },
-                "scope": {
-                    "type": "string",
-                    "description": "Search root directory, default the current workspace",
-                },
-                "max_results": {"type": "integer",
-                                "description": "Max results, default 40"},
-                "case_sensitive": {"type": "boolean", "description": "Case-sensitive"},
-                "use_variants": {
-                    "type": "string",
-                    "description": "Also search getter/setter forms (Kotlin's "
-                                   "`val canAccept` is `getCanAccept()` on the Java side); \"\" = on, "
-                                   "\"false\" turns it off",
-                },
-                "include": {"type": "string",
-                            "description": "Search only these files, comma separated (several means OR): "
-                                           "*.kt,device. For \"a file type inside a directory\" write one "
-                                           "glob: device/**/*.kt"},
-                "exclude": {"type": "string",
-                            "description": "Skip these files/dirs, comma separated: *.c,out,vendor"},
-                "regex": {"type": "boolean",
-                          "description": "Treat symbol as a regex (default treats it as a symbol name and "
-                                         "expands getter/setter variants)"},
-                "whole_word": {"type": "string",
-                               "description": "Whole-word match; \"\" = on, \"false\" "
-                                              "lets fragments like *.kt hit"},
-            },
-            "required": ["symbol", "mode", "scope", "max_results", "case_sensitive", "use_variants", "include", "exclude", "regex", "whole_word"],
-        },
-    },
-}
 
 EXPOSE = {
+    "chips_get": "给「⚙ → 🧩 插件设置」用：返回本工作区的搜索 chips 表 "
+                 "{include, exclude, defaults}；配置文件不存在时给默认表。",
+    "chips_save": "给「⚙ → 🧩 插件设置」用：入参 {include: [...], exclude: [...]}，"
+                  "整表覆盖写入 <工作区数据目录>/search_chips.json；两个都传空 = 删文件回默认。",
     "search": "给界面用：入参 {symbol, mode, scope, folder, "
               "include, exclude, max_results, case_sensitive}，"
               "返回 {definitions, references, variants, folders, scanned}",
@@ -259,22 +169,32 @@ SKIP_DIRS = {
     "obj", "bin", "Debug", "Release",
 }
 
-#: 以点开头、但**不该跳过**的隐藏目录。
-#:
-#: `.ai` 是工作区记忆 / 历史设计 / 日志落盘区，用户明确要求"就是要给 ai 搜索的"
-#: （2026-11）。它和 `.git` 这类纯元数据目录不同：里面全是给人看、给模型读的
-#: 文本。所以下面所有"隐藏目录一律跳过"的判断都要放行它。
-ALLOW_HIDDEN = {".ai"}
+#: 这些目录名不会出现在 Java/Kotlin 包路径里（版本库元数据、包管理器、
+#: 构建系统的目录），任意层级排除都安全，而且它们体积大、值得排。
+SKIP_ANY_DEPTH = {
+    ".git", ".svn", ".hg", "node_modules", "__pycache__",
+    ".idea", ".vscode", ".gradle", ".tox", ".mypy_cache",
+    ".pytest_cache", ".venv", "venv",
+}
+
+#: `build/` 下面的产物子目录。`build` 本身**不能**按任意层级排除：
+#: `com.server.build` 这种包名目录会被一起挡掉 —— D:\workspace\jv 上实测
+#: buildSrc/src/main/kotlin/com/server/build/ 下 10 个 .kt 直接搜不到，
+#: 用户眼里就是「明明有这个文件却搜不出来」。但这些子目录只可能是构建
+#: 产物，任意层级排掉既安全又正好是耗时的大头。
+BUILD_ARTIFACT_DIRS = (
+    "classes", "intermediates", "generated", "resources", "outputs", "tmp",
+    "kotlin", "kapt", "kaptKotlin", "caches", "transforms", "libs", "apk",
+    "reports", "test-results",
+)
 
 #: rg 默认**不搜隐藏文件/目录**，必须显式 `--hidden` 才进得去 `.ai`。
 #: 加了它之后 `.git` 内部也会被遍历，所以排除 glob 要同时写 `!d` 和 `!d/**`。
 
 
 def _dir_blocked(name: str) -> bool:
-    """这个目录名该跳过吗（黑名单 + 隐藏目录，`.ai` 例外）。"""
-    if name in SKIP_DIRS:
-        return True
-    return name.startswith(".") and name not in ALLOW_HIDDEN
+    """这个目录名该跳过吗（只认 `SKIP_DIRS`，不看它是不是以点开头）。"""
+    return name in SKIP_DIRS
 
 #: Gradle 工程的「6 级 → 3 档」切片。`_deps.search_levels` 固定给 6 级
 #: （当前模块主/次 → 依赖模块主/次 → 其它模块主/次），前端只认档位号，
@@ -317,6 +237,137 @@ def _job_cancel(job: str) -> bool:
             return False
         flag["cancel"] = True
         return True
+
+# ---------------------------------------------------------------------------
+# 搜索 chips 表（前端「⚙ → 🧩 插件设置 → 搜索插件设置」编辑的那两行按钮）
+# ---------------------------------------------------------------------------
+# 存 <工作区数据目录>/search_chips.json。跟着工作区走而不是全局：AOSP 这种巨仓要
+# 排除的目录和普通工程完全不同，换过去还得先改一遍。
+#
+# CHIPS_DEFAULT 必须和前端 search.js 的 FIND_INC_CHIPS / FIND_EXC_CHIPS 一致：
+# 前端一进来就拿 chips_get 的表重画，自己那份常量只在后端不可用时兜底。哪天要
+# 加 token 就两边一起改，漂了会出现"设置里没有、面板里却有"。
+CHIPS_FILE = "search_chips.json"
+CHIPS_DEFAULT = {
+    "include": ["*.*", "*.kt", "*.java", "*.xml", "*.c", "*.h", "*.cpp"],
+    "exclude": ["out", "build", ".*"],
+    # 「默认勾选」：搜索面板第一次打开时填进「包含 / 排除」两个框的 token。
+    # 和上面两张表是两个概念 —— 表是按钮全集，这里只挑其中几个当默认值
+    # （比如 `*.*` 在表里，但不该默认勾：那是"全部文件"，慢）。
+    # 存成 token 列表而不是下标：用户删掉某个 token 时这一项自然失效，
+    # 不用另写清理逻辑（chips_get 出口再做一次交集，界面不会显示幽灵项）。
+    "default_include": ["*.kt", "*.java", "*.xml", "*.c", "*.h", "*.cpp"],
+    "default_exclude": ["out", "build", ".*"],
+}
+
+
+def _chips_path(payload: dict) -> str:
+    """.ai → 数据根：`<工作区数据目录>/search_chips.json` 的绝对路径；拿不到 ai_dir 就返回空串。
+
+    同 keymap._cfg_path：没有 ai_dir 时不抛异常 —— 前端要的是"一份能用的
+    配置"，不是一条错误提示。
+    """
+    ai_dir = str((payload or {}).get("ai_dir") or "").strip()
+    return os.path.join(ai_dir, CHIPS_FILE) if ai_dir else ""
+
+
+def _chips_clean(value):
+    """token 列表收拾成字符串数组：去空白、去空项、去重、保序。
+
+    不是列表就返回 None —— 调用方靠这个区分「文件里没这一项」（回默认）
+    和「用户把它删空了」（就是空）。
+    """
+    if not isinstance(value, (list, tuple)):
+        return None
+    out, seen = [], set()
+    for tok in value:
+        s = str(tok or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+def _chips_in(sub, full):
+    """sub 里那些确实存在于 full 的 token，按 full 的写法返回、保 sub 的顺序。
+
+    兜住"表里删了 token、默认表还留着"这类历史残留：默认值只认表里真实的
+    项，否则设置页会多出一个既点不亮、也删不掉的幽灵勾。
+    """
+    norm = {}
+    for tok in full or []:
+        norm.setdefault(str(tok).strip().lower(), tok)
+    out = []
+    for tok in sub or []:
+        s = norm.get(str(tok or "").strip().lower())
+        if s is not None and s not in out:
+            out.append(s)
+    return out
+
+
+def chips_get(payload: dict = None, **kw) -> dict:
+    """当前工作区的 chips 表 + 默认表，配置界面一次拿全。"""
+    path = _chips_path(payload)
+    raw = {}
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f) or {}
+        except Exception:                 # noqa: BLE001
+            # 配置坏了不该让搜索面板打不开 —— 静默回默认，用户点「恢复默认」
+            # 会直接覆盖掉这个坏文件。
+            raw = {}
+    inc = _chips_clean(raw.get("include"))
+    exc = _chips_clean(raw.get("exclude"))
+    inc = inc if inc is not None else list(CHIPS_DEFAULT["include"])
+    exc = exc if exc is not None else list(CHIPS_DEFAULT["exclude"])
+    dinc = _chips_clean(raw.get("default_include"))
+    dexc = _chips_clean(raw.get("default_exclude"))
+    return {
+        "include": inc,
+        "exclude": exc,
+        "default_include": _chips_in(
+            dinc if dinc is not None else CHIPS_DEFAULT["default_include"], inc),
+        "default_exclude": _chips_in(
+            dexc if dexc is not None else CHIPS_DEFAULT["default_exclude"], exc),
+        "defaults": {k: list(v) for k, v in CHIPS_DEFAULT.items()},
+        "path": path,
+    }
+
+
+def chips_save(payload: dict = None, **kw) -> dict:
+    """整表覆盖保存；表 + 默认表全空 = 删文件回默认（「恢复默认」走这条）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    inc = _chips_clean(payload.get("include")) or []
+    exc = _chips_clean(payload.get("exclude")) or []
+    # 旧版前端/旧配置文件没有这两项：留 None 而不是当空 —— 否则一次保存就把
+    # 默认勾选全清掉，用户进面板看到的框会莫名其妙变空。
+    dinc = _chips_clean(payload.get("default_include"))
+    dexc = _chips_clean(payload.get("default_exclude"))
+    dinc = list(CHIPS_DEFAULT["default_include"]) if dinc is None else dinc
+    dexc = list(CHIPS_DEFAULT["default_exclude"]) if dexc is None else dexc
+    dinc, dexc = _chips_in(dinc, inc), _chips_in(dexc, exc)
+    path = _chips_path(payload)
+    if not path:
+        return {"ok": False, "error": "工作区还没有 .ai 目录，无法保存"}
+    if not inc and not exc and not dinc and not dexc:
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except Exception as e:            # noqa: BLE001
+            return {"ok": False, "error": "恢复默认失败：%s" % e}
+        return {"ok": True, "reset": True, "chips": chips_get(payload)}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"include": inc, "exclude": exc,
+                       "default_include": dinc, "default_exclude": dexc},
+                      f, ensure_ascii=False, indent=2)
+    except Exception as e:                # noqa: BLE001
+        return {"ok": False, "error": "保存失败：%s" % e}
+    return {"ok": True, "chips": chips_get(payload), "path": path}
+
 
 # 活动栏入口。以前 🔍 是写死在 index.html 里的 `<button data-view="search">`，
 # 禁用本插件后按钮照样在，点开调 /api/plugin/code_search/* 全 404。改成插件自己声明。
@@ -589,11 +640,15 @@ _REF_HARD_CAP = 3000
 def _graph_root(scope: str) -> str:
     """工作区 → 真正用来建表的工程根（向上找锚点，找不到就用工作区本身）。
 
-    只在**同一台本机**上找：`ssh://` 一律空串（远程没有这张表，走 rg 退化）。
+    `ssh://` 直接返回 scope 本身：远程现在也建这张表（`_scan_graph_remote`），
+    但「向上找锚点」要逐层问远端目录 —— 一次建表会从「一条命令」变成几十次
+    SSH 往返，不值当。远程的根就是工作区目录本身。
     """
-    s = str(scope or "")
-    if not s or s.startswith("ssh://"):
+    s = str(scope or "").strip()
+    if not s:
         return ""
+    if s.startswith("ssh://"):
+        return s
     root = os.path.abspath(s)
     if not os.path.isdir(root):
         return root
@@ -619,6 +674,45 @@ _IDX_TRIED: dict = {}
 _RETRY_SECONDS = 300
 
 
+def _scan_graph_remote(scope: str) -> dict:
+    """远程工作区（`ssh://`）建依赖表。
+
+    时间账（jv 实测，2026-12-09 改完 channel 复用之后）：整轮 40.9 秒，其中
+    `dir /s /b /a-d "*.gradle*"` 9.04 秒（一次拿全文件名）、`scan_graph` 自报
+    31.8 秒 —— 后者的大头仍是 1075 层目录列举，但在同一条 SFTP channel 上
+    只要 23ms/次（约 25 秒）；改之前每层现开一条 channel 是 78~101ms/次，
+    `scan_graph` 要 131 秒、整轮 140 秒。读正文走一次 `read_many`，目录快照
+    只取「wc 祖先链 + src 变体」真正问到的那几层。
+
+    为什么不「把树镜像到本地再跑原版 scan_graph」：`dir /s /b /ad`（全树目录）
+    在 jv 上 **240 秒没跑完** —— 逐目录列举对 AOSP 量级不可行。
+    """
+    try:
+        import ssh_workspace as _sw
+        from . import _depsremote
+    except Exception:              # noqa: BLE001  插件单独 import 时可能没有
+        return {}
+    cfg = _sw.target(scope)
+    if not cfg:
+        return {}
+    files = _depsremote.gradle_files(cfg, scope)
+    fs = _depsremote.RemoteFs(cfg, scope)
+    try:
+        g = _deps.scan_graph(fs.root, fs=fs, gradle_files=files)
+    finally:
+        # 建表期间独占的那条 SFTP channel 用完就关（池里的 SSH 连接不归它管）：
+        # 留着会一直占着远端一个 sftp-server 进程，异常退出也一样要收。
+        fs.close()
+    if g:
+        # 内存表键和落盘指纹都用 scope 这个 `ssh://` 串（`_graph_for` 传进来的
+        # 就是它），远端路径只用于扫描本身 —— 两者混用会让 load_graph 读不回来。
+        g["root"] = _graph_root(scope)
+        g["remoteRoot"] = fs.root
+        g["remote"] = True
+        g["listCalls"] = fs.list_calls       # 诊断：这次问了多少层远端目录
+    return g
+
+
 def _build_graph(root: str, ai_dir: str = "") -> None:
     """扫一遍 gradle 建依赖表。**空表也落盘**。
 
@@ -629,7 +723,10 @@ def _build_graph(root: str, ai_dir: str = "") -> None:
     下次读盘就知道「已经确认过没有」，只有点「🧹 清缓存」才重新试。
     """
     try:
-        g = _deps.scan_graph(root)
+        if str(root).startswith("ssh://"):
+            g = _scan_graph_remote(root)
+        else:
+            g = _deps.scan_graph(root)
         if not g:
             return
         if not g.get("modules"):
@@ -804,7 +901,8 @@ def warm(payload: dict) -> dict:
 def _graph_for(scope: str, ai_dir: str = "") -> dict:
     """当前工作区的依赖图；没有就触发后台建表并返回空。"""
     root = _graph_root(scope)
-    if not root or not os.path.isdir(root):
+    remote = str(root).startswith("ssh://")
+    if not root or (not remote and not os.path.isdir(root)):
         return {}
     g = _GRAPH_MEM.get(root)
     if not g:
@@ -827,8 +925,11 @@ def _graph_for(scope: str, ai_dir: str = "") -> dict:
         _GRAPH_TRIED[root] = time.time()
         threading.Thread(target=_build_graph, args=(root, ai_dir),
                          daemon=True).start()
-    # 类索引独立于依赖图：老版本可能只落过依赖表，这里补建
-    if not _classidx.get(root, ai_dir) and root not in _IDX_BUILDING and \
+    # 类索引独立于依赖图：老版本可能只落过依赖表，这里补建。
+    # 远程跳过 —— 建索引要逐个源文件 os.walk 读内容，那是**本地**那套实现；
+    # 远程的退化路径是 rg（`_deps_remote` 只负责依赖表）。硬起线程只会
+    # 每 300 秒白跑一次然后把异常吞掉。
+    if not remote and not _classidx.get(root, ai_dir) and root not in _IDX_BUILDING and \
             time.time() - _IDX_TRIED.get(root, 0) > _RETRY_SECONDS:
         _IDX_BUILDING.add(root)
         _IDX_TRIED[root] = time.time()
@@ -2048,6 +2149,93 @@ def _ws_levels(file_abs: str, cfg, root: str, level: int) -> dict:
     return {"key": "远程根(L3)", "roots": [r], "dirs": 1}
 
 
+def _remote_abs(p: str) -> str:
+    """依赖表里的路径 → `scan` 认得的远程绝对路径（**必须有前导 `/`**）。
+
+    表里的 `modules[].dir` / `srcMain` 由 `_depsremote.RemoteFs.root` 推出，而它
+    = `_remote_root(scope)`，Windows 上长成 `D:/workspace/jv`（没有前导斜杠）；
+    `scan` 的远程分支却只认以 `/` 开头的 roots（其余当成本地路径整批丢掉，
+    见那边 `want_roots`），`_ws_grep_win` 之后再 `/D:/…` → `D:\…` 交给 findstr。
+    POSIX 服务器（`/work/bsp/…`）本来就以 `/` 开头，原样返回。
+    """
+    s = str(p or "").replace("\\", "/").strip()
+    if not s or s.startswith("/"):
+        return s
+    return "/" + s
+
+
+def _remote_alt(p: str) -> str:
+    """`/D:/x` → `D:/x`；不是盘符根就返回空串（POSIX 路径没有这层歧义）。"""
+    s = str(p or "")
+    if len(s) > 3 and s[0] == "/" and s[2] == ":":
+        return s[1:]
+    return ""
+
+
+def _remote_levels(ep_abs: str, scope: str, wcfg, wroot: str, level: int,
+                   ai_dir: str = "") -> dict:
+    """远程工作区的搜索根：**依赖表优先**，没表才退回目录分档。
+
+    返回 `{"key": 说明, "roots": [远端绝对路径], "dirs": n}`，与 `_ws_levels`
+    同形，调用方可以逐个对换。
+
+    远程为什么也能用依赖表：`_scan_graph_remote` 建表时内存键和落盘指纹都用
+    `ssh://` 串（`_graph_for` 传进去的就是它），表里的 `modules[].srcMain` 由
+    `_depsremote.RemoteFs.root` 算出，是 `/D:/...` 形式的远端绝对路径 —— 与
+    `ep_abs` 同格式，`_deps.search_levels` 直接认。`scan` 的远程分支也正只认
+    以 `/` 开头的 `roots`（本地依赖图给的本地路径它整批丢掉），两边对得上。
+
+    远程**不做** `os.path.isdir` 过滤：那些是服务器上的路径，在 mac 上判恒假，
+    会把 roots 全滤空（本地分支 :4811 的过滤不能照搬到这里）。
+
+    表没建好时 `_graph_for` 会顺手起后台建表线程并返回空 —— 这时退回
+    `_ws_levels`（改动前的行为），下一次点击就吃到表。
+    """
+    key = str(scope or "")
+    graph = {}
+    if key.startswith("ssh://"):
+        try:
+            graph = _graph_for(key, ai_dir) or {}
+        except Exception:          # noqa: BLE001  表坏了不该拖垮一次跳转
+            graph = {}
+    # 只接前两档。第 3 档**故意**不接表：那是「全部模块 src」，jv 上 371 个模块
+    # 有数百个根，findstr 没有 rg 那种多根参数，只能按命令行长度切成几十批、
+    # 一批一次 SSH 往返 —— 加起来比调用方原本那一次全树 grep 还慢，而且
+    # roots 一多就离「全树」没区别。留着给调用方的全树兜底更简单。
+    if graph.get("modules") and level < 3:
+        roots, why = [], ""
+        try:
+            levels = _deps.search_levels(ep_abs, graph)
+            if not (levels[0].get("roots") or levels[1].get("roots")):
+                # 认不出「当前模块」时前两级必然空。表里的模块 dir 和 ep_abs
+                # 可能差一个前导斜杠（见 `_remote_abs`），换个写法再试一次；
+                # 不补这一步的话六个级别全落到「其他模块」，等于按全表搜，
+                # 快是快了点，返回的却是一堆别的模块的同名符号。
+                alt = _remote_alt(ep_abs)
+                if alt:
+                    alt_levels = _deps.search_levels(alt, graph)
+                    if alt_levels[0].get("roots") or alt_levels[1].get("roots"):
+                        levels = alt_levels
+            if not roots:
+                lo, hi = _GRADLE_SLICE.get(level, (0, 2))
+                names = []
+                for lev in levels[lo:hi]:
+                    names.append(str(lev.get("key") or ""))
+                    for r in (lev.get("roots") or []):
+                        r = _remote_abs(r)
+                        if r and r not in roots:
+                            roots.append(r)
+                why = why or "/".join([n for n in names if n])
+        except Exception:          # noqa: BLE001
+            roots = []
+        if roots:
+            return {"key": "依赖表·" + (why or "近邻"), "roots": roots,
+                    "dirs": len(roots)}
+    lv = _ws_levels(ep_abs, wcfg, wroot, level)
+    lv["key"] = "目录档·" + str(lv.get("key") or "")
+    return lv
+
+
 def _remote_plat(cfg):
     """远端平台对象（决定命令怎么拼）。探不出来就退回 POSIX 默认实现。
 
@@ -2125,26 +2313,33 @@ def _ws_grep_win(cfg, roots, needles, include, exclude, regex, ignore_case,
     argv.append("/r" if regex else "/l")
     for n in pats:
         argv.append("/c:" + plat.quote(n))
-    cmd = " ".join(argv + [plat.quote(s) for s in specs]) + " 2>nul"
-
-    try:
-        _rc, stdout, _err = ssh_workspace.run_stream(cfg, cmd, timeout=timeout)
-    except Exception:                 # noqa: BLE001
-        return []
 
     skip = set(d.lower() for d in SKIP_DIRS)
     out, seen = [], set()
-    for line in (stdout or "").splitlines():
-        full = line.strip().strip('"').replace("\\", "/")
-        if not re.match(r"^[A-Za-z]:/", full):
-            continue
-        if posixpath.splitext(full)[1].lower() not in SOURCE_EXT:
-            continue
-        if any(part.lower() in skip for part in full.split("/")[:-1]):
-            continue
-        if full not in seen:
-            seen.add(full)
-            out.append(full)
+    # 分批：spec 数是 **根数 × 源码扩展名数**，只能顺着命令行给（findstr 除了
+    # `/s` 递归没有别的批量形式）。依赖表按模块切档时一个档位就可能有几十个
+    # 根，拼成一条命令会顶穿 cmd.exe 的 8191 字符上限；而失败被上层当成
+    # 「没有候选」，界面就成了永远找不到 —— 静默错，比慢更糟。分批各跑一次
+    # 再合并，多出的只是同一条 SSH 连接上的几次往返。
+    chunk = 100
+    for i in range(0, len(specs), chunk):
+        part = specs[i:i + chunk]
+        cmd = " ".join(argv + [plat.quote(s) for s in part]) + " 2>nul"
+        try:
+            _rc, stdout, _err = ssh_workspace.run_stream(cfg, cmd, timeout=timeout)
+        except Exception:             # noqa: BLE001
+            continue                  # 一批失败不该丢掉别的批已拿到的文件
+        for line in (stdout or "").splitlines():
+            full = line.strip().strip('"').replace("\\", "/")
+            if not re.match(r"^[A-Za-z]:/", full):
+                continue
+            if posixpath.splitext(full)[1].lower() not in SOURCE_EXT:
+                continue
+            if any(part_l in skip for part_l in full.split("/")[:-1]):
+                continue
+            if full not in seen:
+                seen.add(full)
+                out.append(full)
     return out
 
 
@@ -2232,11 +2427,87 @@ def _win_rg_cmd(plat, rg, root, query, inc_dirs, inc_globs, ex_dirs, ex_globs,
         argv.append("--glob=" + plat.quote("!" + str(d).strip("/") + "/**"))
     for g in (ex_globs or []):
         argv.append("--glob=" + plat.quote("!" + g))
+    # 目录排除分三层，位置必须在用户 include/exclude **之后**（rg 后写的
+    # glob 覆盖先写的，排除后写才不会被前面的 include 又加回来）：
+    #   ① 无歧义目录名（.git / node_modules / .gradle …）—— 任意层级都排；
+    #   ② 有歧义的目录名（build / out / bin / Release …）—— **只排根级**。
+    #      写成不带前导 `/` 的 `!build` 时 rg 会自动补 `**/` 前缀，于是包名
+    #      `com/server/build` 一起被挡 —— 实测 buildSrc 下 10 个 .kt 搜不到；
+    #   ③ build/ 下的产物子目录 —— 任意层级排，模块级 build 的体积全在这。
+    # 少了这几层，`--no-ignore --hidden` 会把 build/ .gradle/ Release/ temp/
+    # 全遍历：D:\workspace\jv 上「不限后缀、0 命中」实测 123.5 秒 → 4 秒级。
+    for d in sorted(SKIP_DIRS):
+        if d in SKIP_ANY_DEPTH:
+            argv.append("--glob=" + plat.quote("!**/" + d + "/**"))
+            continue
+        # Windows 上目录名大小写不敏感，而 rg 的 glob 默认区分大小写 ——
+        # SKIP_DIRS 里写的是 `Release`，磁盘上多半叫 `release`，两种都要写。
+        for n in sorted({d, d.lower()}):
+            argv.append("--glob=" + plat.quote("!/" + n))
+            argv.append("--glob=" + plat.quote("!/" + n + "/**"))
+    for d in BUILD_ARTIFACT_DIRS:
+        argv.append("--glob=" + plat.quote("!**/build/" + d + "/**"))
     argv += ["-e", plat.quote(query)]
-    paths = ([base + "\\" + str(d).replace("/", "\\") for d in (inc_dirs or [])]
-             or [base])
+    paths = ([str(d).replace("/", "\\") for d in (inc_dirs or [])] or ["."])
     argv += [plat.quote(p) for p in paths]
-    return " ".join(argv)
+    # 先切 cwd 再给相对搜索路径：glob 是相对 cwd 匹配的（见上）。base 不存在
+    # 时 exit 9 冒上去（上层「远程目录不存在」那条提示），不能让 rg 在服务器
+    # 的默认目录里乱搜一通再把结果当成本工作区的命中。
+    inner = "cd /d %s & %s" % (plat.quote(base), " ".join(argv))
+    return "if exist %s (%s) else (exit 9)" % (plat.quote(base), inner)
+
+
+def _win_probe_dirs(cfg, plat, root, dirs) -> tuple:
+    """这些子目录在服务器上真的存在吗 → `(存在的, 缺失的)`，**一次** SSH 往返。
+
+    为什么必须提前探：rg 拿到不存在的搜索路径会回 rc=2（findstr 回 rc=1），
+    上层那条 `rc not in (0,1) and not out` 就把它当成「命令执行失败」，一个
+    结果都返回不了 —— 用户看到的是搜索报错，而不是「那个目录确实没有」。
+    include 里填了一个本机有、服务器上没有的目录名（换台机器搜时很常见）就
+    会这样：D:\\workspace\\jv 根下没有 device，填 `device,*.kt` 0.4 秒就失败。
+
+    POSIX 侧早就用 `[ -d ]` 过了一遍（`__MISS__` 那套），这里对齐 Windows。
+    缺失的目录名交给调用方拼进 note 点名。
+
+    探不动（通道异常 / 输出认不出 / 超时）时**原样全当存在**：宁可让 rg 自己
+    报 rc=2，也不要在探测出错时偷走用户写的 include。
+    """
+    items = [str(d).replace("/", "\\").strip("\\") for d in (dirs or [])]
+    items = [d for d in items if d]
+    if not items:
+        return [], []
+    base = str(root or "").replace("/", "\\").strip("\\") or str(root or "")
+    spec = " ".join(plat.quote(base + "\\" + d) for d in items)
+    # 命令行里 for 变量写单 `%`（`%%` 只在批处理文件里用）；括号里带引号的
+    # 项整体算一个 token，所以路径含空格也不会被拆成两个。
+    # 目录名里带 `(` / `)` 会破坏 for 的分组 —— 那种路径不在支持范围内，
+    # 探不出来就走上面「全当存在」的兜底。
+    cmd = ("for %%d in (%s) do @if exist %%d (echo __OK__ %%d) "
+           "else (echo __MISS__ %%d)" % spec)
+    try:
+        _rc, out, _err = ssh_workspace.run_stream(cfg, cmd, timeout=30)
+    except Exception:                 # noqa: BLE001
+        return items, []
+    seen = {}
+    for ln in (out or "").splitlines():
+        ln = ln.strip()
+        if not (ln.startswith("__OK__ ") or ln.startswith("__MISS__ ")):
+            continue
+        tag, _, val = ln.partition(" ")
+        # echo 回显的是带引号的完整路径（cmd 的 quote 就是双引号），统一剥掉
+        # 再按小写比 —— Windows 路径不区分大小写，用户 include 里的写法可能
+        # 和服务器上的实际目录名大小写不同。
+        seen[val.strip().strip('"').replace("/", "\\").lower()] = (tag == "__OK__")
+    if not seen:
+        return items, []
+    ok, miss = [], []
+    for d, orig in zip(items, dirs):
+        hit = seen.get((base + "\\" + d).lower())
+        if hit is False:
+            miss.append(str(orig).strip())
+        else:
+            ok.append(d)              # True 或这条压根没回话：按存在处理
+    return ok, miss
 
 
 def _ws_grep_win_rg(cfg, plat, rg, roots, needles, include, exclude, regex,
@@ -2571,6 +2842,9 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     root_last = posixpath.basename(root.rstrip("/")) if root != "/" else ""
     if root_last:
         inc_dirs = [d for d in inc_dirs if d != root_last]
+    # note 里要判断「包含里的目录一个都没落地」——Windows 分支会把不存在的
+    # 目录从 inc_dirs 里剔掉（见 _win_probe_dirs），剔完就没法比了，先记下原始条数。
+    _n_inc = len(inc_dirs)
     # Windows 分支用：findstr 没有 --exclude-dir / --exclude，只能在输出侧按
     # 路径过滤（见解析循环）。不收着就等于「排除填了也不生效」。
     ex_dirs, ex_globs = [], []
@@ -2595,7 +2869,12 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     win = bool(plat is not None and getattr(plat, "is_win", False))
     # 远端 ripgrep 的绝对路径（cfg["rg"]）。提到 if 外面是为了下面 note 也能用。
     _rg = str((cfg or {}).get("rg") or "").strip()
+    win_miss = []
     if win:
+        # 存在性先探一遍：不存在的目录必须从搜索目标里剔掉，否则 rg rc=2 /
+        # findstr rc=1，整条搜索变成「命令执行失败」，什么结果都看不到。
+        if inc_dirs:
+            inc_dirs, win_miss = _win_probe_dirs(cfg, plat, root, inc_dirs)
         # 远端装了 rg 就用它：参数与 POSIX 一致、正则同源、UTF-8 无坑；
         # findstr / PowerShell 只是没装 rg 时的兜底。
         if _rg:
@@ -2664,6 +2943,12 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     # split(":", 2) 把 `D` 当成文件名。必须按「盘符 + 不含冒号的路径」整段匹配
     # （Windows 文件名里不允许冒号，所以 [^:]* 是安全的）。
     _win_hit = re.compile(r"^([A-Za-z]:[\\/][^:]*):(\d+):(.*)$")
+    # rg 分支为了 glob 能相对 cwd 生效，是 `cd /d root` + **相对**搜索路径
+    # （见 _win_rg_cmd），回来的命中行就是 `ModuleConfig\a.kt:12:text`，
+    # 没有盘符 —— 只认上面那条正则会把它们全部丢掉（实测表现为「搜了 9 秒，
+    # 0 命中」，比报错更难查）。文件名里不允许冒号，所以贪婪到最后一个
+    # `:数字:` 也安全。
+    _win_hit_rel = re.compile(r"^(.+?):(\d+):(.*)$")
     _root_slash = str(root or "").replace("\\", "/").rstrip("/")
     # rg 分支已经在 --glob 里排掉 .svn/.git；findstr / PowerShell 兜底没有 glob
     # （PowerShell 有 $exd 但只含用户填的），只能在这儿按 SKIP_DIRS 再滤一次。
@@ -2672,7 +2957,7 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     _skip_low = set(str(d).lower() for d in SKIP_DIRS)
     for raw in (out or "").splitlines():
         if win:
-            m2 = _win_hit.match(raw)
+            m2 = _win_hit.match(raw) or _win_hit_rel.match(raw)
             if not m2:
                 continue
             rel, no, text = m2.group(1), m2.group(2), m2.group(3)
@@ -2688,12 +2973,18 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
                 rel = _rc_rel[len(_rc_root) + 1:]
             elif root == "/":
                 rel = rel.lstrip("/")
-            _segs = rel.split("/")
-            if any(s.lower() in _skip_low for s in _segs[:-1]):
-                continue
+            # ⚠ 这段只给「命令行里没有 --glob 排除」的兜底分支
+            # （findstr / PowerShell）用。rg 分支已经在 _win_rg_cmd 里按 glob
+            # 排过目录了，这里再按名字滤一遍会把**包名**目录当构建目录丢掉：
+            # `com/server/build` 实测让 buildSrc 下 10 个 .kt 的命中全部消失
+            # —— rg 明明有 4.4KB 输出，结果却是 0 命中。
+            if not _rg:
+                _segs = rel.split("/")
+                if any(s.lower() in _skip_low for s in _segs[:-1]):
+                    continue
             # findstr 没有 --exclude-dir / --exclude，排除项只能在拿到路径之后
-            # 过滤（POSIX 分支是交给 grep 自己跳过的，所以这里只在 win 才做）。
-            if ex_dirs or ex_globs:
+            # 过滤（POSIX 分支是交给 grep 自己跳过的，rg 分支交给了 --glob）。
+            if not _rg and (ex_dirs or ex_globs):
                 _segs = rel.split("/")
                 if any(d in _segs[:-1] or d in _segs for d in ex_dirs):
                     continue
@@ -2761,9 +3052,11 @@ def _ssh_search_text(args: dict, scope: str) -> dict:
     # 会被当成"确实没有"，这正是原来不提示时最误导人的地方。
     miss = [ln.split(" ", 1)[1].strip() for ln in (err or "").splitlines()
             if ln.strip().startswith("__MISS__ ")]
+    # Windows 远端的那批是 Python 侧探出来的（不走 stderr），合并到一起点名。
+    miss += win_miss
     if miss:
         note += "；包含里的目录在服务器上不存在，已忽略：%s" % "、".join(miss)
-        if len(miss) >= len(inc_dirs):
+        if len(miss) >= _n_inc:
             note += "（确认它相对于 %s 该怎么写）" % root
     _job_end(job)
     return {"ok": True, "scope": scope, "query": query, "groups": out_groups,
@@ -2977,18 +3270,22 @@ def deps(payload: dict) -> dict:
     ai_dir = str(args.get("ai_dir") or "")
     root = _graph_root(scope)
     if not root:
-        # _graph_root 对 ssh:// 已经在返回空串 —— 依赖图靠本地读 gradle 脚本、
-        # 还要按路径做前缀匹配，远程工作区这条路本来就走不通。
-        return {"ok": False,
-                "error": "远程工作区没有依赖表：依赖图要靠本地读 gradle 脚本建立"}
-    if not os.path.isdir(root):
+        return {"ok": False, "error": "没有指定工作区"}
+    # 远程的 root 是 `ssh://` 串，本机 `os.path.isdir` 对它必然为 False ——
+    # 不能拿本机判断去否掉它。远程建表走 `_scan_graph_remote`。
+    remote = root.startswith("ssh://")
+    if not remote and not os.path.isdir(root):
         return {"ok": False, "error": "目录不存在：%s" % root}
 
     g = {}
     building = False
     if args.get("refresh"):
+        # 远程是**同步**等：jv 实测 140 秒（那条 `dir /s /b /a-d "*.gradle*"`
+        # 占 14 秒，剩下是读 gradle 正文 + 逐层目录快照）。前端
+        # `loadDeps(true)` 已经带 180 秒超时，够用；中途关页面这次建表就作废，
+        # 下次重新等 —— 这是明知的取舍。
         try:
-            g = _deps.scan_graph(root)
+            g = _scan_graph_remote(root) if remote else _deps.scan_graph(root)
         except Exception as e:                 # noqa: BLE001  建表失败要能报出来
             return {"ok": False, "error": "建表失败：%s" % e}
         if g:
@@ -3005,22 +3302,44 @@ def deps(payload: dict) -> dict:
                 "counts": {"modules": 0, "edges": 0, "srcRoots": 0},
                 "modules": []}
 
+    # 远程的 `dir` / `wc` / `srcMain` … 在落盘表里是**远端那一侧**的路径
+    # （`/D:/workspace/jv/...`），直接给前端会让 `depsRel()` 算不出相对路径、
+    # 「在这个目录里搜」也认不出。所以只在**返回体**里补回 `ssh://` 前缀；
+    # 落盘内容和 `modDeps` 的键**一律不动** —— 键变了指纹会漂，前端 `byDir`
+    # 也是按返回体的 `dir` 索引、再用 `deps` 里的目录去查，两边必须同口径。
+    pref = ""
+    if g.get("remote"):
+        rr = str(g.get("remoteRoot") or "")
+        if rr and str(root).endswith(rr):
+            pref = str(root)[: -len(rr)]
+
+    def _p(x):
+        # 落盘表里的路径是被 `_deps.norm()` 规范化过的 `D:/workspace/jv`
+        # （**没有前导斜杠**），而 `remoteRoot` 是 `/D:/workspace/jv`（有）。
+        # 所以不能按「有没有前导 `/`」判断拼法：缺斜杠时得自己补一个，
+        # 不然拼出来是 `ssh://host:22D:/…`。
+        s = str(x or "")
+        if not (pref and s) or s.startswith("ssh://"):
+            return s
+        return (pref + s) if s.startswith("/") else (pref + "/" + s)
+
     mod_deps = g.get("modDeps") or {}
     mod_rdeps = g.get("modRdeps") or {}
     out = []
     for key, m in (g.get("modules") or {}).items():
         d = str(m.get("dir") or "")
         out.append({
-            "dir": d,
+            "dir": _p(d),
             "name": m.get("name") or os.path.basename(d) or str(key),
-            "wc": m.get("wc") or "",
-            "srcMain": m.get("srcMain") or [],
-            "srcExtra": m.get("srcExtra") or [],
-            "gradleFile": m.get("gradleFile") or "",
+            "wc": _p(m.get("wc") or ""),
+            "srcMain": [_p(x) for x in (m.get("srcMain") or [])],
+            "srcExtra": [_p(x) for x in (m.get("srcExtra") or [])],
+            "gradleFile": _p(m.get("gradleFile") or ""),
             # 依赖 / 被依赖都用**绝对目录**：前端按模块名显示，但要能点着定位，
             # 名字重了（不同工作副本下同名模块）靠目录才区分得开。
-            "deps": [x for x in (mod_deps.get(d) or []) if x],
-            "rdeps": [x for x in (mod_rdeps.get(d) or []) if x],
+            # 查 `modDeps` 用落盘那份的远端键，输出才加前缀。
+            "deps": [_p(x) for x in (mod_deps.get(d) or []) if x],
+            "rdeps": [_p(x) for x in (mod_rdeps.get(d) or []) if x],
         })
     out.sort(key=lambda x: str(x.get("dir") or ""))
     at = float(g.get("at") or 0)
@@ -3985,6 +4304,18 @@ def _xml_or_res_target(path, line_text, col, lines, scope, ai_dir):
     return (locs, "资源声明") if locs else None
 
 
+#: `at_cursor` 里所有「扫树」档的默认后缀收窄，与前端 `web/search.js:127`
+#: 的 FIND_DEFAULT_INC 逐项一致。
+#:
+#: 为什么需要它：搜索面板一直带 include（rg 收到 `--glob`），而 Ctrl+左键这条
+#: 链路从没读过 `args["include"]` —— 全树档等于"扫遍所有文本文件"。同一个词，
+#: 面板 1.8 秒、Ctrl+左键 13 秒，差的就是这一串。`SOURCE_EXT` 白名单救不了它：
+#: 那是 rg 之后 Python 侧的复核，扫描量早就花掉了。
+#:
+#: 调用方显式传了 include 就完全用它的（覆盖语义，和面板的 `*.*` 同口径）。
+_AT_CURSOR_DEFAULT_INC = "*.kt,*.java,*.xml,*.c,*.h,*.cpp"
+
+
 @_guard
 def at_cursor(payload: dict) -> dict:
     r"""光标处的符号：该跳到哪，以及候选列表。
@@ -4201,6 +4532,9 @@ def at_cursor(payload: dict) -> dict:
     # 查引用不走这条路：引用天生散落在整个工程里，局部结果没有意义。
     cs = bool(args.get("case_sensitive"))
     uv = tri(args.get("use_variants"), True)
+    # 扫树档统一带后缀收窄（见 `_AT_CURSOR_DEFAULT_INC`）。`files=` 那条精确
+    # 文件列表不带：那是类索引/FQN 直接点名的候选，不该再按后缀筛一遍。
+    inc = str(args.get("include") or "").strip() or _AT_CURSOR_DEFAULT_INC
     near_where = ""
     res = None
     #: 接收者类型推不出来（A2 的触发条件）—— 此时名字级命中的那条只是候选之一
@@ -4356,11 +4690,16 @@ def at_cursor(payload: dict) -> dict:
                        "note": "Android SDK 源码兜底", "ssh": None}
                 near_where = "Android SDK"
 
-    # 远程工作区：依赖图 / 类索引 / SDK 兜底都没有（它们靠本地读 gradle 脚本
-    # 和本机 SDK 源码，跟服务器上那棵树对不上），但"先近后远"这一层值得照搬
-    # —— 远程全树 grep 实测 9.5 秒，模块级只要 0.3~1 秒。
+    # 远程工作区：类索引 / SDK 兜底没有（都靠本机读源码），但依赖表有 ——
+    # `_scan_graph_remote` 12-09 起就在服务器上建这张表了。所以"先近后远"
+    # 直接吃表，和本机一样只搜模块 src；表没建好才退回目录分档。
+    # 全树 grep 实测 9.5~13 秒，模块级只要 0.3~1 秒 —— 这就是慢的全部来源。
     if mode == "definitions" and is_remote_file and res is None:
         wcfg, wroot = _ws_cfg(scope)
+        # 查依赖表只能用**原始** scope（工作区根）：下面 `if not wcfg` 会把它
+        # 改写成「文件所在目录」的 href，那个键在表里不存在 —— 拿它去
+        # `_graph_for` 只会白起一个建表线程，把子目录当工作区扫一遍。
+        graph_scope = scope
         if not wcfg:
             # 前端没带 workspace（scope 落到本地 cwd）：连接参数从被点的那个文件
             # 反推，搜索根退到"文件所在目录"—— 结果有界，也不会拿本地路径去
@@ -4371,18 +4710,18 @@ def at_cursor(payload: dict) -> dict:
             wroot = here_abs
             scope = _ws_href(wcfg, here_abs)
         if wcfg:
-            # 分档（前端第一次点击只问 1 档）：每档只 grep 自己**那一个**目录。
+            # 分档（前端第一次点击只问 1 档）：每档只 grep 这一档的 src 目录。
             # 不分档时这里一次搜完再兜底全树 —— 远程全树 grep 实测 9.5~13 秒，
             # 那才是"点了十几秒不动"的来源。
-            # 远程没有依赖图可依（建表要本地读 gradle），分层的依据就是目录本身。
-            #
-            # 每档只有一个根（见 `_ws_levels`），所以这里是"一次 SSH 往返、一个
-            # 目录"，`gp` 上实测 250~300ms；`_ws_grep` 支持多根只是历史能力。
-            lv = _ws_levels(ep_abs, wcfg, wroot, def_level or 2)
+            # 档位来源见 `_remote_levels`：有依赖表按表切（当前模块主/次 src →
+            # 依赖模块 → 其它模块 → 全部模块 src），没表才退回目录分档。
+            lv = _remote_levels(ep_abs, graph_scope, wcfg, wroot,
+                                def_level or 2, str(args.get("ai_dir") or ""))
             roots_use = list(lv.get("roots") or [])
             if roots_use:
                 try:
-                    near = scan(word, scope, mode, limit, cs, uv, roots=roots_use)
+                    near = scan(word, scope, mode, limit, cs, uv, inc,
+                                roots=roots_use)
                 except (ValueError, OSError):
                     near = None
                 if near and near.get("definitions"):
@@ -4407,10 +4746,10 @@ def at_cursor(payload: dict) -> dict:
         # near）；只带 `ref_stage="full"` → 3 档（等于原来的 full）。一字不变。
         ref_level = def_level or (3 if ref_stage == "full" else 1)
         if is_remote_file:
-            # 远程的渐进档：依赖图在远程不可用（建表靠本地读 gradle / 扫源码），
-            # 分层的依据就是**目录**本身。
-            # 以前这里整段被 `ssh://` 过滤掉，于是远程**每次**查引用都是全树
-            # grep（实测 9.5 秒）；而 Ctrl+左键点在定义行上走的正是这条路。
+            # 远程的渐进档：和定义侧同一个 `_remote_levels`（依赖表优先，
+            # 没表退回目录分档）。以前这里整段被 `ssh://` 过滤掉，于是远程
+            # **每次**查引用都是全树 grep（实测 9.5 秒）；接了表之后第 1/2 档
+            # 只搜当前模块与依赖模块的 src。
             wcfg, wroot = _ws_cfg(scope)
             ref_scope = scope
             if not wcfg:
@@ -4418,29 +4757,36 @@ def at_cursor(payload: dict) -> dict:
                 here_abs = posixpath.dirname(ep_abs) or "/"
                 wroot = here_abs
                 ref_scope = _ws_href(wcfg, here_abs)
-            # 第 3 档不在这里另做一层：留到下面 `scan(word, scope)` 走「服务器上
-            # 带 SKIP_DIRS + 源码扩展名收窄的 grep」。它慢，但它是最后一档 ——
-            # 前端已经把前两档的结果摆出来了。
+            # 档位来源见 `_remote_levels`：有依赖表按表切，没表退回目录分档。
+            # 第 3 档不在这里另做一层：留到下面 `scan(word, scope)` 走「服务器
+            # 上带 SKIP_DIRS + 源码扩展名收窄的 grep」，那慢但它是最后一档 ——
+            # 前端已摆出前两档的结果。`_remote_levels` 也只接前两档（理由见
+            # 那边），第 3 档在这里再搜一遍纯属白扫。
             if wcfg and ref_level < 3:
-                # 每档只有一个目录（见 `_ws_levels`），一次 SSH 往返、单目录，
-                # `gp` 上实测 250~300ms。
-                roots = list((_ws_levels(ep_abs, wcfg, wroot, ref_level) or {})
-                             .get("roots") or [])
+                # 第 2 个参数查依赖表必须用工作区根（见定义侧 `graph_scope`
+                # 的说明），扫描本身仍用 `ref_scope`。
+                lv = _remote_levels(ep_abs, scope, wcfg, wroot, ref_level,
+                                    str(args.get("ai_dir") or ""))
+                where = str(lv.get("key") or "渐进档")
+                roots = list(lv.get("roots") or [])
                 hit = None
                 if roots:
                     try:
-                        hit = scan(word, ref_scope, mode, limit, cs, uv, roots=roots)
+                        hit = scan(word, ref_scope, mode, limit, cs, uv, inc,
+                                   roots=roots)
                     except (ValueError, OSError):
                         hit = None
+                # 前两档「没有」就是没有：前端接着问下一档，这里不兜底。
                 if hit is None:
                     hit = {"definitions": [], "references": [], "variants": [],
-                           "scanned": 0, "stoppedEarly": False, "cancelled": False,
-                           "timedOut": False, "capped": False, "ssh": None}
+                           "scanned": 0, "stoppedEarly": False,
+                           "cancelled": False, "timedOut": False,
+                           "capped": False, "ssh": None}
                 res = hit
                 near_where = "远程第 %d 层" % ref_level
-                res["note"] = ("远程第 %d 层（渐进档）" % ref_level
+                res["note"] = ("远程第 %d 层（%s）" % (ref_level, where)
                                if (hit.get("references") or [])
-                               else "远程第 %d 层无引用（渐进档）" % ref_level)
+                               else "远程第 %d 层无引用（%s）" % (ref_level, where))
         else:
             graph = _graph_for(scope, str(args.get("ai_dir") or ""))
             near_roots = []
@@ -4470,7 +4816,8 @@ def at_cursor(payload: dict) -> dict:
                 hit = None
                 if near_roots:
                     try:
-                        hit = scan(word, scope, mode, limit, cs, uv, roots=near_roots)
+                        hit = scan(word, scope, mode, limit, cs, uv, inc,
+                                   roots=near_roots)
                     except (ValueError, OSError):
                         hit = None
                 if hit is None:
@@ -4484,7 +4831,8 @@ def at_cursor(payload: dict) -> dict:
                                else "第 %d 层无引用（渐进档）" % ref_level)
             elif near_roots and len(near_roots) <= 4000:
                 try:
-                    hit = scan(word, scope, mode, limit, cs, uv, roots=near_roots)
+                    hit = scan(word, scope, mode, limit, cs, uv, inc,
+                                   roots=near_roots)
                 except (ValueError, OSError):
                     hit = None
                 if hit and hit.get("references"):
@@ -4501,7 +4849,7 @@ def at_cursor(payload: dict) -> dict:
                    "timedOut": False, "capped": False, "ssh": None}
         else:
             try:
-                res = scan(word, scope, mode, limit, cs, uv)
+                res = scan(word, scope, mode, limit, cs, uv, inc)
             except (ValueError, OSError) as e:
                 return {"ok": False, "error": str(e)}
 

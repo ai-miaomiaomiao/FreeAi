@@ -22,6 +22,8 @@ import os
 import threading
 import time
 
+import wshome                          # 工作区数据根：<应用根>/history/<工作区名>
+
 try:                                  # 单独跑测试脚本时可能不在 sys.path
     import ssh_workspace as _ssh
 except Exception:                     # noqa: BLE001
@@ -42,11 +44,12 @@ _lock = threading.RLock()
 
 
 def tasks_dir(workspace: str) -> str:
-    """任务历史目录。远程工作区落**本地镜像目录**，别拿 `ssh://` 当路径拼。
+    """任务历史目录：`<应用根>/history/<工作区名>/tasks`。
 
+    远程工作区也落 `history/<名>`（换名在 `wshome.home`）—— 别拿 `ssh://` 当路径拼：
     `ssh://u@h/D:/workspace/jv` 直接 join 会在应用根下造出
-    `ssh:/user@host:22/D:/workspace/jv/.ai/tasks/history.json`（macOS 上建得
-    出来），历史既写不到该去的地方，又给用户留一串看不懂的目录。
+    `ssh:/user@host:22/D:/workspace/jv/tasks`（macOS 上建得出来），历史既写不到
+    该去的地方，又给用户留一串看不懂的目录。
     """
     ws = str(workspace or "")
     if ws and _ssh is not None:
@@ -54,7 +57,7 @@ def tasks_dir(workspace: str) -> str:
             ws = _ssh.local_base(ws)
         except Exception:             # noqa: BLE001  判不出来就按原样拼
             pass
-    return os.path.join(ws, ".ai", "tasks")
+    return wshome.spot(ws, "tasks")
 
 
 def history_path(workspace: str) -> str:

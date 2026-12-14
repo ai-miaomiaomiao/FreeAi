@@ -50,91 +50,12 @@ VIEWS = [
 
 WEB = {"js": ["git.js"]}
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "git",
-#         "description": (
-#             "执行 Git 操作。远程工作区（ssh://…）的命令发到服务器上跑。"
-#             "status 看本地改动（按仓库归拢）；diff 看差异；info 看分支/远端；"
-#             "log 看历史；show 看某版本的文件内容；add 暂存；unstage 取消暂存；"
-#             "discard 撤销工作区改动（不可恢复）；discard_all 整仓撤销；"
-#             "commit 提交；fetch / pull / push 同步远端；checkout 切分支；"
-#             "stash 藏起来；ignore 写 .gitignore；resolve 标记冲突已解决；"
-#             "repo_roots 列工作区下的仓库（工作区根不是仓库时要先调它）。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "action": {
-#                     "type": "string",
-#                     "enum": ["status", "diff", "info", "log", "show", "add",
-#                              "unstage", "discard", "discard_all", "commit",
-#                              "fetch", "pull", "push", "checkout", "stash",
-#                              "ignore", "resolve", "repo_roots",
-#                              "clean_scan", "clean_remove"],
-#                     "description": "要做的操作",
-#                 },
-#                 "path": {"type": "string",
-#                          "description": "目标路径（仓库内任意路径或仓库根），"
-#                                         "默认当前工作区"},
-#                 "targets": {
-#                     "type": "array", "items": {"type": "string"},
-#                     "description": "add / unstage / discard / commit 针对的具体路径，"
-#                                    "不填则整个 path",
-#                 },
-#                 "message": {"type": "string", "description": "commit 的提交说明"},
-#                 "rev": {"type": "string",
-#                         "description": "show / diff 用的版本，默认 HEAD"},
-#                 "branch": {"type": "string",
-#                            "description": "checkout / push 的分支名"},
-#                 "remote": {"type": "string",
-#                            "description": "pull / push 的远端名，默认 origin"},
-#                 "cached": {"type": "boolean",
-#                            "description": "diff 只看已暂存的改动（--cached）"},
-#                 "limit": {"type": "integer", "description": "log 取几条，默认 10"},
-#                 "name": {"type": "string",
-#                          "description": "ignore 要忽略的名字（不是完整路径）"},
-#                 "detach": {"type": "boolean",
-#                            "description": "ignore 时顺便 git rm --cached"
-#                                           "（已跟踪的光加忽略没用）"},
-#                 "all_workspaces": {
-#                     "type": "boolean",
-#                     "description": "discard_all 必须显式传 true（不可恢复）",
-#                 },
-#                 "recycle": {"type": "boolean",
-#                             "description": "clean_remove 本地默认只预览不删"
-#                                            "（git 没有回收站，传 false 才真删）；"
-#                                            "远程只能真删且不可恢复"},
-#                 "include_ignored": {"type": "boolean",
-#                                     "description": "status 是否包含被忽略的文件"},
-#                 "untracked": {"type": "boolean",
-#                               "description": "status 是否扫描未跟踪文件（默认 true）。"
-#                               "传 false 时只比 index，快一个数量级，"
-#                               "适合大仓库 / 多仓库工作区先出个首屏"},
-#                 "fresh": {"type": "boolean",
-#                           "description": "status 绕过后端内存快照、立刻重算。"
-#                           "写操作之后要看最新结果时传"},
-#                 "snap": {"type": "boolean",
-#                          "description": "status 使用内存快照（界面用）。"
-#                          "不传 = 现算，给出的是此刻的真实结果"},
-#                 "exclude_dirs": {
-#                     "type": "array", "items": {"type": "string"},
-#                     "description": "探测仓库根时跳过这些目录名",
-#                 },
-#             },
-#             "required": ["action"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "git",
         "description": (
-            "Run Git operations; for a remote workspace (ssh://…) commands run on the server. The action param says what each one does — repo_roots is the one to call first when the workspace root is not a repo."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -146,49 +67,45 @@ SCHEMA = {
                              "fetch", "pull", "push", "checkout", "stash",
                              "ignore", "resolve", "repo_roots",
                              "clean_scan", "clean_remove"],
-                    "description": "status = working tree status; diff = uncommitted diff; info = branch / remote / head; log = recent commits; show = one commit; add = stage paths; unstage = drop paths from the index; discard = throw away changes in paths; discard_all = throw away everything; commit = commit staged; fetch / pull / push = remote sync; checkout = switch branch or restore a path; stash = save / pop; ignore = append to .gitignore; resolve = pick a side for a conflict; repo_roots = list repos under the workspace; clean_scan / clean_remove = list / delete untracked files.",
+                    "description": "",
                 },
                 "path": {"type": "string",
-                         "description": "Target path (any path inside the repo or the repo root), default "
-                                        "the current workspace"},
+                         "description": ""},
                 "targets": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Specific paths for add / unstage / discard / commit; **pass an empty array** = the whole path",
+                    "description": "",
                 },
-                "message": {"type": "string", "description": "Commit message for commit"},
+                "message": {"type": "string", "description": ""},
                 "rev": {"type": "string",
-                        "description": "Revision for show / diff, default HEAD"},
+                        "description": ""},
                 "branch": {"type": "string",
-                           "description": "Branch name for checkout / push"},
+                           "description": ""},
                 "remote": {"type": "string",
-                           "description": "Remote name for pull / push, default origin"},
+                           "description": ""},
                 "cached": {"type": "boolean",
-                           "description": "diff only staged changes (--cached)"},
-                "limit": {"type": "integer", "description": "log: how many entries, default 10"},
+                           "description": ""},
+                "limit": {"type": "integer", "description": ""},
                 "name": {"type": "string",
-                         "description": "ignore: the name to ignore (not a full path)"},
+                         "description": ""},
                 "detach": {"type": "boolean",
-                           "description": "ignore also runs git rm --cached (ignoring an already tracked "
-                                          "file does nothing)"},
+                           "description": ""},
                 "all_workspaces": {
                     "type": "boolean",
-                    "description": "discard_all requires an explicit true (unrecoverable)",
+                    "description": "",
                 },
                 "recycle": {"type": "string",
-                            "description": "\"\" = the default (clean_remove only previews: git has no recycle bin; remote can only really delete and it is unrecoverable); \"true\" / \"false\" override it"},
+                            "description": ""},
                 "include_ignored": {"type": "string",
-                                    "description": "status only; \"\" = off, \"true\" = also list ignored files"},
+                                    "description": ""},
                 "untracked": {"type": "string",
-                              "description": "status only; \"\" = on (scan untracked files), \"false\" compares the index only — an order of magnitude faster, good for a big repo / multi-repo workspace's first screen"},
+                              "description": ""},
                 "fresh": {"type": "boolean",
-                          "description": "status: bypass the backend snapshot and recompute now. Pass it "
-                                         "to see the latest result after a write"},
+                          "description": ""},
                 "snap": {"type": "boolean",
-                         "description": "status: use the in-memory snapshot (UI use); **pass an empty string** = compute "
-                                        "now, the true result at this moment"},
+                         "description": ""},
                 "exclude_dirs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Directory names to skip when detecting repo roots",
+                    "description": "",
                 },
             },
             "required": ["action", "path", "targets", "message", "rev", "branch", "remote", "cached", "limit", "name", "detach", "all_workspaces", "recycle", "include_ignored", "untracked", "fresh", "snap", "exclude_dirs"],

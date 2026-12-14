@@ -44,8 +44,8 @@ function activeTab() {
   return S.tabs[S.activeSid] || null;
 }
 
-// 「↓ 回到底部」的显隐。真源只有 t.autoScroll：false（人手上翻、离底 80px 以上）
-// 才露出来。别在这里再量一次 scrollHeight —— 那正是 ensureTab 里
+// 「↓ 回到底部」的显隐。真源只有 t.autoScroll：false（人手上翻）才露出来。
+// 别在这里再量一次 scrollHeight —— 那正是 ensureTab 里
 // 「一帧最多量一次」要避免的强制同步布局，而同一个结论下面已经算过了。
 function paintSessDown(t) {
   if (!t || !t.downBtn) return;
@@ -98,7 +98,7 @@ function ensureTab(sid, title, ws) {
     scrollToBottomTo(t, true);
     paintSessDown(t);
     // 和任务台一致：跳完把焦点还给输入框，接着就能打字
-    const ip = $("input");
+    const ip = document.getElementById("input");
     if (ip) ip.focus();
   });
   panel.appendChild(down);
@@ -110,8 +110,8 @@ function ensureTab(sid, title, ws) {
     box, panelEl: panel, downBtn: down,
     // 待办：元素、当前条目、展开状态（每个标签各一份，互不干扰）
     todoEl: dock, todoItems: [], todoOpen: true,
-    // 输入区统一取 index.html 的全局元素（见 30-chat.js 的 $("input")）
-    input: null, sendBtn: null, compactBtn: null,
+    // 输入区统一取 index.html 的全局元素（见 30-chat.js 的 document.getElementById("input")）
+    input: null, sendBtn: null,
     running: false, controller: null, autoScroll: true,
     // 历史只铺一次：rendered 标记「这个面板里已经有内容了」，
     // loading 防止同一会话被并发拉两遍（快速连点两个标签时会撞上）。
@@ -133,11 +133,15 @@ function ensureTab(sid, title, ws) {
   if (!S.tabOrder.includes(key)) S.tabOrder.push(key);
   if ((ws || "") === (S.workspace || "")) persistOpenTabs();   // 开着的标签变了 → 记盘
 
-  // 跟随开关 `t.autoScroll` 只有三个写入点，**不再反推「这一脚是谁踢的」**：
+  // 跟随开关 `t.autoScroll` 只有这几个写入点，**不再反推「这一脚是谁踢的」**：
   //
-  //   ① 人手上翻（scrollTop 变小，且离底还有 80px 以上可滚）→ 关
+  //   ① 人手上翻 → 关：本文件的 scroll 监听（有真实输入，且 top 变小到
+  //      「离底 8px 以上」或「比程序自己写过的位置更靠上」）
   //   ② 人手滚回底部（离底 < 80px）→ 开
   //   ③ 切会话（30-chat.js 的 forceScrollToBottom）→ 无条件置 true
+  //   ④ 贴底每帧发现视口已经被拉上去（30-chat.js 的 `pinBoxBottom`）→ 关。
+  //      补的是「delta 先于 scroll 事件到」那一帧：那一帧不关，写回底就把人的
+  //      滚动吞掉了，人看到的是"往上翻又被拽回来"。
   //
   // 程序性滚动（贴底补齐、ResizeObserver 补滚、视野还原）**完全不参与判定**，
   // 它只让 `_lastTop` 跟着走；方向永远由「真实输入之后的那次 scroll」量出来。
@@ -145,8 +149,11 @@ function ensureTab(sid, title, ws) {
   // 猜漏一脚就永久丢跟随，而且思考期间时间窗被 reasoning 增量反复续期，
   // 用户的滚轮压根进不到主判据（症状：思考中怎么滚都上不去）。
   //
-  // 往上翻要求「真实输入」（250ms 内 wheel / touchmove / 拖滚动条 / 翻页键
-  // 打过点），往下到底则是无条件的 —— 详见下面 scroll 监听里的两条判据。
+  // 往上翻要求「真实输入」：wheel / touchmove / 翻页键打过序号（不会像时间窗那样
+  // 被主线程阻塞冲淡，见 `markUserScroll`），或者刚按过鼠标（拖滚动条）；
+  // 往下到底则是无条件的 —— 见下面 scroll 监听两条判据。
+  // 只剩 pointerdown（拖滚动条）用：wheel / 触摸 / 翻页键走 `_userSeq` 序号，
+  // 不看时间窗。拖拽只有按下那一次打点，没有序号可加（见上面那段）。
   const USER_SCROLL_WINDOW = 250;
   const nowP = () => (typeof performance !== "undefined" && performance.now)
     ? performance.now() : Date.now();
@@ -160,6 +167,10 @@ function ensureTab(sid, title, ws) {
   // 没人能把这个 false 恢复回来，一关就是永久的。
   const markUserScroll = (dy) => {
     t._userScrollAt = nowP();
+    // 序号版打点，给「人手上翻」用：`_userScrollAt` 是时刻，主线程被后台会话的
+    // 流式占住超过窗口就过期，判据随之失效。序号只增，由真正读它的那一侧
+    // （30-chat.js 的 `userPulledUp`、下面 scroll 监听）把 `_pinSeq` 追平来"用掉"。
+    box._userSeq = (box._userSeq || 0) + 1;
     if (dy !== -1) return;
     if (t.autoScroll === false) return;   // 已经停了就不再量（wheel 是高频事件）
     if (box.scrollHeight - box.scrollTop - box.clientHeight >= 80) {
@@ -175,9 +186,12 @@ function ensureTab(sid, title, ws) {
   }, { passive: true });
   box.addEventListener("touchmove", () => markUserScroll(0), { passive: true });
   // 桌面端拖滚动条不产生 wheel / touchmove，只有 pointerdown。
-  // 这个只打点不判方向：点一下空白处（选文字、点按钮）不该等于"用户上翻"，
-  // 真正的方向是紧接着那次 scroll 的位移。
-  box.addEventListener("pointerdown", () => markUserScroll(0), { passive: true });
+  // **只记位置、不碰 `_userScrollAt`**：点一下空白处（选文字、点按钮）不该打开
+  // 「用户上翻」的 250ms 窗口 —— 开着的话，紧接着内容变矮（md 从半截表格变完整、
+  // trimMessages 裁剪）让浏览器夹小 scrollTop，那次 `dy<0` 就被判成人手上翻，
+  // 跟随被永久关掉，之后内容再长、视口不动 = 用户说的「往上滚、钉不住底」。
+  // 真拖滚动条时由下面 ② 的 `_pointerAt` 认，效果不变。
+  box.addEventListener("pointerdown", () => { box._pointerAt = nowP(); }, { passive: true });
   box.addEventListener("keydown", (ev) => {
     // 只有这几类键真的会滚；其它按键（含输入法）一律不算。
     // 输入框不在 box 里（共用 composer），所以这里的 keydown 一定是消息区上的。
@@ -205,6 +219,11 @@ function ensureTab(sid, title, ws) {
       if (dy > 0) {
         if (gap < 80 && t.autoScroll !== true) {
           t.autoScroll = true;
+          // 恢复跟随这一下才清「程序写到哪」的记账：关跟随期间内容可能变短了，
+          // 旧落点比新落点更靠下，留着会让 `pinBoxBottom` 立刻把这次"滚到底"
+          // 误判成人手上翻（见 userPulledUp）。流式中每帧写底也会 dy>0，
+          // 那种情况不能清 —— 清了判据就隔一帧瞎一次。
+          box._pinTop = null;
           paintSessDown(t);
         }
         return;
@@ -212,10 +231,40 @@ function ensureTab(sid, title, ws) {
       // ② 往上滚 → 关跟随，但**必须**是真实输入触发的：内容变矮（交付时清正文、
       //    删气泡）会让浏览器把 scrollTop 夹小，那也是一次 dy<0，当成"用户上翻"
       //    就会把跟随永久关掉。
-      const ua = t._userScrollAt;
-      if (ua == null || nowP() - ua > USER_SCROLL_WINDOW) return;
-      // 贴底时上滚没有可滚空间，无条件关会让人轻轻动一下就永久失去跟随
-      if (gap >= 80 && t.autoScroll !== false) {
+      // 真实输入：滚轮 / 触摸 / 翻页键打过的序号还没被贴底那边追平，或者刚按过
+      // 鼠标（拖滚动条 —— 它只打 `_pointerAt` 不进序号，见上面 pointerdown 那段）。
+      // 序号这里读过就追平：这次 dy<0 不是人手上翻的话（内容变矮被夹），别把打点
+      // 留到下一次 clamp 里冒名。
+      const pa = box._pointerAt;
+      const byPointer = pa != null && nowP() - pa <= USER_SCROLL_WINDOW;
+      const bySeq = (box._userSeq || 0) > (box._pinSeq || 0);
+      box._pinSeq = box._userSeq || 0;
+      const byInput = byPointer || bySeq;
+      // 没有真实输入就不是人手上翻：内容变矮被浏览器夹小 scrollTop（交付时清正文、
+      // trimMessages 裁剪）、pinBoxBottom 每帧校正、ResizeObserver 补滚，都会让
+      // top 变小，这些都不算。
+      if (!byInput) return;
+      // 有真实输入时**不看 `_progAt`**：贴底跟随期间 `setBoxTop` 每写一次就把它刷成
+      // 「刚刚」（间隔≈0ms），拿它早退等于流式中把滚轮一律吞掉 —— 人往上翻、下一帧
+      // 又被写回底。delta 间隔超过 120ms（等工具、长停顿）时才偶尔进得来，所以症状
+      // 是「有时候能滚、有时候滚不动」。
+      //
+      // 贴底时上滚没有可滚空间，无条件关会让人轻轻动一下就永久失去跟随；
+      // 可贴底状态的 gap≈0，只认 `gap >= 80` 等于这个开关在流式中永远关不掉。
+      // 所以再加一条：确实被拉到程序自己写的位置（`_pinTop`，由 `setBoxTop` 记账）
+      // 上方去了，也算人手上翻。
+      const pin = box._pinTop;
+      const pulledUp = pin != null && top < pin - 4;
+      // 取证：人手这一下被认成什么样。ptr/seq 说明「有没有认出是人」，
+      // pulled 说明「有没有认成上翻」，auto 是这一刻的跟随开关 ——
+      // 三者一对就能分清是判据没认出人，还是认出来了又被贴底写回底。
+      rtScroll("scroll.human", "人手滚动", {
+        path: "human", dy: Math.round(dy), gap: Math.round(gap),
+        ptr: byPointer ? 1 : 0, seq: bySeq ? 1 : 0, pulled: pulledUp ? 1 : 0,
+        auto: t.autoScroll !== false ? 1 : 0,
+        leave: (box._userSeq || 0) - (box._pinSeq || 0),
+      });
+      if ((gap >= 8 || pulledUp) && t.autoScroll !== false) {
         t.autoScroll = false;
         paintSessDown(t);
       }
@@ -255,19 +304,28 @@ function switchTabByUser(key) {
     try { switchView("files"); } catch (e) { console.warn("切会话时切文件树失败", e); }
   }
   // 用户"主动点开一个会话"（标签栏 / 会话弹窗 / 待办跳转 / 任务台）和任务台左栏
-  // 点会话要同一个体感：任务台点一下就 dtLoadHistory 直接铺最近 20 条，主界面过去
-  // 只会看到「会话历史未加载」的占位，还得再点一下才出内容 —— 两边的差别只在
-  // lazy 这一个开关上（条数是同一口径：paintHistoryInto 用 UI_TAIL_MESSAGES = 20，
-  // 37-detached.js 的 DT_PAGE = 20），所以这里只清 lazy，让 switchTab 命中
-  // `needPaint && !t.lazy` → loadTabHistory → paintHistoryInto 自己拉历史。
-  // 不清程序路径（openAllTabs / loadCurrentSession 不走本函数），所以首屏的请求数
-  // 和现在完全一样，只有被点到的那个标签才多一次请求。
-  // 只处理没渲染过的：渲染过的清不清都走 forceScrollToBottom 那条分支，而它可能
-  // 停在用户上翻的位置，不动更安全。新建会话（25-tabs.js 的 newSessionInWorkspace）
-  // 也是 rendered = true，靠这个判断顺带避开「新会话明明没历史还要多拉一次」。
+  // 点会话要同一个体感。任务台在 dtOpenSession 里置 `DT.chat.forceBottom = true`
+  // （37-detached.js:2966 —— 置位后 dtLoadHistory 只要最新一页、dtPaintChat 强制
+  // 贴底，铺完即清），主界面这里对应两件事：
+  //
+  //   ① 清 lazy → 让 switchTab 命中 `needPaint && !t.lazy` → loadTabHistory →
+  //      paintHistoryInto 自己拉历史（条数是同一口径：UI_TAIL_MESSAGES = 20，
+  //      37-detached.js 的 DT_PAGE = 20）。只对没渲染过的清：渲染过的清不清都走
+  //      同一条分支，白多一次请求。新建会话（newSessionInWorkspace）是
+  //      rendered = true，靠这个判断顺带避开「新会话明明没历史还要多拉一次」。
+  //   ② 置 autoScroll = true → 无条件恢复跟随。这一条才是「点一下就回到底」的
+  //      来源：switchTab 尾部那次贴底判的是 `t.autoScroll !== false`，上翻过的
+  //      标签（autoScroll = false）切回来会停在原位、↓ 按钮还亮着，用户看到的就是
+  //      「点了没回到底」。任务台的 forceBottom 同样不看用户此前翻到哪。
+  //
+  // 只作用于**用户点到的那个标签**：程序性切换（openAllTabs / applyWorkspace /
+  // loadCurrentSession）不走本函数，所以后台标签各自翻到的位置不会被抹掉。
   if (key) {
     const t = S.tabs[key] || S.tabs[tabKey(key, S.workspace)];
-    if (t && !t.rendered) t.lazy = false;
+    if (t) {
+      if (!t.rendered) t.lazy = false;
+      t.autoScroll = true;
+    }
   }
   return switchTab(key);
 }
@@ -275,7 +333,9 @@ function switchTabByUser(key) {
 // 切到某个会话。不重建，只切 display。
 // key 是 tabKey(sid, ws) —— 调用方可以只给 sid（等价于当前工作区那个），
 // 也可以直接给 key。
-function switchTab(key, keepScroll) {
+// 第二个形参 keepScroll 已于 2026-12-09 删掉：它唯一的消费者是下面那次「切过去
+// 滚到底」，而那处现在改成只在自己跟随态下跳一次。5 个调用点从来都是单参调用。
+function switchTab(key) {
   if (!key) return;
   const t = S.tabs[key] || S.tabs[tabKey(key, S.workspace)];
   if (!t) return;
@@ -303,31 +363,50 @@ function switchTab(key, keepScroll) {
   }
 
   // 面板显示：只留一个（这段不能因为 prev === sid 就跳过，
-  // 否则 loadCurrentSession / openAllTabs 那条路径下永远没人设 display）
+  // 否则 loadCurrentSession / openAllTabs 那条路径下永远没人设 active 类）。
+  //
+  // 只切一个类名，**不碰 display / visibility**：那两者会让隐藏期间的行不参与渲染，
+  // 切回来时 scrollHeight 是估高的假值，贴底就贴到假底部再被校正一次（「从第一行
+  // 闪到底」）。CSS 里用 z-index 叠放 + 不透明背景把非当前面板盖住（style.css 的
+  // .sess-body）。同理，这里也不写任何「归零补偿」——下面 forceScrollToBottom /
+  // paintHistoryInto 的既有滚动就够了。
   for (const id of S.tabOrder) {
     const tt = S.tabs[id];
-    if (tt && tt.panelEl) tt.panelEl.style.display = (id === sid ? "flex" : "none");
+    if (!tt || !tt.panelEl) continue;
+    const on = id === sid;
+    tt.panelEl.classList.toggle("active", on);
+    // 被盖住那层别让 Tab 键走进去（点击已由 pointer-events:none 挡住）。
+    // inert 只影响交互，不影响渲染/布局，所以不会把行变成「跳过渲染」。
+    try { tt.panelEl.inert = !on; } catch (e) { /* 老浏览器没有就算了 */ }
   }
   updateTabBar();
-  // 智能体选择器跟着切：每个会话各用各的模式（见 30-chat.js 的 syncModeBar）
-  if (typeof syncModeBar === "function") syncModeBar();
-  // 带子上「当前会话默认展开、别的会话折叠」，切完立刻重画一次 —— 不然要等
-  // 下一拍轮询（PD_MS=2s），人切过去会看到展开态还停在上一处。
-  // 先把人手动点过的展开 / 折叠作废，否则上一处的选择会跟着带到这个会话来。
-  if (typeof pdForget === "function") pdForget();
-  if (typeof pdKick === "function") pdKick();
+  // 智能体选择器、待办带都跟着会话走，但它们是**独立面板**的重画：放在首屏
+  // 的下一帧做就够了 —— 点下去那一刻标签已经高亮，这两块晚一帧没人看得出来，
+  // 省的却是同一帧里的两次整块重排（这帧还要隐藏所有面板、把目标面板显示出来）。
+  // 带子上「当前会话默认展开、别的会话折叠」，所以要重画一次，不然要等下一拍
+  // 轮询（PD_MS=2s）才更新；pdForget 作废人手动点过的展开/折叠，必须排在最前。
+  afterFrame(() => {
+    if (S.activeSid !== sid) return;     // 这一帧里又切走了，别去重画别人的面板
+    if (typeof pdForget === "function") pdForget();
+    if (typeof syncModeBar === "function") syncModeBar();
+    if (typeof pdKick === "function") pdKick();
+  });
 
   // ---- 滚动到底 ----
-  // 这里是最容易出错的一段，踩过两次：
-  //   1) 面板刚从 display:none 变 flex 时，浏览器还没重排，读 scrollHeight
-  //      拿到的是 0（或旧值），赋值 scrollTop=0 就等于「停在第一行」。
-  //   2) 只延一帧也不够：图片、表格、代码块会把高度继续撑开，第一帧量到的
-  //      高度偏小，滚不到真正的底部。
-  // 所以做三件事：
-  //   · 立刻滚一次（已经把历史铺过的标签，这一下就够）
-  //   · 双 rAF 再滚（等重排 + 等撑高）
-  //   · 用 ResizeObserver 盯住内容高度，一旦再变高就补滚
-  //     （异步图片加载完、Markdown 表格渲染晚一拍都能覆盖到）
+  // 切过去只「一帧到位」：以前这里是 forceScrollToBottom(t, keepScroll)，它走完整档
+  // 的 rAF 循环（最多 300ms 每帧校正一次）—— 从一个翻了很久历史的标签切回来，
+  // 看到的是内容连续往上掠，而不是一下子到位；它还会把 t.autoScroll 强置 true，
+  // 把「这个标签本来上翻着」也一并抹掉。现在主界面的贴底已经全是一次写到位
+  // （scrollBoxToEnd 不再分档），这里更不需要循环。
+  //
+  // 现在只看它自己的跟随状态：跟随才贴，一次写完。而「用户点了这个标签」这个
+  // 情形由 switchTabByUser 提前置 `t.autoScroll = true`（见那个函数里 ② 那段
+  // 注释），所以点一下必然落到「跟随」这一侧 —— 下面这道判据真正保护的只是
+  // **程序性**切换（openAllTabs / applyWorkspace / loadCurrentSession）：那些
+  // 不该把后台标签各自翻到的位置抹掉。
+  //
+  // 首屏那两条路径（paintHistoryInto / paintTail）仍用 forceScrollToBottom ——
+  // 那里铺完历史就该在底部，且需要完整档兜「图片、表格晚一拍撑高」。
   const needPaint = !t.rendered && !t.loading;
   if (needPaint && !t.lazy) {
     loadTabHistory(t);      // 铺完历史后 paintHistoryInto 会自己滚
@@ -336,7 +415,12 @@ function switchTab(key, keepScroll) {
     if (t.lazy && !t.rendered) showLazyHint(t);
     // 已经铺过历史的标签：把可能残留的占位摘掉（旧版本遗留 / 异步铺完后没清）
     if (t.rendered) hideLazyHint(t);
-    forceScrollToBottom(t, keepScroll);
+    // jumpBoxBottom 是无条件写 scrollTop = scrollHeight、内部不看 autoScroll，
+    // 所以「跟随态才贴」这条判据必须留在这里：漏掉就会把上翻过的标签也拽到底，
+    // ↓ 按钮和它自己的位置就都没了。
+    if (t.autoScroll !== false && t.box && typeof jumpBoxBottom === "function") {
+      jumpBoxBottom(t.box);
+    }
   }
   // 切过来的这个标签可能本来就「停在上翻位置」（在 A 里翻了历史，切到 B 再切回来）：
   // 按钮要按它自己的 autoScroll 立刻归位，不能等下一次滚动才出现。
@@ -349,7 +433,7 @@ function switchTab(key, keepScroll) {
   // 再叠「正在生成」的占位文字 —— 反过来的话占位会被 syncComposerEnabled
   // 覆盖成"说点什么…"，看上去像空闲，其实正在生成。
   if (typeof syncComposerEnabled === "function") syncComposerEnabled();
-  const sb = $("sendBtn"), ip = $("input");
+  const sb = document.getElementById("sendBtn"), ip = document.getElementById("input");
   if (sb) {
     sb.classList.toggle("stop", !!t.running);
     sb.textContent = t.running ? "停止" : "发送";
@@ -359,6 +443,19 @@ function switchTab(key, keepScroll) {
       ip.placeholder = "正在生成…（点「停止」可中断）";
     }
     try { ip.focus(); } catch (e) { }
+  }
+
+  // 会话区已经是任务台界面（`.board.in-panel`，见 37-detached.js 的 dtEmbedInto）：
+  // 点标签就等于让 #bdChat 重铺成那个会话。#sessPanels 已经藏了，不切的话
+  // 右栏还停在上一会话 —— 用户点的动作看上去完全没生效。
+  if (typeof dtSelect === "function" && t.sid) {
+    const bd = $("board");
+    if (bd && bd.classList.contains("in-panel")) {
+      try {
+        const p = dtSelect({ kind: "chat", ws: t.ws, id: t.sid });
+        if (p && p.catch) p.catch(() => { /* 切不过去就保持原样 */ });
+      } catch (e) { /* 同上 */ }
+    }
   }
 }
 
@@ -430,39 +527,170 @@ async function refreshTabTitle(t) {
   } catch (e) { /* 拉不到就沿用旧名，不影响这一轮 */ }
 }
 
+/**
+ * 一条会话标签的外壳。**只建一次**，之后由 paintSessTab 改文字和 class。
+ *
+ * 以前 renderTabBar 是 `bar.innerHTML = ""` 全量重建：十几个标签就是上百个
+ * 节点拆了再建，而这行跑在点击之后、历史请求回来之前 —— 切会话那一下的
+ * 卡顿主要来自这里（任务台左栏早就是增量改 class 的，所以它顺）。
+ * 子节点顺序固定（待答「!」→ 模式图标 → 名字 → 时长 → 停止 → 关闭），有无靠
+ * display 切，不增删节点，浏览器也就不会重排整排。时长和停止只在生成中出现，
+ * 口径跟任务台左栏的 .bd-time / .bd-stop 一致。
+ */
+function makeSessTab(key) {
+  const d = document.createElement("div");
+  d.className = "sess-tab";
+  const q = document.createElement("span");
+  q.className = "sess-ask";
+  q.textContent = "!";
+  q.title = "这个会话在等你答题";
+  q.style.display = "none";
+  // 模式清单还没拿到（/api/modes 慢或失败）就不画：否则一排标签前全挂 💬，
+  // 看着像每个会话都跑在同一个模式上，比不画更容易误导
+  const ic = document.createElement("span");
+  ic.className = "ico";
+  ic.style.display = "none";
+  const nm = document.createElement("span");
+  nm.className = "nm";
+  // 已跑多久：只在生成中显示，文本由 paintSessTabTime 按 runT0 算。
+  // 节点先建好、之后只改 textContent（理由同上：增删节点会让整排重排）
+  const tm = document.createElement("span");
+  tm.className = "tm";
+  tm.style.display = "none";
+  // 停止：停的是**这个标签自己的**会话（stop 的第二参），不是当前前台那个 ——
+  // 后台标签还在跑时才最需要它，那时前台根本不是它
+  const st = document.createElement("span");
+  st.className = "st";
+  st.textContent = "■";
+  st.title = "停止这个会话";
+  st.style.display = "none";
+  st.addEventListener("click", (e) => {
+    e.stopPropagation();            // 别顺带把这个标签切到前台
+    const tt = S.tabs[key];
+    if (tt) stop("tab", tt);
+  });
+  const x = document.createElement("span");
+  x.className = "x";
+  x.textContent = "×";
+  x.title = "关闭这个标签（不影响会话内容）";
+  x.addEventListener("click", (e) => { e.stopPropagation(); closeTab(key); });
+  d.appendChild(q);
+  d.appendChild(ic);
+  d.appendChild(nm);
+  d.appendChild(tm);
+  d.appendChild(st);
+  d.appendChild(x);
+  d._ask = q;
+  d._ico = ic;
+  d._nm = nm;
+  d._tm = tm;
+  d._st = st;
+  d.addEventListener("click", () => switchTabByUser(key));
+  d.addEventListener("auxclick", (e) => { if (e.button === 1) closeTab(key); });  // 中键关闭
+  // 右键菜单：加载历史 / 关闭
+  d.addEventListener("contextmenu", (e) => openSessTabMenu(e, key));
+  return d;
+}
+
+/** 把一条标签的数据刷到它已经存在的节点上。写法上只碰值变了的字段。 */
+function paintSessTab(d, key, t) {
+  const active = key === S.activeSid;
+  if (d.classList.contains("active") !== active) d.classList.toggle("active", active);
+  // 名字 / 模式 / 在跑 / 在等人答题：判据与弹窗、任务台共用一份（00-core.js sessMeta）
+  const meta = sessMeta({
+    id: t.sid,
+    title: tabLiveTitle(t),
+    agent: t.agent,
+    running: t.running,
+    ask: !!(S.asks && S.asks.has(sessAskKey(t.sid, t.ws))),
+  });
+  // 并行工作区：不同工作区的会话并排显示，悬停能看到属于哪个项目
+  const tip = meta.name + (meta.mode.name ? " · " + meta.mode.name + "模式" : "") +
+    (t.ws ? "\n" + t.ws : "");
+  if (d.title !== tip) d.title = tip;
+
+  // 模型在等用户答题：标一颗「!」。以前只有任务台左栏看得出来，用户坐在这排
+  // 标签上根本不知道别的会话在等他，只能干等到超时
+  const askShow = meta.ask ? "" : "none";
+  if (d._ask.style.display !== askShow) d._ask.style.display = askShow;
+
+  const icShow = meta.mode.name ? "" : "none";
+  if (d._ico.style.display !== icShow) d._ico.style.display = icShow;
+  if (meta.mode.name) {
+    const ch = meta.mode.icon || "💬";
+    if (d._ico.textContent !== ch) d._ico.textContent = ch;
+    const it = meta.mode.name + "模式";
+    if (d._ico.title !== it) d._ico.title = it;
+  }
+
+  // 后台标签还在生成 → 名字前加个转圈提示，否则用户不知道它没结束
+  const nm = (meta.running ? "● " : "") + meta.name;
+  if (d._nm.textContent !== nm) d._nm.textContent = nm;
+
+  // 生成中才显示时长与停止（口径同任务台左栏：running 为假就一起收起）。
+  // 显隐这一下必须在这里做：settle 之后没人会再调 paintSessTab，
+  // 只靠节拍的话按钮会留在屏幕上直到下一次重画
+  const show = meta.running ? "" : "none";
+  if (d._tm.style.display !== show) d._tm.style.display = show;
+  if (d._st.style.display !== show) d._st.style.display = show;
+  if (meta.running) paintSessTabTime(d, t);
+}
+
+/** 把「这一轮跑了多久」写到标签上。起点由 setBtnRunning 按 running 边沿维护。 */
+function paintSessTabTime(d, t) {
+  if (!d || !d._tm) return;
+  const s = fmtDur(Math.max(0, Date.now() - (t.runT0 || Date.now())));
+  if (d._tm.textContent !== s) d._tm.textContent = s;
+}
+
+// 生成中的标签逐秒走时长。**一条**定时器扫账本，只改 textContent 和已有节点的
+// 显隐，不重建、不重排；没有正在跑的标签时第一圈就返回（绝大多数时间都这样）。
+let TAB_TIME_TIMER = 0;
+function tickTabTimes() {
+  const bar = tabBarEl();
+  const els = bar && bar._tabEls;
+  if (!els || !els.size) return;
+  for (const pair of els) {
+    const key = pair[0], d = pair[1];
+    const t = S.tabs[key];
+    if (!t || !t.running) continue;   // 空闲标签连 fmtDur 都不调
+    paintSessTabTime(d, t);
+  }
+}
+function ensureTabTimeTimer() {
+  if (TAB_TIME_TIMER) return;
+  TAB_TIME_TIMER = setInterval(tickTabTimes, 1000);
+}
+ensureTabTimeTimer();
+
 function renderTabBar() {
   const bar = tabBarEl();
   if (!bar) return;
-  bar.innerHTML = "";
+  // key → 节点，存在容器上：这是"上次画成什么样"的账本，也是增量的依据。
+  const els = bar._tabEls || (bar._tabEls = new Map());
+  const seen = new Set();
+  let prev = null;
   for (const key of S.tabOrder) {
     const t = S.tabs[key];
     if (!t) continue;
     // 别的工作区来的标签只在它自己的项目里显示（见 hideTabsOfOtherWs）：
     // 会话本身还在后台跑，这里只是不画出来
     if (t.hidden) continue;
-    const d = document.createElement("div");
-    d.className = "sess-tab" + (key === S.activeSid ? " active" : "");
-    // 并行工作区：不同工作区的会话并排显示，悬停能看到属于哪个项目
-    d.title = tabLiveTitle(t) + (t.ws ? "\n" + t.ws : "");
-
-    const nm = document.createElement("span");
-    nm.className = "nm";
-    // 后台标签还在生成 → 名字前加个转圈提示，否则用户不知道它没结束
-    nm.textContent = (t.running ? "● " : "") + tabLiveTitle(t);
-    d.appendChild(nm);
-
-    const x = document.createElement("span");
-    x.className = "x";
-    x.textContent = "×";
-    x.title = "关闭这个标签（不影响会话内容）";
-    x.addEventListener("click", (e) => { e.stopPropagation(); closeTab(key); });
-    d.appendChild(x);
-
-    d.addEventListener("click", () => switchTabByUser(key));
-    d.addEventListener("auxclick", (e) => { if (e.button === 1) closeTab(key); });  // 中键关闭
-    // 右键菜单：加载历史 / 关闭
-    d.addEventListener("contextmenu", (e) => openSessTabMenu(e, key));
-    bar.appendChild(d);
+    seen.add(key);
+    let d = els.get(key);
+    if (!d) { d = makeSessTab(key); els.set(key, d); }
+    paintSessTab(d, key, t);
+    // 位置对不上才动 DOM（顺序由 S.tabOrder 决定，拖拽/切工作区会变）
+    const want = prev ? prev.nextSibling : bar.firstChild;
+    if (d !== want) bar.insertBefore(d, want || null);
+    prev = d;
+  }
+  // 关掉的、被 hidden 掉的：从账本和 DOM 里一起摘
+  for (const pair of Array.from(els)) {
+    const key = pair[0], d = pair[1];
+    if (seen.has(key)) continue;
+    els.delete(key);
+    if (d.parentNode === bar) bar.removeChild(d);
   }
 
   // 这里以前挂过一颗「全部关闭」：标签一多就占地方，还容易误点把整排关光。
@@ -472,13 +700,18 @@ function renderTabBar() {
   // 一个标签都没画出来（全关光了 / 只剩别的项目的隐藏标签）→ 给一个「＋ 新建会话」。
   // 以前这种情况标签栏是**一片空白**：用户得先点顶部「会话」，再点弹窗里的 ＋，
   // 才知道怎么开新会话。标签栏空着就该自带出口。
-  if (!bar.querySelector(".sess-tab")) {
-    const add = document.createElement("div");
-    add.className = "sess-tab sess-tab-add";
-    add.textContent = "＋ 新建会话";
-    add.title = "在当前工作区新建一个会话";
-    add.addEventListener("click", () => { newSessionInWorkspace(); });
-    bar.appendChild(add);
+  const add = bar.querySelector(".sess-tab-add");
+  if (!seen.size) {
+    if (!add) {
+      const a = document.createElement("div");
+      a.className = "sess-tab sess-tab-add";
+      a.textContent = "＋ 新建会话";
+      a.title = "在当前工作区新建一个会话";
+      a.addEventListener("click", () => { newSessionInWorkspace(); });
+      bar.appendChild(a);
+    }
+  } else if (add) {
+    add.parentNode.removeChild(add);
   }
 }
 
@@ -578,11 +811,16 @@ function resetAllTabs() {
 // 一旦让出主线程，别的代码（后台标签的流事件、用户再点一次）就会把消息写错地方。
 function loadTabHistory(tab) {
   if (!tab || tab.rendered || tab.loading) return;
-  // 坑：这里过去会自己置 tab.loading = true 再调 paintHistoryInto，而后者开头
-  // 有 `if (tab.loading) return false` —— 于是历史一条都没铺，finally 里还把
-  // tab.rendered 标记成了 true。表现就是「第一次打开会话是空白、之后每次切都
-  // 停在第 1 行」。loading / rendered 全部交给 paintHistoryInto 自己维护。
-  if (typeof paintHistoryInto === "function") paintHistoryInto(tab);
+  // 历史由 #bdChat 自己拉：会话区已内嵌任务台（见 37-detached.js 的 dtEmbedInto），
+  // 真正铺消息的是 dtSelect → dtLoadHistory。这里只把标记翻转过来，表示"这个标签
+  // 已经交给任务台了"，别再去铺 #sessPanels 里那套已经藏掉的面板。
+  // 以前这里是 paintHistoryInto(tab)：那套 DOM 现在仍能工作，但没有任何人看得见，
+  // 白铺一屏节点还会跟 #bdChat 抢同一个会话的渲染顺序。
+  tab.loading = true;
+  tab.rendered = true;
+  tab.lazy = false;
+  hideLazyHint(tab);
+  tab.loading = false;
 }
 
 // 惰性标签的占位：告诉用户历史没加载、怎么加载。
@@ -616,19 +854,27 @@ function hideLazyHint(t) {
 // 右键菜单里「加载会话历史」的实现
 function loadHistoryNow(t) {
   if (!t) return;
-  if (t.rendered) { t.lazy = false; hideLazyHint(t); return; }
   t.lazy = false;
+  t.rendered = true;
   hideLazyHint(t);
-  if (typeof paintHistoryInto === "function") paintHistoryInto(t);
+  // 让 #bdChat 重新铺这个会话：走和点左栏一样的那条路，不另开一套。
+  if (typeof dtSelect === "function" && t.sid) {
+    const bd = $("board");
+    if (bd && bd.classList.contains("in-panel")) {
+      try {
+        const p = dtSelect({ kind: "chat", ws: t.ws, id: t.sid });
+        if (p && p.catch) p.catch(() => { /* 切不过去就保持原样 */ });
+      } catch (e) { /* 同上 */ }
+    }
+  }
 }
 
 // 标签的右键菜单。
 // 注意名字不能叫 openTabMenu —— 80-editor.js 里已经有一个（编辑器文件标签用），
 // 脚本按序加载、后定义覆盖前面的，重名会让编辑器标签右键菜单整个失效。
 //
-// 菜单项**不再手写**：和任务台左栏共用 boardMenuItems（37-detached.js）。
-// 以前这里只有加载历史 / 关闭 / 删除三项，同一个应用里右键两次得到两套菜单，
-// 用户只能靠记。两个宿主差的只是"动作落到哪套对象上"。
+// 菜单项不在这里手写：和任务台左栏共用 boardMenuItems（37-detached.js），
+// 两个宿主差的只是"动作落到哪套对象上"（这里 noClose，关闭走下面的 closeTab）。
 function openSessTabMenu(ev, key) {
   const t = S.tabs[key];
   if (!t) return;
@@ -643,10 +889,12 @@ function openSessTabMenu(ev, key) {
     // 主界面没有终端面板：给了「新建终端」只会得到一个看不见的作业，
     // 点下去像"没反应"，比没有这一项更糟。
     allowTerm: false,
-    // 新建 / 删除必须走主界面自己那套：会话列表、标签栏、面板要一起刷，
+    // 「关闭会话」是任务台左栏那套（只从列表里拿掉）；主界面这边关掉标签就够了，
+    // 菜单下面还有专门的「关闭 / 关闭其他」，两样同时出现只会让人犹豫点哪个。
+    noClose: true,
+    // 新建必须走主界面自己那套：会话列表、标签栏、面板要一起刷，
     // 不能只动任务台的 DT.items。
     onNewSession: () => { if (typeof newSessionInWorkspace === "function") newSessionInWorkspace(); },
-    onDeleteChat: () => deleteSessionSoft(t),
   }) : [];
 
   // 标签专属（任务台那边没有"标签"这个概念）
@@ -683,33 +931,6 @@ function openSessTabMenu(ev, key) {
   if (typeof dtMenu === "function") dtMenu(ev.clientX, ev.clientY, items);
 }
 
-/**
- * 删除一个会话：**软删除**，不弹确认。
- *
- * 后端只把 `sessions/<sid>.json` 挪进 `sessions/old/` —— 列表里立刻消失、
- * 文件还在，想捞回来自己去文件夹拿。所以这里不拦 confirm：拦一道反而像"真删"。
- *
- * 移除标签必须走 closeTab：它会 abort 掉正在生成的流、摘掉 DOM、把 openTabs
- * 存盘；直接删 DOM 的话刷新后标签栏里还会留着这个会话。
- */
-async function deleteSessionSoft(t) {
-  if (!t) return;
-  const key = t.key;
-  const ws = t.ws || S.workspace || "";
-  const sid = t.sid;
-  try {
-    const r = await api("/api/sessions/delete", { id: sid }, { ws });
-    S.sessions = (r && r.sessions)
-      ? r.sessions
-      : (S.sessions || []).filter((s) => s.id !== sid);
-    closeTab(key);
-    persistOpenTabs();
-    renderTabBar();
-    toast("已挪到 sessions/old（文件还在）");
-  } catch (e) {
-    toast("删除失败：" + e.message, true);
-  }
-}
 
 // 当前工作区开着的会话 sid 列表（按标签栏顺序）。写进 save.json 的就是它。
 function snapshotOpenTabs(ws) {
@@ -755,24 +976,77 @@ function persistOpenTabs(immediate) {
   _saveTabsTimer = setTimeout(_flushOpenTabs, 400);   // 防抖：连开连关时别写几十遍
 }
 
-// 按「上次开着的标签」恢复标签栏（登录 / 换工作区时调用）。
+// ai 从会话列表里挑「最近」的一个：用户最后点发送的时刻（sent）最大的那个。
+// 同值（从没发过消息的新会话都是 0）时比 updated，再相同就取列表里靠前的
+// （后端已按 sent 排过序）。为什么不用后端的 `active`：那是"后端最后操作的
+// 那个"，切工作区 / 后台跑完一轮都会动它，跟"人最后用的是哪个"不是一回事。
+function pickRecentSession(list) {
+  let best = null;
+  for (const s of (list || [])) {
+    if (!s || !s.id) continue;
+    if (!best) { best = s; continue; }
+    const a = Number(s.sent || 0), b = Number(best.sent || 0);
+    if (a > b) { best = s; continue; }
+    if (a === b && Number(s.updated || 0) > Number(best.updated || 0)) best = s;
+  }
+  return best;
+}
+
+// ai 打开工作区（首屏刷新 / 切工作区）时这个工作区一个可见标签都没有 →
+// 自动开一个：有会话就开最近那个，一个会话都没有就新建。
+// 用户手动把标签全关光后也走这条（标签栏不留空白）。
 //
-// 这里以前叫 openAllTabs 的做法是**给每个会话都建一个标签**，导致关掉的
-// 标签一刷新就全回来。现在规则很干脆：
-//   · 只恢复 save.json 里的 openTabs；
-//   · openTabs 为空（第一次用 / 用户关光了）→ 只开**当前活动会话**一个，
-//     且不许自动新建 —— 新建会话是用户的动作（会话弹窗里点「＋」）。
+// 只认「本工作区 + 可见」的标签：别的项目的标签是隐藏的，不算数。
+// 新建要走一趟网络，所以按工作区记在途标记 —— 同一个工作区连点两下不会建出
+// 两个会话，也不挡住别的工作区各自补自己的（它们各补各的，互不相干）。
+const _fallbackBusy = new Set();
+async function openSessionFallback() {
+  // 独立窗口（?detached=log / board）不补：那里的标签栏整个是藏起来的，
+  // 补一个只会白拉一趟历史 —— 这个工作区真有会话时甚至白建一个。
+  if (typeof DETACHED_LOG !== "undefined" && DETACHED_LOG) return null;
+  if (typeof DETACHED_BOARD !== "undefined" && DETACHED_BOARD) return null;
+  const ws = S.workspace || "";
+  if (!ws) return null;
+  const mine = () => S.tabOrder.some((k) => {
+    const t = S.tabs[k];
+    return t && !t.hidden && (t.ws || "") === ws;
+  });
+  if (mine()) return null;              // 已经有标签：用户手快 / 上一轮刚补上
+  // 会话列表在这里**同步**取：下面要 await，期间 S.sessions 可能换成别的工作区的
+  const recent = pickRecentSession(S.sessions);
+  if (recent) {
+    const t = ensureTab(recent.id, tabTitleFor(recent.id), ws);
+    if (!t) return null;
+    switchTabByUser(t.key);             // 清 lazy → 铺历史，并切到文件树视图
+    // 立即写盘（不等 400ms 防抖）：紧接着刷新页面时 openTabs 里已经有它了
+    persistOpenTabs(true);
+    renderTabBar();
+    return t;
+  }
+  if (_fallbackBusy.has(ws)) return null;
+  _fallbackBusy.add(ws);
+  try {
+    return await newSessionInWorkspace();
+  } finally {
+    _fallbackBusy.delete(ws);
+  }
+}
+
+// 按「上次开着的标签」恢复标签栏（登录时调用）。
+//
+// 规则：
+//   · 有 openTabs 就只恢复那些（叉掉过的不会自己冒回来）；
+//   · 一个都没恢复出来（第一次用 / 用户关光了 / 会话被删光）→ 交给
+//     openSessionFallback()：开最近那个会话，一个都没有就新建一个。
 // 别的项目的面板仍然是隐藏而不销毁（见 hideTabsOfOtherWs）。
 function openAllTabs(restored) {
   // restored 是 save.json 里读出来的 openTabs（10-login.js / 20-workspace.js 传）；
   // 不传就退回内存里的 S.openTabs。
   //
-  // 「空数组」和「没有这个字段」必须区别对待 —— 踩过这个坑：
-  //   空数组 []  = 用户主动把标签全关光了，**不许**再自动开任何标签，
-  //                否则就是"我明明关了它自己又冒出来"；
-  //   字段缺失   = 老版本 save.json / 第一次用，才用 backend 的 active 兜一个。
+  // 空数组和字段缺失都只表示"这次没有要恢复的标签"，接下来由兜底决定开哪个
+  // （以前刻意区分两者：空数组 = 用户关光了就留空，结果关光再刷新就是一片空白。
+  //  现在关光也补一个，所以那个区分没有意义了）。
   const raw = Array.isArray(restored) ? restored : (S.openTabs || []);
-  const explicit = Array.isArray(restored) || Array.isArray(S.openTabs);
   if (raw.length) {
     // meta 里有标题就用带条数的标题，没有就退回 sid
     const meta = {};
@@ -784,15 +1058,12 @@ function openAllTabs(restored) {
     }
   }
 
-  // 兜底只在「从来没记过」时用：打开后端认为的活动会话 —— 它一定存在，
-  // 不会凭空造会话。用户关光了（explicit 且空）就老老实实留空。
-  // 会话被全部删除后后端 active 为空串、S.sessions 是空数组，这里自然也什么都不开。
+  // 兜底：一个标签都没恢复出来（第一次用 / 用户关光了 / 会话删光了）→
+  // 自动开一个。有会话就开最近那个、一个都没有就新建（见 openSessionFallback）。
+  // 以前这里是「显式空数组就留空」+「开后端 active 那个」：前者让标签栏一片
+  // 空白等着用户自己找入口，后者打开的未必是用户最后用的那个。
   const noneMine = !S.tabOrder.some((k) => (S.tabs[k] || {}).ws === S.workspace);
-  if (noneMine && !explicit) {
-    const act = (S.sessions || []).find((s) => s.active);
-    const stillExists = act && (S.sessions || []).some((x) => x.id === act.id);
-    if (stillExists) ensureTab(act.id, act.title + " · " + act.messages + " 条", S.workspace);
-  }
+  if (noneMine) openSessionFallback();
   S.openTabs = [];
   // 目标标签：优先原来那个，没有就用当前工作区的第一个。
   //
@@ -817,7 +1088,9 @@ function openAllTabs(restored) {
 // 切工作区后：把别的工作区的会话标签从标签栏摘掉，只留当前工作区的。
 // 注意是「隐藏」不是「销毁」——
 //   · 不 abort 它们的 AbortController：切走时正在生成的回复继续跑完；
-//   · 不移除 DOM：流事件还在往那些面板里写，移掉就丢内容了；
+//   · 不移除 DOM、也不把它 display:none：流事件还在往那些面板里写，而且
+//     display:none 会让行不参与渲染、切回来时 scrollHeight 变成估高的假值
+//     （见 style.css 的 .sess-body）。这里只摘掉 active 类，靠叠放盖住；
 //   · 只是不显示、不进标签栏，切回那个工作区时自然又出现。
 // 这一条和 resetTabsOfWs 的区别：那个是真销毁（退出/重登时用），这里是视图层过滤。
 function hideTabsOfOtherWs(ws) {
@@ -826,10 +1099,29 @@ function hideTabsOfOtherWs(ws) {
     const t = S.tabs[key];
     if (!t) continue;
     const mine = (t.ws || "") === ws;
-    if (t.panelEl) t.panelEl.style.display = "none";   // 全部先收起，等下 switchTab 点亮当前那个
+    if (t.panelEl) t.panelEl.classList.remove("active");   // 全部先收起，等下 switchTab 点亮当前那个
     if (!mine) t.hidden = true; else t.hidden = false;
   }
   // 当前活动标签如果属于别的工作区，就地清掉，让 openAllTabs 重新选一个
   if (S.activeSid && (S.tabs[S.activeSid] || {}).hidden) S.activeSid = "";
   openAllTabs();   // 这里消费 S.openTabs（调用方刚按新工作区从 save.json 读进来的）
 }
+
+// ---------------------------------------------------------------------------
+// 卡顿归因：把「一次能建/铺几秒」的两个阶段套进 rtCur
+//
+// 在文件末尾统一包，而不是改函数体 —— 这两个函数都有多个 return，包一层不会
+// 漏分支，也不会把原逻辑搅乱。包完改的是全局绑定，同文件里按名字调用一样走新值。
+// ---------------------------------------------------------------------------
+(function () {
+  const rawEnsure = ensureTab;
+  ensureTab = function (sid, title, ws) {
+    const self = this, args = arguments;
+    return rtCur("ensure", function () { return rawEnsure.apply(self, args); });
+  };
+  const rawHist = loadHistoryNow;
+  loadHistoryNow = function (t) {
+    const self = this, args = arguments;
+    return rtCur("hist", function () { return rawHist.apply(self, args); });
+  };
+})();

@@ -87,9 +87,8 @@ _last_reload: float = 0.0      # 上次真重载的时间（time.time()）
 # 内置工具名：由 agent_actions 在导入时登记进来。
 # 为什么需要它：插件和内置撞名时 all_schemas 会静默丢掉插件那份
 # （内置优先），但插件仍然占着 _tools 里的名字 —— 于是那个插件工具
-# 变成永远不会被调用到的死代码，还没人知道。code_search 的
-# code_search 的 find_symbol 就是这样埋着的（后来把内置那份改名成
-# locate_symbol 才解开）。这里记下来，加载时直接报成错误。
+# 变成永远不会被调用到的死代码，还没人知道。这里记下来，加载时直接
+# 报成错误。
 _BUILTIN_TOOLS: set = set()
 
 

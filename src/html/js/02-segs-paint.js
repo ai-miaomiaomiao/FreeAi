@@ -88,6 +88,29 @@ function segsProbeRunLine(el, s) {
  *   clearDock() clearTransient(log) afterHistory(log)
  *   afterLive(el, info) afterAll(log)
  */
+/**
+ * 某一段的稳定身份（`kind` + 工具 id + 下标）。
+ *
+ * 下标也要带上：后端 300 段上限是从**头部**删，删完同一位置换了内容，靠下标
+ * 立刻能判出来（该重铺）；只比 kind + id 的话，前面被删掉几段后剩下的 id 还是
+ * 对得上，会把旧节点当成新段的内容去更新，画出串位的轨迹。
+ *
+ * 放顶层导出：引擎自己用一份，任务台的 `dtMsgKey`（内容指纹，语义不同、
+ * 不能合并）里也要拿「最后一段的身份」当指纹的一部分 —— 以前那边抄了一份
+ * 逐字相同的 `dtSegKey`，改身份规则得动两个文件。
+ */
+function segKeyOf(s, i) {
+  const k = (s && s.kind) ? s.kind : "text";
+  const id = (s && s.id !== undefined && s.id !== null) ? String(s.id) : "";
+  return i + ":" + k + ":" + id;
+}
+
+// 埋点用的秒表：performance.now 拿不到时退回 Date.now。
+function _segNow() {
+  return (typeof performance !== "undefined" && performance.now)
+    ? performance.now() : Date.now();
+}
+
 function segsPainter(o) {
   const st = o.st;
   const maxTools = o.maxTools || 12;
@@ -140,19 +163,10 @@ function segsPainter(o) {
     if (!runRows.size && runTimer) { clearInterval(runTimer); runTimer = 0; }
   }
 
-  /**
-   * 某一段的稳定身份（`kind` + 工具 id + 下标）。
-   *
-   * 下标也要带上：后端 300 段上限是从**头部**删，删完同一位置换了内容，靠下标
-   * 立刻能判出来（该重铺）；只比 kind + id 的话，前面被删掉几段后剩下的 id 还是
-   * 对得上，会把旧节点当成新段的内容去更新，画出串位的轨迹。
-   */
-  function segKey(s, i) {
-    if (o.segKey) return o.segKey(s, i);
-    const k = (s && s.kind) ? s.kind : "text";
-    const id = (s && s.id !== undefined && s.id !== null) ? String(s.id) : "";
-    return i + ":" + k + ":" + id;
-  }
+  // 段身份默认走顶层的 segKeyOf，调用方要自定义就注入 o.segKey。
+  // 以前这里自带一份实现、任务台的 dtSegKey 又抄了一份逐字相同的，
+  // 改身份规则要动两个文件 —— 现在只有 segKeyOf 一处。
+  const segKey = o.segKey || segKeyOf;
 
   /** 摘掉这一行里所有「段」元素（不碰思考块 / busy 行）。 */
   function segClear(el) {
@@ -282,12 +296,17 @@ function segsPainter(o) {
         // （前缀「【用户中途补充 · 立即生效】」），留着这颗临时气泡就是同一句话
         // 显示两遍。
         const liveEl = st.liveEl;
-        if (liveEl && liveEl.parentNode === log) log.removeChild(liveEl);
+        // keepLive：历史重铺时别摘「正在写」的那条 —— 主界面在流式输出中往回翻页
+        // 会设它，那次重铺只是想往头部拼一页。
+        if (!st.keepLive && liveEl && liveEl.parentNode === log) log.removeChild(liveEl);
         if (o.clearTransient) o.clearTransient(log);
       }
       // 实时行的账本跟着 liveEl 一起重来：节点摘了还留着引用，就会去更新一个
       // 已经不在文档里的节点（白跑一次 innerHTML）。
-      st.liveEl = null;
+      if (!st.keepLive) {
+        st.liveEl = null;
+        st.liveBody = null;
+      }
       st.segKeys = [];
       st.segEls = [];
       st.segMoreEl = null;
@@ -345,10 +364,16 @@ function segsPainter(o) {
         o.pinBottom(log, sameSid && !st.forceBottom);
       } else {
         log.scrollTop = anchorH ? keepTop + Math.max(0, log.scrollHeight - anchorH) : keepTop;
+        if (typeof window !== "undefined" && window.__scrollTrace) {
+          try {
+            console.log("[scroll] anchor keep", keepTop, "anchorH", anchorH, "->", log.scrollTop);
+          } catch (e) { }
+        }
         // 上面那次赋值之后还有 afterHistory 补的行、以及屏外行按 contain-intrinsic
         // 回填真实高度，scrollHeight 会再变一轮。等布局稳下来量一次，跳了一屏以上
         // （= 被浏览器钳位）就还原。双 rAF 和主界面一个口径。
-        if (vsnap && typeof requestAnimationFrame === "function") {
+        if (vsnap && typeof o.restoreView === "function"
+          && typeof requestAnimationFrame === "function") {
           const drop = () => o.restoreView(log, vsnap);
           requestAnimationFrame(() => requestAnimationFrame(drop));
         }
@@ -369,35 +394,39 @@ function segsPainter(o) {
         // 摘类这一瞬这一行从 `content-visibility: visible` 回到 `auto`：没记过
         // 高度时先按 96px 估，随后真实高度再回填 —— 两次布局变化，中间没有任何
         // 人接管，于是底部留出「记住高度 - 实际内容」的空白、最后一行被裁在下面。
-        // 补一次完整档（light=false）：它会给容器加 cv-hold 拿真实高度。
+        // 补一次完整档（light=false）：任务台会给 `.dt-log` 加 cv-hold 拿真实高度；
+        // 主界面已经不看这个参数（行恒 visible，贴底一次写到位）。
         if (o.pinBottom) o.pinBottom(log, false);
       }
       return;
     }
     if (!st.liveEl) {
       const row = o.makeLiveRow();
-      // 调用方把「实时行」指到日志容器本身（主界面就是这样：段直接铺在 .inner 里，
+      // 调用方把「实时行」指到日志容器本身（两边现在都是这样：段直接铺在行里，
       // 不套中间层）。这时**不能** appendChild(log) —— 那是 HierarchyRequestError，
       // 整次 paint 抛出去。就地认下来即可，段照样铺进 log。
-      // 主界面以前 liveEl 预置成 h.inner 挡掉了这一步，可 reset 分支会先把它置 null
-      // 再走回来 —— 那条路一被触发就抛。
+      // reset 分支会先把 liveEl 置 null 再走回这里，所以这条分支必须兜住。
       if (!row) return;
       if (row === log) {
         st.liveEl = log;
+        st.liveBody = log;
       } else {
-        st.liveEl = row;
+        // 允许返回 {shell, body}：段要铺进 body 而不是外壳。现在两边都返回单节点
+        // （行本身就是内容容器），这条分支留给「外壳 ≠ 内容容器」的注入。
+        st.liveEl = row.shell || row;
+        st.liveBody = row.body || st.liveEl;
         // 显式传空串 = 不要类名。以前 `o.liveClass || "live"` 会把空串也改成 "live"。
         if (o.liveClass) st.liveEl.classList.add(o.liveClass);
         log.appendChild(st.liveEl);
       }
     }
-    const el = st.liveEl;
+    const el = st.liveBody || st.liveEl;
 
     // 实时这一行**外层**的 .row 不能参与 content-visibility 估高（配套规则见
     // style.css 的 `.sess-panel > .row.live`）：它每拍都在长高，按估算（或上次
     // 记住的）高度定位必然偏小，视口就停在半路 —— 屏内一大片空白、最后一行被
-    // 裁在下面。主界面把 liveEl 预置成 .inner（不新建行），所以这件事不能写在
-    // 上面「新建实时行」那个分支里：那条路主界面走不到。
+    // 裁在下面。两边都是「liveEl 就是行本身」，closest 会命中自身，所以这段
+    // 放在新建分支之外，两条路都覆盖得到。
     if (o.liveClass && el.closest) {
       // 只要消息区那一层的行（`.sess-panel > .row`）：任务台的 dt-msg 也带
       // liveClass，别顺带给它套一层用不上的类。
@@ -626,5 +655,23 @@ function segsPainter(o) {
     if (o.afterAll) o.afterAll(log);
   }
 
-  return { paint: paint, segClear: segClear, segKey: segKey };
+  // 埋点：paint 是主线程上唯一的长耗时操作（重铺、增量、补滚全在这一个函数里），
+  // 在出口包一层比在每个 return 前插一句省事，也不会漏分支。单次 ≥300ms 记一条，
+  // 带上段数 / 历史条数 —— 对上 ui.stall 就能说清是「哪一类重铺」占满了主线程。
+  const paintTimed = (reset) => {
+    const t0 = _segNow();
+    try {
+      return rtCur("paint", () => paint(reset));
+    } finally {
+      const dt = _segNow() - t0;
+      if (dt >= 300) {
+        rtScroll("scroll.task", "段引擎 paint 慢", {
+          path: "paint", ms: Math.round(dt), reset: reset ? 1 : 0,
+          segs: (st.segs || []).length, hist: (st.history || []).length,
+          live: String(st.live || "").length,
+        });
+      }
+    }
+  };
+  return { paint: paintTimed, segClear: segClear, segKey: segKey };
 }

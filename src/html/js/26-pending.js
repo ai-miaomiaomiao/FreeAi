@@ -180,15 +180,29 @@ function pdWsBase(ws) {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
-// 带子挂在谁身上：主界面 #pendDock（会话栏上方），任务台 #dtPendDock
-// （日志区上方）。两个都存在时一起画 —— 同一份数据，两份视图。
+// 带子挂在谁身上：只剩任务台的 #dtPendDock（日志区上方）。
+// 主界面原来那个 #pendDock 已随旧前台一起删掉（2026-12-10，会话区内嵌 #board 之后
+// 主界面显示的也是任务台那套 DOM），所以这里只查一个 id。
+// 以前是 ["pendDock", "dtPendDock"] 两个都画 —— 那是"同一份数据、两份视图"的年代。
 function pdDocks() {
   const out = [];
-  for (const id of ["pendDock", "dtPendDock"]) {
+  for (const id of ["dtPendDock"]) {
     const el = document.getElementById(id);
     if (el) out.push(el);
   }
   return out;
+}
+
+// 选择题是不是已被待办带接管（30-chat.js 的 renderAsk：pdKick 可用时卡片只进带子，
+// tab.box 里一个节点都不建、恒返回 false）。
+// 为什么要有这一句：凡是按 `.ask-card` 判「有没有卡」的地方（askHasLiveCard、补画
+// 兜底），在带子模式下**永远**读到 false，于是每 20 秒补画一次、建一行空行、删一条
+// 真实历史行。它们得先问这里，别再各自去猜。
+// 口径只有两条：PD.on 由 pdBoot 置 true 后不回退；pdDocks 找的是**当前文档里**的
+// 容器，只要那个带子在场就算接管了（2026-12-10 起只剩 #dtPendDock 一个）。
+function pendBandOn() {
+  if (typeof PD === "undefined" || !PD || !PD.on) return false;
+  return pdDocks().length > 0;
 }
 
 // 问后端「要哪几个工作区」：任务台按它列表里出现过的 ws，主界面用当前工作区。
@@ -947,3 +961,15 @@ if (document.readyState === "complete") {
 } else {
   window.addEventListener("load", pdBoot);
 }
+
+// ---------------------------------------------------------------------------
+// 卡顿归因：pdPaint 重建待办 / 卡片的 DOM，条目一多就是一次几秒的同步操作
+// （日志里每次卡顿前面都有一条 pd.ask）。包一层，不改函数体。
+// ---------------------------------------------------------------------------
+(function () {
+  const raw = pdPaint;
+  pdPaint = function () {
+    const self = this, args = arguments;
+    return rtCur("pd", function () { return raw.apply(self, args); });
+  };
+})();

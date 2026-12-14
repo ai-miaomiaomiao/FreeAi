@@ -1,198 +1,224 @@
 {
   "list_dir": {
-    "description": "List directory contents (local and ssh:// remote). ★ Never dir /s, ls -R or find: they get truncated and dump tens of thousands of files under out/. ★ .git / .svn / .idea / build are listed but marked \"(not scanned)\" — visible, yet search and recursion skip them.",
+    "description": "列目录内容（本地 / ssh://）。别用 dir /s、ls -R、find，会截断。",
     "params": {
-      "path": "Directory path; **pass an empty string for the current workspace**",
-      "recursive": "true = recurse into every subdirectory, false = one level only; **true to understand structure, false when you just need filenames**",
-      "depth": "Max recursion depth 1-6; **3 is the normal choice** (1 when recursive=false)"
-    }
+      "path": "目录路径，空串=当前工作区",
+      "recursive": "true=递归进子目录",
+      "depth": "递归深度 1-6，常用 3"
+    },
+    "full": "List directory contents (local and ssh:// remote). ★ Never dir /s, ls -R or find: they get truncated and dump tens of thousands of files under out/. ★ .git / .svn / .idea / build are listed but marked \"(not scanned)\" — visible, yet search and recursion skip them.\n★ A recursive listing stops at 600 lines and says so — shrink depth instead of scrolling the dump."
   },
   "read_file": {
-    "description": "Read a text file. Local and remote (ssh:// workspace) behave the same. ★ To look at several files: **send multiple read_file calls in one reply** (they run concurrently). Don't route through run_command cat / type — no line numbers, files glued together.",
+    "description": "读文本文件。看多个文件就一次发多个调用，别用 cat/type 拼。",
     "params": {
-      "path": "File path; **pass it when you know it**, otherwise use find_files / list_dir first — don't guess",
-      "offset": "Start line, 1-based; pass 1 to read from the top",
-      "limit": "Max lines to read, default 500; pass 500 when unsure"
-    }
+      "path": "文件路径，不确定先 find/list",
+      "offset": "起始行，1 起",
+      "limit": "最多读多少行，默认 500"
+    },
+    "full": "Read a text file. Local and remote (ssh:// workspace) behave the same. ★ To look at several files: **send multiple read_file calls in one reply** (they run concurrently). Don't route through run_command cat / type — no line numbers, files glued together. ★ One call returns at most 20000 chars and says where it stopped (`[truncated: returned up to line N]`) — continue with offset=N+1, and never treat a truncated read as the whole file."
   },
   "write_file": {
-    "description": "Write content to a file wholesale (overwrites). Use it for new files or a full rewrite. ★ Writing a whole file by hand misses closing braces most often — prefer edit_file for existing code (it self-checks after writing and reports the verdict).",
+    "description": "整篇写文件（覆盖）。改已有文件优先 edit_file。",
     "params": {
-      "path": "Target file path; for new files give the full path including directories",
-      "content": "The complete content to write; **must be what the task actually needs**, there is no reusable default"
-    }
+      "path": "目标路径，新文件写全路径",
+      "content": "完整内容，没有可复用默认"
+    },
+    "full": "Write content to a file wholesale (overwrites). Use it for new files or a full rewrite. ★ Writing a whole file by hand misses closing braces most often — prefer edit_file for existing code (it self-checks after writing and reports the verdict)."
   },
   "edit_file": {
-    "description": "Replace one small exact span of a file: old_str → new_str. Always the first choice for changing existing code, never rewrite the whole file. ★ Auto-checked after writing, the verdict rides along with the result: a passing run ends with \"check: ✓\", a failing one puts the error at the very top (the write itself did succeed — don't rewrite it) — fix it on the spot.",
+    "description": "精确替换一段 old_str→new_str。改代码首选，别整篇重写。",
     "params": {
-      "path": "File to change",
-      "old_str": "The text to replace, character for character; **copy it out of the file**, don't type it from memory",
-      "new_str": "Replacement content; **an empty string deletes the span**",
-      "replace_all": "false = exactly one match allowed (several matches fail and report the count); true = replace every match"
-    }
+      "path": "要改的文件",
+      "old_str": "逐字复制原文，别凭记忆",
+      "new_str": "替换内容，空串=删除",
+      "replace_all": "true=全替换，false=必须唯一"
+    },
+    "full": "Replace one small exact span of a file: old_str → new_str. Always the first choice for changing existing code, never rewrite the whole file. ★ Auto-checked after writing, the verdict rides along with the result: a passing run ends with \"check: ✓\", a failing one puts the error at the very top (the write itself did succeed — don't rewrite it) — fix it on the spot."
   },
   "run_command": {
-    "description": "Run a shell command on this machine (with cwd on ssh://, on that server) and return output plus exit code.\n★ Build / install / push style work belongs in a script run through run_script (it picks the interpreter, cwd follows the script, 3600s cap); one-off python goes to .ai/temp/tmp_py/xxx.py and runs here.\n★ grep / rg / findstr over files gets blocked once and names the call to use instead; piping program output is unaffected.",
+    "description": "跑 shell 命令。build/install 类走 run_script；grep 会被拦。",
     "params": {
-      "cmd": "The command to run; it must be what the task actually needs",
-      "cwd": "Working directory; pass an empty string for the default location — an empty cwd resolves by local: session remote and following it → the remote workspace root; local: true → this machine's data dir remote/<project> (falls back to the user home); local session → the local workspace root. For remote execution pass ssh://user@host:port/abs/dir (empty string when the session itself is remote), never wrap it in ssh",
-      "timeout": "Timeout in seconds. Reference: inspection 10-30; a single script 60-120; fetching dependencies 240-600. When unsure take the smaller value",
-      "_confirmed": "Set true only after a \"needs confirmation\" refusal, resending the same command",
-      "local": "When the session is on a remote workspace (ssh://) commands run on that server by default. Pass true to run on this Windows/Mac machine instead (inspect local files, run local commands); with an empty cwd it uses the data dir remote/<project>; pass an empty string = follow the session"
-    }
+      "cmd": "要跑的命令",
+      "cwd": "工作目录，空=默认",
+      "timeout": "超时秒数",
+      "_confirmed": "被拒后重发时置 true",
+      "local": "远程会话下 true=在本机跑"
+    },
+    "full": "Run a shell command on this machine (with cwd on ssh://, on that server) and return output plus exit code.\n★ Build / install / push style work belongs in a script run through run_script (it picks the interpreter, cwd follows the script, 3600s cap); one-off python goes to .ai/temp/tmp_py/xxx.py and runs here.\n★ grep / rg / findstr over files gets blocked once and names the call to use instead; piping program output is unaffected.\n★ `timeout` is required with no default — omit it and the call is refused; estimate it yourself (cap 1800s)."
   },
   "search_text": {
-    "description": "Recursively search file contents, returns `file:line:content`. The tool for code, symbols and strings; remote workspaces run it on the server itself. ★ 0 hits auto-retries with the regex flag / path separator flipped.",
+    "description": "递归搜文件内容，返回「文件:行:内容」。末尾附 [memory_search:i/n]（history 里记过什么）。",
     "params": {
-      "pattern": "Text or regex to search for. To search several keywords at once write a|b|c with regex=true — the default is **literal** matching, where | is just a pipe, not \"or\"",
-      "path": "Search root: a directory, or **a single file** (search inside a file by passing its name, no glob needed); several separated by commas (device,frameworks); **empty string \"\" searches the current workspace**",
-      "max_results": "How many hits to return, 1-200; with no particular limit in mind pass 50",
-      "glob": "File formats to search, e.g. *.kt, *.gradle, **/*.py; several separated by commas (*.kt,*.java); **write `*` when unsure of the type**. Only text types are searched (.kt .java .xml .py .md .log …); binaries such as .so/.png/.jar are skipped even when the glob matches — so don't hunt strings with *.so",
-      "exclude": "Files/dirs to skip, e.g. *.c,*.h or out,build; several separated by commas. Build dirs such as out/target/build are skipped by default; **pass an empty string \"\" when nothing extra needs excluding**",
-      "regex": "true = pattern is a regex, false = plain text. Must be true when pattern holds things like \\. | \\d (? [^; false for ordinary keywords, **false when unsure**. A wrong choice never fails silently: on 0 hits it retries the other way and says so",
-      "whole_word": "true = whole word only (atclog won't hit atclogd), false = unrestricted; **pass false when unsure**",
-      "context": "Extra context lines per hit, 0-30; **pass 0 when context isn't needed**",
-      "ignore_case": "true = case-insensitive, false = case-sensitive (note: the opposite of the UI default, which is insensitive)",
-      "files_only": "true = list only the paths containing it, no hit lines (use it for \"which files use X\", saves a lot of tokens); false = return hit lines; **true when you only want the file list, otherwise false**"
-    }
+      "pattern": "要找的文本或正则",
+      "path": "搜索根目录，可多个逗号分隔",
+      "max_results": "最多返回几条，1-200",
+      "glob": "可逗号多值，如 *.kt,*.java；不限格式写 *",
+      "exclude": "可逗号多值，裸目录名即可；out/build/.git 等已默认跳",
+      "regex": "true=正则，false=纯文本",
+      "whole_word": "true=整词匹配",
+      "context": "每条命中附几行上下文",
+      "ignore_case": "true=忽略大小写",
+      "files_only": "true=只返回文件列表"
+    },
+    "full": "Recursively search file contents, returns `file:line:content`. The tool for code, symbols and strings; remote workspaces run it on the server itself. ★ 0 hits auto-retries with the regex flag / path separator flipped.\n★ max_results defaults to 50 (cap 200); with several comma-separated roots the merged total stays at that limit — narrow the pattern instead of raising it.\n★ 结果末尾固定附一段 `[memory_search:i/n]` 记录：拿本次 pattern 推出来的词（路径取文件名、正则取最长的字面量）去 history 数据根翻最近改过的 3 条，一次调用同时回答「代码怎么写」和「以前记过没有」。这一段不属于命中行，行首就是 `[memory_search:i/n]`（i=第几条，n=这个词在 history 里的总命中处数，`1/121` 表示只回了最新的一条、还有 120 处没看；扫描额度截断时分母带 `+`）；没命中 / 超时 / 数据根不可用时只有一行 `[memory_search]` 短句。"
   },
   "remote_fetch": {
-    "description": "Download files/directories from an **SSH remote workspace** onto **this machine's disk** (chunked SFTP, no SMB, the whole file never sits in memory). ★ This is exactly what run_command cannot do: with cwd on ssh:// the command runs **on the server**, so pointing it at D:\\ or /d/ can only produce \"No such file or directory\".",
+    "description": "从 SSH 远程工作区下载到本机（SFTP 分块，不过内存）。",
     "params": {
-      "remote": "Remote source path; `ssh://user@host:port/abs/path` or (with a remote session) a relative path",
-      "local": "Local target path; an existing directory gets the remote layout laid into it, **a missing one is created**",
-      "recursive": "Must be true when the source is a directory (expand recursively); false for a single file",
-      "pattern": "Filename wildcard filter, e.g. `*.so`, `*.apk`; **empty string takes everything**",
-      "overwrite": "true = overwrite existing local files; false = skip existing ones and report them in the result"
-    }
+      "remote": "远程源路径",
+      "local": "本机目标路径",
+      "recursive": "源是目录时必须 true",
+      "pattern": "文件名通配，如 *.so",
+      "overwrite": "true=覆盖已存在的"
+    },
+    "full": "Download files/directories from an **SSH remote workspace** onto **this machine's disk** (chunked SFTP, no SMB, the whole file never sits in memory). ★ This is exactly what run_command cannot do: with cwd on ssh:// the command runs **on the server**, so pointing it at D:\\ or /d/ can only produce \"No such file or directory\"."
   },
   "remote_push": {
-    "description": "Upload files/directories from **this machine** to an **SSH remote workspace** (the reverse of remote_fetch, chunked SFTP). Usually \"send locally edited files back to the server to build\". ★ Before touching a server file others may be using, make sure you should.",
+    "description": "把本机文件上传到 SSH 远程工作区，remote_fetch 的反向。",
     "params": {
-      "local": "Local source path, must stay inside fs_roots",
-      "remote": "Remote target path; `ssh://user@host:port/abs/path` or a relative path. When it's a directory the files are laid under it",
-      "recursive": "Must be true when the source is a directory; false for a single file",
-      "pattern": "Filename wildcard filter, e.g. `*.so`; **empty string takes everything**",
-      "overwrite": "true = overwrite remote files of the same name; false = refuse when one exists"
-    }
+      "local": "本机源路径",
+      "remote": "远程目标路径",
+      "recursive": "源是目录时必须 true",
+      "pattern": "文件名通配",
+      "overwrite": "true=覆盖已存在的"
+    },
+    "full": "Upload files/directories from **this machine** to an **SSH remote workspace** (the reverse of remote_fetch, chunked SFTP). Usually \"send locally edited files back to the server to build\". ★ Before touching a server file others may be using, make sure you should."
   },
   "find_files": {
-    "description": "Find files by name (not content) recursively in the workspace, returns full paths. Use it for \"where is that Xxx.kt\" or \"all build.gradle\"; for file **content** use search_text.",
+    "description": "按文件名递归找，返回全路径。找内容用 search_text。",
     "params": {
-      "name": "File name or its last segment, e.g. MainActivity.kt, *.gradle; **when you only recall part of it write `*keyword*`** (e.g. *Activity.kt)",
-      "path": "Directory to start from; **empty string for the current workspace**",
-      "limit": "Max results, 1-200, normally 30"
-    }
+      "name": "文件名或末段，可 *关键词*",
+      "path": "起始目录，空=工作区",
+      "limit": "最多返回几个"
+    },
+    "full": "Find files by name (not content) recursively in the workspace, returns full paths. Use it for \"where is that Xxx.kt\" or \"all build.gradle\"; for file **content** use search_text."
   },
   "diff_text": {
-    "description": "Compare two texts and return a line-by-line diff (+ added / - removed). Use it to confirm \"what actually changed\" after editing: pass old (the original) and the new content, or pass path to read the file from disk and compare it with new. Read-only, writes nothing; local and ssh:// paths both work.",
+    "description": "比对两段文本，返回逐行 +新增 / -删除。",
     "params": {
-      "old": "Original text; **pass an empty string for usage 2 (path + new)**",
-      "new": "New content (the changed span)",
-      "path": "File path on disk (taken as the original); **pass an empty string for usage 1 (old + new)**"
-    }
+      "old": "原文本；用法二传空串",
+      "new": "新内容",
+      "path": "磁盘文件当原文；用法一传空串"
+    },
+    "full": "Compare two texts and return a line-by-line diff (+ added / - removed). Use it to confirm \"what actually changed\" after editing: pass old (the original) and the new content, or pass path to read the file from disk and compare it with new. Read-only, writes nothing; local and ssh:// paths both work."
   },
-  "locate_symbol": {
-    "description": "Find a symbol's definition and references by name (no language service, plain text matching). Use it for \"which file defines this class\" / \"who calls this method\" — search_text only gives hit lines and can't tell a definition from a call, and same-name symbols confuse it.",
+  "outline": {
+    "description": "看文件骨架：类/函数/宏/标题各在第几行。读大文件前先看它。",
     "params": {
-      "symbol": "Class / method / variable name to look up, the bare symbol only (no package, no parentheses)",
-      "path": "Search root directory; **empty string for the current workspace**",
-      "mode": "definitions = definitions only, references = references only, both = both; **definitions when you just want to know where it's defined, both when unsure**",
-      "limit": "Max results, normally 40"
-    }
+      "path": "一个文件；可 ssh://"
+    },
+    "full": "List one file's declarations with line numbers: class/interface/enum/object/record, method/fun, function, #define, markdown heading. Use it on a large file **before** read_file — otherwise a 7000-line file costs several offset guesses just to find one method. Output rows are `lineno|  name (kind)`; feed that number straight into read_file offset. ★ One file at a time: a directory raises an error — use list_dir for the listing, find_files to narrow down to files. Covered: py, js/ts/jsx/vue, java/kt, c/h/cpp, md. Any other extension returns 'no declaration recognised' instead of an empty success, so fall back to read_file. Files over 512KB are only scanned up to that point and the reply says so. Local and ssh:// paths both work."
+  },
+  "recent_files": {
+    "description": "最近 N 分钟改过的文件，按时间倒序。查「谁刚动过盘」用。",
+    "params": {
+      "path": "目录，空=工作区",
+      "minutes": "回看多少分钟",
+      "limit": "最多几条"
+    },
+    "full": "List files whose mtime falls inside the last N minutes, newest first, as `time  size  path`, with `[AI]` marking files the agent itself just wrote. Use it for \"who touched this\", \"what changed while I was away\": svn status only tells you *that* something changed, never when. ★ The sweep is capped (30000 files / 3 seconds). When the reply says it stopped at the cap the list may be incomplete — narrow path or lower minutes rather than trusting it whole. Skips .git/.svn/build/node_modules/out. A fresh svn checkout or unzip makes every file look 'just modified' — expected, not a bug. Empty path = workspace root; an ssh:// path is walked over SFTP one directory per round trip. Single file's timestamp: use list_dir."
   },
   "image": {
-    "description": "Read one image from this machine (PNG/JPEG/BMP) and hand it to the model as multimodal input. Use it when the user says \"look at this image / what's in this screenshot\" and all you have is a local path. **The image is sent only once**: it rides along with the message right after that result, and from the next turn on only a \"[screenshot]\" placeholder stays in context (token saving — don't think it was lost). too_big=true means it was too large to attach and you only get the dimensions — say \"the image is too large, please shrink it and send it again\", don't pretend you saw it; to look again later, call it again with the path recorded in that tool result.",
+    "description": "读一张本地图片。probe=true 只回像素统计文本，不附图。",
     "params": {
-      "path": "Full path of the image file (a local path, not an http link)"
-    }
+      "path": "图片完整路径",
+      "probe": "true=只回像素统计文本",
+      "args": "probe 附加参数"
+    },
+    "full": "Read one local image (PNG/JPEG/BMP); two modes share `path`. Default: the image is handed to you as multimodal input — for \"look at this / what's in this screenshot\" when you only have a path. **Sent only once**: from the next turn on context keeps just a \"[screenshot]\" placeholder (token saving, the image isn't lost); too_big=true means dimensions only, say so instead of pretending you saw it. probe=true: pixel facts as TEXT, no image attached — per-channel unique/min/max/median, alpha histogram, dominant colours, 4x4 brightness map, linear/radial fit + direction, step edges, plus MAE and bbox shift against `args --cur`. **Pixel facts (is RGB constant? does brightness live in alpha or in colour? which way does the gradient run?) → this is the tool; there is no separate probe script.** Whole-image fits count the background in and usually point the wrong way, so pass `--roi x,y,w,h` for the element you care about."
   },
   "todo": {
-    "description": "To-do list for multi-step tasks. **Saved per session**, always shown above the conversation, survives a page refresh. Five actions add / update / clear / get / ask — what each does lives in the action param. The list **only grows, never gets overwritten**: write every item in one add while planning, then only tick states with update. **Tick each item the moment it's done**. Every tool result ends with a line like `[todo 1/5] unticked: 2,3` — tick along that line.",
+    "description": "多步任务清单。add / update / clear / get / ask，按会话保存。",
     "params": {
-      "action": "add appends items; update changes a state or text by index; clear empties it; get reads the current list (read-only); ask settles this turn's list: takes only plans — 1 set = genuinely no branch, the user confirms after ticking; 2-4 sets = mutually exclusive approaches, the card has the user pick (clicking a set's title selects it, then items can only be deselected inside it), **the model never picks for them**, and what's settled replaces the list. When the user clicks \"✎ write one line\" on the card, first tell which of the two he means: **changing the list** (add/remove items, different direction) -> **lay out a whole new list** from that sentence and ask again (no retry limit), never patch the old list with add/update; **changing the way you work** (\"just reply\", \"only update the docs\", \"stop\", \"don't touch any file\") -> that is not a list, **do not ask again and do not relist** - do what he says (just reply = write the conclusion and hand over with next=deliver; docs only = go to doc). Either way the list is NOT settled: he ticks it himself or there is no list this turn. **There is no set** — a full overwrite goes through ask only",
-      "items": "Item array. add wants just the new ones (`{\"text\": \"...\"}`, duplicate texts are skipped); update each entry carries `index` (1-based, the list's numbering) plus the `status` / `text` to change, fields you leave out stay as they are; **ask takes no items** (settling a list goes through plans, see below). clear / get pass []",
-      "plans": "ask only, **all ask takes**: 1-4 complete lists, shaped like `[{\"title\": \"...\", \"items\": [\"...\"]}, ...]`. **1 set** = this turn truly has no branch, the user ticks then confirms; **2-4 sets** = mutually exclusive approaches, the card has the user pick (clicking a set's title selects it, then items can only be deselected inside it; only the selected set's items are submitted). Each `title` says what that set does plus what you gain / what it costs, **40 chars max** (longer is silently truncated by the backend `agent_actions.py:3966`), `items` max 6, every set non-empty, titles distinct. **Sets must be mutually exclusive** — don't split several \"all of these must happen\" jobs into sets (that's just 1 set); and when the reply already lays out A/B/C exclusive options you **must** split into 2-4 sets — a single set picks for the user",
-      "question": "ask only: the card's headline. The user reads it first, then the plans — **without the plans they still need to know what's being solved and why these sets**: write \"what's being changed / where the fork is\" (file or module name) plus \"the dimension these sets trade off\" (one file vs the whole chain, downtime or not, interface change or not). Normally 30-80 chars; never a zero-information headline like \"this turn's list\" or \"please choose an approach\". **It is only the headline, the list itself lives in plans, missing plans is an error**; to ask the user a question / have them pick one of several approaches, that's ask_user's job, not ask. Pass an empty string to fall back to \"pick a set first, then deselect what you don't want…\" (with 1 set: \"this turn runs these, tick to confirm\")"
-    }
-  },
-  "memory_save": {
-    "description": "Write one **reusable later** lesson into the AI's own memory. **With a workspace it goes to that project's file** (`free/ai_memory/<workspace>.md`); with no workspace to the global `free/ai_memory/AI记忆.md` — project-bound facts to the project file, general ones to the global file, don't mix them. No human involved, written to disk immediately. It **never enters system**: the framework hangs every entry at the top of this turn's user message, so you see what's already there while writing — prefer few, each entry is more noise.\n**Worth recording**: command usage you worked out (which flag produces the result), environment traps (an env var some machine needs), fixed facts about this machine/server (port, path, where the account lives), the same mistake hit repeatedly.\n**Not worth recording**: what code changed this time, a project's temporary state, what the user said on the spot, a guess you never verified, long code or logs.\nOne sentence per entry, \"how it's done + why\", no backstory; **20 chars max**. Each file keeps at most 50 entries; give every entry a `weight`.",
-    "params": {
-      "text": "The sentence to record: one sentence saying \"how it's done + why\", **20 chars max** (truncated to 19 + …); if it doesn't fit, don't record it — a squeezed entry is just noise",
-      "tag": "A short tag for later retrieval, e.g. `adb`, `gradle`, `svn`; pass an empty string when there is none",
-      "weight": "Generality of this entry, 0-100 (clamped at the edges). At 50 entries the framework ranks by \"weight + retrieval hits + 10 for the last ten days\" and moves the lowest into `<name>_old.md`, so this decides when it leaves: cross-project general practice 70-90, common in one project 50-70, one-off scenario detail / temporary conclusion 20-40"
-    }
+      "action": "增/改/清/取/ask",
+      "items": "[{\"text\":\"…\",\"status\":\"done\"}]",
+      "plans": "ask：[{\"title\":\"…\",\"items\":[\"…\"]}]",
+      "question": "仅 ask：卡片标题"
+    },
+    "full": "To-do list for multi-step tasks. **Saved per session**, always shown above the conversation, survives a page refresh. Five actions add / update / clear / get / ask — what each does lives in the action param. The list **only grows, never gets overwritten**: write every item in one add while planning, then only tick states with update. **Tick each item the moment it's done**. Every tool result ends with a line like `[todo 1/5] unticked: 2,3` — tick along that line."
   },
   "memory_search": {
-    "description": "Search the AI's **whole memory directory** by keyword (`free/ai_memory/`, including `<name>_old.md` archives and `经验候选.md` written by settle). Each turn's injection only carries the latest 50 entries of the workspace + global files, older ones move to the archive — this is how you answer \"did I record something about this before\". Every hit **increments its hit count**, which directly affects whether it gets moved out first: so make keywords specific (`port`, `gradle`, `svn revert`) — concrete command names / paths / error fragments (words like \"the\", \"how\" have no retrieval value).",
+    "description": "按关键词翻 history 数据根（记忆 / 笔记 / 工具输出），回最近改过的至多 3 条，带 [memory_search:i/n] 序号。",
     "params": {
-      "keyword": "The word to find in memory: a concrete command name / path / error fragment, not a whole sentence",
-      "limit": "Max hits per file (1-50); **pass 0** for the default 20 (the most recent ones)"
-    }
+      "keyword": "具体命令/路径/报错片段",
+      "limit": "最多几条，1-3，默认 3",
+      "include_sessions": "true=连会话正文一起搜"
+    },
+    "full": "Search the **history data root** (`<app root>/history/`, one subdirectory per workspace) by keyword. Every workspace keeps its data there — `AI记忆.md` memory, `md/` notes, and tool output (`edits/`, logs) — so this is how you answer \"did I record / run into this before\". Scanned suffixes: `.md`, `.json`, `.log`, `.txt`; the bulky, unrelated dirs (`adb_screen`, `win_screen`, `uploads`, `backup`) are skipped. **Process streams are skipped by default** — session transcripts (`sessions/**/*.json`), per-turn file diffs (`edits/`) and `agent.log`: they are rewritten every turn, so ordering by mtime they would fill all 3 slots with this very session and bury what you actually recorded. Pass `include_sessions: true` when you really need those; `sessions/history/*.md` (hand-archived transcripts) is a `.md` and always searched. **At most 3 hits come back, newest file first**: the whole root is scanned, then results are ordered by file mtime descending (not by hit density), so what you get is \"what most recently happened about this keyword\". **Every hit line is prefixed `[memory_search:i/n]`**: i = its rank here, n = total hits of this keyword in the root (`1/121` = you only got the newest one, 120 more exist; the denominator gets a `+` when the scan cap cut it short), body is `history/<workspace>/<relative path>:<line>: <text>` — feed it straight into `read_file`. There is no header line; the numbered lines are the whole block. Hitting that 3-hit cap means the keyword is too broad: use a concrete command / path / error fragment, or use `search_text` with `path` pointing at one workspace directory."
   },
   "check_files": {
-    "description": "Validate **the files you changed**, one per extension — your self-check before delivering. Purely local, milliseconds, no tokens burned, no extra model request.\nSupported types (dispatched by extension; an unknown one says \"not validated\", **it never pretends to pass**):\n· .py → py_compile\n· index.html → tools/check_frontend.js\n· .json → standard library parse\n· .xml → ElementTree (may false-positive on custom entities)\n· .md/.markdown → code fences paired; **bracket pairing is not checked** (legal and everywhere in Chinese docs)\n· .java/.kt/.kts/.c/.h/.cpp/.cs/.go/.rs/.swift/.php/.js/.ts/.gradle/.proto/.dart → **structural scan**: /* */ closed, () [] {} balanced, strings terminated. **Not a compiler** — types, semicolons, modifiers are out of scope.",
+    "description": "校验刚改过的文件，按扩展名选检查器。本地毫秒级。",
     "params": {
-      "paths": "Array of changed file paths, e.g. [\"src/agent_llm.py\", \"app/build.gradle\"]; relative paths resolve against the current workspace"
-    }
+      "paths": "[\"a.js\",\"b.py\"]"
+    },
+    "full": "Validate **the files you changed**, one per extension — your self-check before delivering. Purely local, milliseconds, no tokens burned, no extra model request.\nSupported types (dispatched by extension; an unknown one says \"not validated\", **it never pretends to pass**):\n· .py → py_compile\n· index.html → tools/check_frontend.js\n· .json → standard library parse\n· .xml → ElementTree (may false-positive on custom entities)\n· .md/.markdown → code fences paired; **bracket pairing is not checked** (legal and everywhere in Chinese docs)\n· .java/.kt/.kts/.c/.h/.cpp/.cs/.go/.rs/.swift/.php/.js/.ts/.gradle/.proto/.dart → **structural scan**: /* */ closed, () [] {} balanced, strings terminated. **Not a compiler** — types, semicolons, modifiers are out of scope."
   },
   "remind": {
-    "description": "Scheduler for check-in reminders. At the set time the fixed text goes straight to WeChat, bypassing the model, no tokens burned. action=list shows all; action=add creates one; action=remove deletes; action=preview test-sends one immediately, without waiting for the time.",
+    "description": "定时提醒：到点直接把固定文本发出去，不过模型。",
     "params": {
-      "action": "list shows all, add creates, remove deletes, preview sends one immediately; **list when unsure**",
-      "time": "HH:MM (e.g. 08:28); **empty string when not add**",
-      "text": "Reminder text; for add / preview, **empty string for other actions**",
-      "days": "Weekdays: 0=Mon…6=Sun or mon/tue…, also \"1-5\"; **empty string when unset** (= every day), and empty string for non-add actions too",
-      "id": "Entry id; **empty string for every action except remove**"
-    }
+      "action": "列举/加/删/试发",
+      "time": "HH:MM 时间",
+      "text": "提醒内容",
+      "days": "[\"0\",\"2\"] 0=周一，空=每天",
+      "id": "条目 id，仅 remove 用"
+    },
+    "full": "Scheduler for check-in reminders. At the set time the fixed text goes straight to WeChat, bypassing the model, no tokens burned. action=list shows all; action=add creates one; action=remove deletes; action=preview test-sends one immediately, without waiting for the time."
   },
   "plugin_admin": {
-    "description": "Manage plugins: list, hot reload, disable/enable. action=list shows loaded and disabled plugins; action=reload rescans plugins/ and reloads (use it after editing plugin code, no service restart needed); action=disable disables one plugin (not even imported, its tool and HTTP endpoints both go offline); action=enable brings it back. Disabled state is stored in .ai/plugins_disabled.json.",
+    "description": "管理插件：list / reload / disable / enable。",
     "params": {
-      "action": "list shows loaded and disabled plugins, reload rescans and reloads, disable turns one off, enable brings it back; **list when unsure**",
-      "name": "Plugin folder name, e.g. adb_tools; **empty string for action=list**"
-    }
+      "action": "列举/重载/停用/启用",
+      "name": "插件目录名"
+    },
+    "full": "Manage plugins: list, hot reload, disable/enable. action=list shows loaded and disabled plugins; action=reload rescans plugins/ and reloads (use it after editing plugin code, no service restart needed); action=disable disables one plugin (not even imported, its tool and HTTP endpoints both go offline); action=enable brings it back. Disabled state is stored in .ai/plugins_disabled.json."
   },
   "fetch_url": {
-    "description": "Fetch an http/https page and return the body text (HTML tags stripped). Use it for weather, news, documentation. ★ An empty shell (Zhihu, Weibo, most SPA backends) means render=true. ★ A login page isn't a dead end: the error returns the form URL and field names — see login_profile.",
+    "description": "抓 http(s) 页面返回正文。SPA 空壳就 render=true。",
     "params": {
-      "url": "Full address, must include http:// or https://",
-      "cookie": "Whole Cookie string passed explicitly when a login state is needed (a=1; b=2). The tool reads no browser credentials and stores nothing, one pass per use; empty string when not needed",
-      "login_profile": "For intranet sites that need a login, pass the **name** of an entry in agent_config.json's fetch_profiles (e.g. redmine_intra) and the tool logs in through the form itself. The name only, credentials live in the config, **never pass an account or password here**; empty string when not needed. When cookie is set, cookie wins",
-      "headers": "Extra request headers object, shaped like {Referer: https://...}, passed through untouched; empty object when not needed",
-      "grep": "Keep only lines matching the keywords (±2 lines), several words separated by | or spaces. Use it to pull a few passages out of a long page rather than hoping the first N chars contain them; empty string when not needed",
-      "max_text": "Max characters of body to return, default 12000, cap 60000",
-      "timeout": "Request timeout in seconds, default 15, range 5-60",
-      "render": "true = render in the local headless Chrome and then take the body, the cure for SPA sites that come back as an empty shell. Cost: no HTTP status code, no cookies. Default false",
-      "save": "true = write the whole body to <workspace>/.ai/temp/web/, returning only the path plus a 30-line preview, saving tokens; read it back in slices with read_file offset/limit. To look up one or two keywords use grep instead. Default false"
-    }
+      "url": "完整地址，带 http(s)://",
+      "cookie": "需要登录时整串 Cookie",
+      "login_profile": "登录配置条目名",
+      "headers": "{\"k\":\"v\"} 额外请求头",
+      "grep": "只留含关键词的行",
+      "max_text": "正文最多字符数",
+      "timeout": "超时秒数",
+      "render": "true=无头浏览器渲染",
+      "save": "true=整篇落盘只回路径"
+    },
+    "full": "Fetch an http/https page and return the body text (HTML tags stripped). Use it for weather, news, documentation. ★ An empty shell (Zhihu, Weibo, most SPA backends) means render=true. ★ A login page isn't a dead end: the error returns the form URL and field names — see login_profile."
   },
   "web_search": {
-    "description": "Search the web and return several \"title / link / summary\" entries. Good for \"look up xxx\", \"latest news\", \"what is this thing\". ★ If parsing fails or a captcha appears, retry with engine=bing. Google usually isn't reachable from the mainland.",
+    "description": "搜索网页，返回标题 / 链接 / 摘要。",
     "params": {
-      "query": "Search keywords; **give the user's own wording**, don't expand it into a long string",
-      "engine": "Which search engine: sogou (default, the most reliable in practice) / bing",
-      "count": "Number of results 1-20, normally 8"
-    }
+      "query": "用户原话关键词",
+      "engine": "sogou（默认）/ bing",
+      "count": "返回几条，1-20"
+    },
+    "full": "Search the web and return several \"title / link / summary\" entries. Good for \"look up xxx\", \"latest news\", \"what is this thing\". ★ If parsing fails or a captcha appears, retry with engine=bing. Google usually isn't reachable from the mainland."
+  },
+  "search_tools": {
+    "description": "按工具名查它的完整说明与参数——短描述之外的约定都在这。",
+    "params": {
+      "tool": "要查的工具名"
+    },
+    "full": "Return the full description and parameter schemas of a tool by name. This is a pure lookup: it does NOT change the next turn's tool table and does not unlock anything. Whether a tool is callable depends on the current mode's (and stage's) whitelist, not on having called this first. 0 hits returns the whole index of searchable tools."
   },
   "ask_user": {
-    "description": "Three uses, one at a time:\n**1. Pick one** — when 2-4 options are all defensible and only one can be taken: two positions / two implementations / confirming an irreversible action. When only one action is possible, or code / logs can decide it, make the call yourself and say why in the reply. Asking once stops the whole turn, so save it for a real fork that needs human judgment.\n**2. Wait for a human** — when someone must do something that takes a few minutes and this turn has to wait for it: confirm by phone / plug a cable / look at the site / wait for a colleague. options carries that one action.\n**3. Write memory** — pass memory=true and ask \"what should I remember?\"; the content goes into AI memory as written. Read the summary at the top of this turn's user message first.\nOn timeout / stop / no pick, the framework continues with the most sensible option. What the user types under \"✎ write one line\" is the answer itself — take it literally, don't split it into a list and don't ask again (that's todo's ask).",
+    "description": "问用户：几个方案挑一个 / 等人做一件事 / 让用户写记忆。",
     "params": {
-      "question": "The most prominent line on the card and the only part the user must read. **Cover these three**: ① what I'm doing / what I found (with file name, line number, device name, concrete values — never \"the current situation\") ② where it's stuck and the **one** thing they must decide ③ how the options differ / what goes wrong if they pick wrong. Normally 40-120 chars, three sentences is enough. **Forbidden**: zero-context questions like \"continue?\" / \"which approach?\" / \"confirm?\" — the user can't see your context, so that's guesswork. The options come from options below; don't repeat A/B/C in question.",
-      "options": "Array of 1-6 strings, e.g. [\"A: change the existing interface\", \"B: add a new one\"]. A single entry renders one button (the \"wait for a human\" use, see description case 2) and must be phrased as an action. 20 chars each is enough. ★ A \"✎ custom…\" entry is **appended automatically** after this row, so list only mutually exclusive approaches — \"other / none of these\" would duplicate it.",
-      "multi": "true = allow multiple picks (user ticks then presses confirm), false = single pick (one click submits); normally false.",
-      "memory": "true = this ask is exactly \"let the user write memory\": what the user **writes** goes into AI memory as-is (picking an option doesn't count, writing nothing records nothing — empty is fine). The question itself should say it will be recorded in long-term memory. Use it once when first entering a workspace, replacing the old automatic initialization."
-    }
+      "question": "卡片标题，40-120 字",
+      "options": "[\"A\",\"B\"] 1-6 个互斥",
+      "multi": "true=可多选"
+    },
+    "full": "Three uses, one at a time:\n**1. Pick one** — when 2-4 options are all defensible and only one can be taken: two positions / two implementations / confirming an irreversible action. When only one action is possible, or code / logs can decide it, make the call yourself and say why in the reply. Asking once stops the whole turn, so save it for a real fork that needs human judgment.\n**2. Wait for a human** — when someone must do something that takes a few minutes and this turn has to wait for it: confirm by phone / plug a cable / look at the site / wait for a colleague. options carries that one action.\nOn timeout / stop / no pick, the framework continues with the most sensible option. What the user types under \"✎ write one line\" is the answer itself — take it literally, don't split it into a list and don't ask again (that's todo's ask)."
   },
   "finish_stage": {
-    "description": "**Only appears in multi-step flows**: finish the current step and hand over to the next. Calling it tells the system \"this step is done\", and the next stage starts from the conclusion you wrote.\nDon't call it when there is no \"===== flow: …\" section in system.\nNote: calling it is **not** the end — code still to be read or files still to be edited must be finished inside this step.",
+    "description": "多步流程里结束本步、交棒给下一步。",
     "params": {
-      "conclusion": "This step's conclusion, be specific: which files changed, what key facts you saw (name the **class or method**; a bare line number tells the next reader nothing and goes stale as soon as the file changes — put file:line in parentheses as secondary), what's left undone. The next stage **only sees this conclusion**, never your tool calls; \"done\" alone means you wrote nothing",
-      "next": "**Required — pass it every round.** The next stage's id; it must be one of those listed in system (missing, or a value not in the list, gets refused with the full set of choices). Pass an empty string on the last step — the final step has no next stage and nothing is validated there. **You may pass this step's own id** (e.g. loop's self-cycle in permanent mode) = run another round: the tool table and the hand-off are recomputed in full, so picking it for \"the job isn't finished\" is normal, not a repeat; just don't idle in place with it (every round still needs a real change, or it gets sent back)",
-      "ask": "**Required — pass it every round.** In scan it is actually checked (that's where plans are made, the stage most likely to say \"I'll ask\" and hand over without asking); apply / doc / deliver ignore the value and it isn't verified — there ask_user is only a tool for \"the user must help here\" (unplug, click the UI, take a look on site), and no card doesn't mean a missed question. In scan it declares whether this step asked the user, and it must be passed every round (an empty value is refused): ask=\"asked\" = a card really was shown this stage (ask_user **or** todo(action=\"ask\")'s plan card; checked against the real call log, no card at all is a false claim and gets sent back); ask=\"skip\" = this turn needs no question — only when **there is no fork the user must settle**, or the user already fixed the direction, and then the first line of the conclusion says why. ★ Writing \"needs user confirmation\" in the conclusion and handing over doesn't count as asked — either really call ask_user (or todo's ask card) now, or switch to skip and explain.",
-      "memory": "**Required — pass it every round** (an empty string unless this is the final step). When this step ends on the final stage, drop one AI memory entry: one sentence, **20 chars max**, the \"reusable later\" kind (command usage / environment trap / a fixed fact about this machine), not this turn's conclusion (that lives in conclusion). **Run the four questions before writing, any miss → empty string**: ① does it still hold in three months (describes current implementation → project md); ② is it a fixed environment fact or this investigation's finding (the latter → 待办.md); ③ does it fit in 20 chars (needs a premise → project md); ④ is it greppable in code/docs (yes → don't write). Empty string writes nothing, duplicates aren't written twice. The framework stores it on hand-off; no need to call memory_save.",
-      "memory_weight": "Self-rated generality 0-100, same anchors as memory_save's weight: cross-project 70-90, one project 50-70, one-off 20-40. **Pass 0 to use the default 60**. Decides whether it's moved into `_old.md` first once memory holds 50 entries; a flat score everywhere gives up on ranking."
-    }
+      "conclusion": "本步结论，具体到文件行号",
+      "next": "下一步 id，最后一步传空",
+      "ask": "asked 或 skip"
+    },
+    "full": "**Only appears in multi-step flows**: finish the current step and hand over to the next. Calling it tells the system \"this step is done\", and the next stage starts from the conclusion you wrote.\nDon't call it when there is no \"===== flow: …\" section in system.\nNote: calling it is **not** the end — code still to be read or files still to be edited must be finished inside this step."
   }
 }

@@ -25,12 +25,14 @@ import traceback
 import urllib.parse
 import uuid
 
+import wshome          # 工作区数据根：<应用根>/history/<工作区名>
 import agent_fsdirty  # 改过哪些文件，界面短轮询它（见 md/界面自动刷新-AI改盘.md）
 import agent_handoff  # 人工作业：派活给人工，自己不阻塞（见 md/人工作业-边跑边等人.md）
 import agent_llm      # 只做一次性的纯文本调用（把用户手写的一句拆成 todo 清单）
 import agent_log      # 只给选择题的等待过程留痕（ask.emit / ask.end）
 import agent_modes    # 只用来判「这一步需要的实质动作做了没有」（阶段 need）
 import mcp_client     # MCP server 的工具（见 md/MCP客户端.md）
+import path_fix          # 路径归一：文件类工具的路径都从这儿过（见 path_fix 文件头）
 import platform_compat as _plat  # 平台差异：一个基类 + 六个叶子类
 import agent_plugins
 import agent_remind
@@ -67,15 +69,12 @@ SKIP_DIRS = {".git", ".svn", ".hg", ".idea", ".vscode",
              "node_modules", "__pycache__", ".venv", "venv", "env",
              "dist", "build", "out", "out_sys", "target", "obj"}
 
-#: 以点开头、但**不跳过**的隐藏目录：`.ai` 是工作区记忆 / 设计文档 / 日志落盘区，
-#: 用户明确要求"就是要给 ai 搜索的"（2026-11），和 `.git` 这类元数据目录不是一回事。
-ALLOW_HIDDEN = {".ai"}
-
+#: 目录名命中这张表才跳过 —— **不按「以点开头」一刀切**：`.ai`（工作区记忆 /
+#: 设计文档 / 日志）必须能搜，`.kilo` / `.github` 这类以后要搜的也一样；靠白名单
+#: 一个个放行等于每加一个目录就改一次代码。要剪的目录一律显式写进上面这张表。
 def _dir_skip(name: str) -> bool:
-    """这个目录名该跳过吗（黑名单 + 隐藏目录，`.ai` 例外）。"""
-    if name in SKIP_DIRS:
-        return True
-    return name.startswith(".") and name not in ALLOW_HIDDEN
+    """这个目录名该跳过吗（只认 `SKIP_DIRS` 黑名单，不看它是不是以点开头）。"""
+    return name in SKIP_DIRS
 
 # 命令里"在整棵树里搜内容"的形状：grep -r… / findstr /s / dir /s。
 # 命中时在结果尾部提醒一句"用 search_text"（见 _t_run_command）。
@@ -253,9 +252,12 @@ def _match_any(name: str, patterns: list) -> bool:
 # 都是空串，运行期由 model_tips.apply_tools 填进去。缺项 / 参数名写错会直接抛
 # 异常（不再回退到代码里的默认文案）。改文案改 JSON，下一轮请求就生效。
 #
-# 下发的一律是**英文**：中文原文留档在 src/modeltips/tools.zh.json，那个文件
-# 没有任何代码读取，只是给人对照用 —— 改描述改 tools.json，别改它。
-# 换英文的收益实测（tiktoken cl100k，37 个工具）：20,584 → 15,486 tok。
+# 下发的一律是**中文短描述**：一句话说清「这是干什么」，每个参数 20 字以内的
+# hint；长版（★ 那些坑、默认值、副作用）放在同一个工具对象的 `full` 里，模型要
+# 动手前用 search_tools 按名字取。工具表每轮约 3.7k token（21 个工具整张序列化，
+# 一句话描述合计只占 485），长版 full 另约 2.4k、只在 search_tools 时取 —— 所以
+# **不再有「低频工具延迟下发」那套机制**，留着只会多绕一轮。
+# 曾经的中文留档 tools.zh.json 已删除：description 本身就是中文，两份必然分叉。
 TOOL_SCHEMAS = [
     {
         "type": "function",
@@ -446,28 +448,39 @@ TOOL_SCHEMAS = [
     },
     # ---- 找符号：比 search_text 更准，能区分"定义"和"引用" ----
     #
-    # 名字是 `locate_symbol` 而不是 `find_symbol`，别改回去：
-    # code_search 插件也提供这个能力（带 getter/setter 变体、避开注释里的假定义），
-    # 两套实现都留着是对的 —— 内置的是"轻量兜底"，插件的是"更准版"。
-    # 但工具名一旦重名，agent_plugins 会直接忽略插件那份（内置优先），
-    # 插件版就变成模型永远调不到的死代码。改个名两边就都能用。
+    # 只有这一份实现：纯正则在本地扫，不依赖插件，插件加载失败也照样能用。
+    # 名字别再动 —— 改成和别的插件工具撞名的，agent_plugins 会直接忽略插件
+    # 那份（内置优先），那一家就成了模型永远调不到的死代码。
     {
         "type": "function",
         "function": {
-            "name": "locate_symbol",
+            "name": "outline",
             "description": "",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol": {"type": "string", "description": ""},
                     "path": {"type": "string", "description": ""},
-                    "mode": {"type": "string",
-                             "enum": ["definitions", "references", "both"],
-                             "description": ""},
-                    "limit": {"type": "integer", "minimum": 1,
-                                                 "maximum": 200, "description": ""},
                 },
-                "required": ["symbol", "path", "mode", "limit"],
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recent_files",
+            "description": "",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": ""},
+                    "minutes": {"type": "integer", "minimum": 1,
+                                                    "description": ""},
+                    "limit": {"type": "integer", "minimum": 1,
+                                                  "maximum": 200,
+                                                  "description": ""},
+                },
+                "required": ["path", "minutes", "limit"],
             },
         },
     },
@@ -481,6 +494,8 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": ""},
+                    "probe": {"type": "boolean", "description": ""},
+                    "args": {"type": "string", "description": ""},
                 },
                 "required": ["path"],
             },
@@ -593,10 +608,10 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 def _clean_schemas(schemas) -> list:
     """过滤 + 去重工具表。
 
-    去重是硬要求：插件和内置曾经都叫 find_symbol，撞名时上游会 400
-    duplicated，整轮对话全废（现在内置那份改叫 locate_symbol 了，
-    但 `_clean_schemas` 这道兜底要留着 —— 插件是用户自己写的，
-    随时可能再撞一次）。这里按「先出现者优先」（内置在前）丢掉后面的重名。
+    去重是硬要求：两个工具重名时上游会 400 duplicated，整轮对话全废。
+    `_clean_schemas` 这道兜底必须留着 —— 插件是用户自己写的，和内置撞名、
+    或两个插件彼此撞名都是常事。
+    这里按「先出现者优先」（内置在前）丢掉后面的重名。
 
     名字不合规（空、带空格/点/中文、超长）的一律丢掉：发过去只会 400，
     不如不发 —— 那种工具模型本来也用不上。
@@ -634,7 +649,10 @@ def all_schemas() -> list:
     except Exception:
         pass
     builtin = _clean_schemas(list(TOOL_SCHEMAS))
-    schemas = _clean_schemas(builtin + agent_plugins.tool_schemas())
+    # 插件工具的描述在 modeltips/plugin_tools.json（和内置工具同一套机制，
+    # 只是宽松校验：插件能热插拔，缺描述只剔除那个工具，不连坐整张表）。
+    plugin = model_tips.apply_plugin_tools(list(agent_plugins.tool_schemas()))
+    schemas = _clean_schemas(builtin + plugin)
     # MCP server 的工具走旁路（不改插件模型，见 mcp_client 文件头）：
     # 一个 server 报多少工具就进多少个，名字是 mcp_<server>_<tool>。
     # 整段兜住 —— 某个 server 起不来（token 没了 / npx 拉不到包）不能连累内置工具表。
@@ -827,131 +845,59 @@ def _default_target(ctx: dict) -> str:
 def _rmt(ctx):
     return (ctx or {}).get("remote") or None
 
-#: 远端是 POSIX 时，这些顶层目录**两边都有** —— 同名路径优先当远端。
-#:
-#: 不加这道阀门的话，Linux 远端会话里 `read_file("/etc/hosts")` 会读到本机
-#: mac 的 /etc/hosts：静默读错机器，比"读不到"难发现得多。而 `/etc`、`/usr`、
-#: `/var` 恰恰是最常让 AI 去**服务器上**看的几个目录。
-#: 本机自己的东西在 `/Users/…`、`~/…`、`/Volumes/…`、`/Library/…` 下，不受影响。
-_POSIX_SHARED = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt",
-                 "/proc", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var")
-
-def _posix_shared(p: str) -> bool:
-    for d in _POSIX_SHARED:
-        if p == d or p.startswith(d + "/"):
-            return True
-    return False
-
 def _is_local_abs(path, ctx=None) -> bool:
     """这个路径是**本机**的绝对路径，不能转给远程执行。
 
-    远程工作区里工具默认全走服务器，但用户还会让 AI 读写本机的东西
-    （远程工程对应的本地笔记目录 `<应用根>/remote/<工程>` 之类）。三条判据，
-    按确定度从高到低：
-
-    1. 盘符 / UNC（`C:\\…`、`\\\\host\\share`）：POSIX 远端根本不存在这种写法，
-       见到就是本机。
-    2. 远端是 **Windows** 且路径以 `/` 开头、但不是 `/D:/…` 那种盘符形态：
-       cmd 的路径语法只有 `盘符:\\…`、`\\\\…`、相对路径，`/Users/x` 在 cmd 里
-       指"当前盘符根下的 Users\\x"，用户打出来想要的绝不是这个意思 —— 所以
-       `/Users/…`、`/home/…` 这类只可能是本机。这条不看 `exists`：本机待写的
-       新文件也可能还不存在。
-    3. 远端是 Linux/macOS：`/home/x` 与 `/Users/x` 两边形态没有区别，只能问
-       本机磁盘 —— 存在就是本机。例外是两边都有的系统目录（`/etc` `/usr`
-       `/var` `/tmp` … 见 `_POSIX_SHARED`）：那些一律让给远端，否则
-       `read_file("/etc/hosts")` 会静默读到本机的。文件确实存在时这条可靠；
-       不存在时仍按远程处理（改动前的默认行为）。
-
-    以前只认第 1 条，于是 jv（Windows 远端）会话里读本机
-    `/Users/dev/…/Untitled.ats` 被送进 SFTP，服务器按 `\\Users\\…` 找不到，
-    回一句「远程读取失败（…）：[Errno 2] No such file」—— 用户看到的却是
-    "远程连不上 / 路径不存在"，而文件明明在本机躺着。
+    判据全在 `path_fix.side_of`：写法能定的直接定（盘符 / UNC、Windows 远端下
+    的 `/Users/…` 只可能是本机），写法两边都成立时才问磁盘 —— 先问本机
+    （微秒级），本机确实有同名文件时才发一次 SFTP 确认远端有没有，远端也没有
+    就归本机。以前只看写法不看文件在不在，于是 jv（Windows 远端）会话里读本机
+    `C:/…/md/x.md` 被送进 SFTP，报「远程路径不存在」，而文件明明在本机躺着。
     """
+    return path_fix.side_of(path, ctx) == path_fix.LOCAL
+
+def _route_file_args(args, ctx):
+    """文件类工具的统一分流：`(cfg, args, ctx)`，`cfg is None` = 走本机。
+
+    三个判断全在 `path_fix.route`：路径自带 `ssh://`、本机写法、裸远端路径落在
+    **别的**登记工作区 root 下。各入口只认这一个返回值，不再各自写「先按当前
+    会话判远程、再看 ssh://」—— 那个顺序让跨工作区的路径永远走不到目标机器上
+    （gp 会话里的 9401 路径会被 9400 那台 stat 成不存在）。
+    """
+    cfg, path, rctx = path_fix.route(args.get("path"), ctx)
+    if cfg is None:
+        return None, args, ctx
+    a = dict(args)
     p = str(path or "").strip()
-    if not p:
-        return False
-    cfg = _rmt(ctx)
-    if re.match(r"^[A-Za-z]:[\\/]", p) or p.startswith("\\\\"):
-        # 盘符在**远端也是 Windows** 时同样属于远端：jv 会话里
-        # `list_dir("D:/workspace/jv")` 曾在这条被判成本机，拼成
-        # `/D:/workspace/jv/D:/workspace/jv` 后报"不是目录"。
-        # 远端是 POSIX 时盘符才只可能在本机 —— POSIX 上根本没有这种写法。
-        return not (cfg and _platform(cfg).is_win)
-    if not p.startswith("/"):
-        return False
-    if cfg and _rmt_win(cfg):
-        # 裸 `/` 不算：那是"远端根盘"，不该因为本机 `/` 存在就判本机。
-        return len(p) > 1 and not re.match(r"^/[A-Za-z]:", p)
-    # 远端是 POSIX：只能问本机磁盘，但两边都有的系统目录（/etc、/usr…）
-    # 一律让给远端 —— 理由见 _POSIX_SHARED。
-    return os.path.exists(os.path.expanduser(p)) and not _posix_shared(p)
+    if p:
+        a["path"] = p
+    else:
+        # 空 path 的语义是「就用工作区根」，别给远程分支塞一个空串
+        a.pop("path", None)
+    return cfg, a, rctx
 
 def _cwd_local(cfg, cwd) -> bool:
-    """`run_command` 的 cwd 是该在**本机**跑，还是交给远端。
+    """`run_command` 的 cwd 该在**本机**跑（True），还是交给远端。
 
-    和 `_is_local_abs` 只差一条，但这条必须分叉：**盘符路径算远端**。
-    `D:/workspace/jv` 既是"本机绝对路径的写法"，也是**远端的工作目录** ——
-    jv 会话里最常用的 cwd 就是它，套 `_is_local_abs` 会判成本机，命令跑到
-    mac 上，而用户要的是服务器上那一份。所以判据收窄成「只可能在本机」：
-
-    - 空 / 不以 `/` 开头（盘符、相对路径）→ 远端
-    - `/X:` 形态（`/D:/workspace/jv`）→ 远端，那是远端盘符的另一种写法
-    - Win 远端 + `/…` → 本机：cmd 里没有这种路径（见 `_is_local_abs` 判据 2）
-    - POSIX 远端 + `/…` → 本机磁盘上存在、且不是两边同名的系统目录
-
-    `cwd` 传空不能返回 True：空 cwd 的语义是"在工作区根跑"，远程会话里
-    那就是远端，别因为本机也有个什么目录就抢过来。
+    见 `path_fix.cwd_side`：**盘符算远端** —— `D:/workspace/jv` 既是本机绝对
+    路径的写法，也是 Windows 远端会话里最常用的 cwd，判成本机会让命令跑到本机
+    那份代码上。空 cwd 同理：它的语义是"在工作区根跑"，远程会话里那就是远端。
     """
-    p = str(cwd or "").strip()
-    if not p.startswith("/") or re.match(r"^/[A-Za-z]:", p):
-        return False
-    if not cfg:
-        return False
-    if _rmt_win(cfg):
-        return len(p) > 1
-    return os.path.exists(os.path.expanduser(p)) and not _posix_shared(p)
+    return path_fix.cwd_side(cfg, cwd)
 
 def _rmt_path(cfg, path, base="") -> str:
-    """本地写法 → 远程绝对路径。相对路径以工作区 root 为基准。"""
-    p = str(path or "").strip().replace("\\", "/")
-    root = str(cfg.get("root") or "").rstrip("/")
-    if not p:
-        return base or root
-    # 已经是 `ssh://user@host:port/abs`：右键「添加到对话 / 添加目录到对话」、
-    # 菜单里的「复制路径」、手输，都会把完整标识原样给过来。不认这条的话它会被
-    # 当成相对路径再拼一次 root —— `/D:/workspace/jv/ssh://user@…/md/x.md`，
-    # 用户看到的就是「远程路径不存在」，而路径其实一点没错。
-    # 同目标（host/port 对得上，或解析出的路径确实在当前 root 下）→ 用裸路径；
-    # 别的机器 → 原样返回，让它照常报「路径不存在」，别拼成谁都读不懂的怪路径。
-    if p.lower().startswith("ssh://"):
-        info = _ssh_ws.parse(p) if _ssh_ws else None
-        if info:
-            same = (str(info.get("host") or "") == str(cfg.get("host") or "")
-                    and int(info.get("port") or 22) == int(cfg.get("port") or 22))
-            sub = str(info.get("root") or "")
-            under = bool(root) and (sub == root or sub.startswith(root + "/"))
-            if same or under:
-                return sub or root
-        return p
-    if p.startswith("/"):
-        return p
-    # 远端自己的绝对路径写法（Windows 的 `D:/workspace/jv`）原样返回。按相对
-    # 拼会得到 `/D:/workspace/jv/D:/workspace/jv`，cmd 报「系统找不到指定的
-    # 路径」退出码 9 —— 这正是 jv 会话里最自然的 cwd 写法（实测踩到）。
-    # 认哪些形态由平台对象决定：POSIX 上 `D:/x` 只是名字带冒号的相对目录。
-    abs_p = _platform(cfg).to_remote_path(p)
-    if abs_p:
-        return abs_p
-    while p.startswith("./"):
-        p = p[2:]
-    if p in ("", "."):
-        return root
-    return (root + "/" + p) if root else p
+    """本地写法 → 远程绝对路径。相对路径以工作区 root 为基准。
+
+    实现在 `path_fix.remote_form`：`ssh://` 同目标降成裸路径、明确的远端绝对
+    路径（`/…`、`D:/x`）原样、本机写法里夹着 root 段的剥掉那一段、其余拼
+    root。对已经算出来的绝对路径**幂等** —— `_rmt_paths` 逐段复用靠的就是它。
+    """
+    return path_fix.remote_form(path, cfg, base)
 
 def _rmt_paths(cfg, path) -> list:
     """`_rmt_path` 的多根版：`md,.ai/md` → 两个远程绝对路径。
 
-    远端那几个搜索工具（search_text / find_files / locate_symbol）的 `path`
+    远端那几个搜索工具（search_text / find_files）的 `path`
     参数对模型承诺的是「多个用逗号分隔」，本机那侧（`_t_search_text_core`
     的 `re.split(r"[,;]", raw_path)`）早就这么做了，远程却一直把整串当**一个**
     路径去拼 —— `path="md,.ai/md"` 被拼成 `/D:/workspace/jv/md,.ai/md`，
@@ -1074,7 +1020,7 @@ def _ssh_path_ctx(path, ctx=None):
     目标去连，不能按会话判断。
 
     `ctx` 是原上下文：`ai_dir` / `session_id` 要带过去，否则远程写入不会记进
-    `.ai/edits/`（下一轮 system 的"上一轮改了什么"就会漏掉这些改动）。
+    `.ai/edits/` → 数据根的 `edits/`（下一轮 system 的"上一轮改了什么"就会漏掉这些改动）。
 
     不是 ssh:// / 没登记 / 缺连接参数 → (None, "")，调用方照本地处理。
     """
@@ -1125,6 +1071,28 @@ def _win_q(s) -> str:
     """
     return '"' + str(s).replace('"', '') + '"'
 
+def _rel_prefix(s: str) -> str:
+    """去掉命中行里重复的前导 `./`。
+
+    只能用字符串前缀剥。`s.lstrip("./")` 是按**字符集**剥，`.ai/temp/x` 首字符
+    就是 `.`，会被剥成 `ai/temp/x` —— 返回给模型的路径点开头的目录全没了。
+    """
+    s = str(s or "")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+def _join_hit(root, rel: str) -> str:
+    """命中路径拼回绝对路径。
+
+    rel 已是绝对路径时直接用：path 传的是单个文件（远端 `TGT="$T"`），rg 回的就是
+    全路径，再拼一次 root 会变成 `…/envsetup.sh/envsetup.sh`。
+    """
+    rel = str(rel or "")
+    if rel.startswith("/"):
+        return rel
+    return str(root or "").rstrip("/") + "/" + rel
+
 def _win_hit_path(root, rel: str) -> str:
     """cmd 那侧回来的路径 → 工作区标识里那套绝对路径（`/D:/work/a/b`）。
 
@@ -1136,7 +1104,7 @@ def _win_hit_path(root, rel: str) -> str:
     p = str(rel or "").strip().replace("\\", "/")
     if re.match(r"^[A-Za-z]:", p):
         return "/" + p
-    p = p.lstrip("./")
+    p = _rel_prefix(p)
     base = str(root or "").rstrip("/")
     return (base + "/" + p) if p else base
 
@@ -1579,13 +1547,10 @@ def _rmt_list(args, ctx) -> dict:
 # ---------------------------------------------------------------------------
 
 def _t_list_dir(args: dict, ctx: dict) -> dict:
-    # 本机路径（盘符 / UNC，或 Win 远端的 `/Users/…`）不转远程 —— 见 _is_local_abs
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(args.get("path"), ctx):
-        return _rmt_list(args, ctx)
-    # path 自己带 ssh://（会话在本地、要看的是另一台机器）：按那个目标连
-    rctx, rpath = _ssh_path_ctx(args.get("path"), ctx)
-    if rctx:
-        return _rmt_list(dict(args, path=rpath), rctx)
+    # 本机写法 / 当前工作区 / 另一个登记工作区 / 自带 ssh://：全在 route 里一次判完
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_list(rargs, rctx)
     target = args.get("path") or _default_target(ctx)
     roots = ctx.get("roots") or []
 
@@ -1894,12 +1859,9 @@ def _read_seg_forget(ctx, path) -> None:
     book.pop(str(path), None)
 
 def _t_read_file(args: dict, ctx: dict) -> dict:
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(args.get("path"), ctx):
-        return _rmt_read(args, ctx)
-    # 同 _t_list_dir：path 自带 ssh:// 时按那个目标连（会话在本地也能读）
-    rctx, rpath = _ssh_path_ctx(args.get("path"), ctx)
-    if rctx:
-        return _rmt_read(dict(args, path=rpath), rctx)
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_read(rargs, rctx)
     path = args.get("path") or ""
     if not path:
         raise agent_tools.ToolError("path 不能为空")
@@ -2027,12 +1989,9 @@ def _check_line(chk: dict) -> str:
             "改掉，别留到交棒。" % (rel, chk.get("kind") or "", out))
 
 def _t_write_file(args: dict, ctx: dict) -> dict:
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(args.get("path"), ctx):
-        return _rmt_write(args, ctx)
-    # path 自带 ssh://：会话在本地也直接写远程（同 _t_list_dir）
-    rctx, rpath = _ssh_path_ctx(args.get("path"), ctx)
-    if rctx:
-        return _rmt_write(dict(args, path=rpath), rctx)
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_write(rargs, rctx)
     path = args.get("path") or ""
     content = args.get("content")
     if not path:
@@ -2244,12 +2203,9 @@ def _t_edit_file(args: dict, ctx: dict) -> dict:
     为什么要有它：只有 write_file 的时候，改一行也得先整篇读、再整篇写，
     一轮至少两次调用加几千 token，还容易顺手改坏别处。
     """
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(args.get("path"), ctx):
-        return _rmt_edit(args, ctx)
-    # path 自带 ssh://：会话在本地也直接改远程（同 _t_list_dir）
-    rctx, rpath = _ssh_path_ctx(args.get("path"), ctx)
-    if rctx:
-        return _rmt_edit(dict(args, path=rpath), rctx)
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_edit(rargs, rctx)
     path = args.get("path") or ""
     if not path:
         raise agent_tools.ToolError("path 不能为空")
@@ -2481,7 +2437,7 @@ def _t_run_command(args: dict, ctx: dict) -> dict:
     #
     # 必须排在下面那个远程分支**之前**：远程会话里 cwd 带 ssh:// 时先走
     # `_rmt_path` 会把它当相对路径拼到 root 下（实测拼出
-    # `/D:/workspace/jv/ssh://user@192.0.2.20:22/D:`）。
+    # `/D:/workspace/jv/ssh://user@192.0.2.80:22/D:`）。
     rctx, rpath = _ssh_path_ctx(args.get("cwd"), ctx)
     if rctx:
         return _rmt_run(dict(args, cwd=rpath), rctx)
@@ -2673,8 +2629,8 @@ def _rg_find_files(name: str, root: str, limit: int, should_cancel=None):
     if not rg or not root:
         return None
     base = root if os.path.isdir(root) else (os.path.dirname(root) or ".")
-    # `--hidden`：rg 默认不列隐藏文件，不加它 `.ai` 里的东西永远找不到
-    # （下面的 `_dir_skip` 已经放行 `.ai`，但 rg 那一步就已经漏了）。
+    # `--hidden`：rg 默认不列隐藏文件，不加它 `.ai` 里的东西永远找不到。
+    # 跳过哪些目录只由下面的 `SKIP_DIRS` 决定，不按「点开头」一刀切。
     # 排除目录两段都写，且放在 `--glob name` 之后（后写的覆盖先写的）。
     cmd = [rg, "--files", "--no-ignore", "--hidden", "--glob-case-insensitive",
            "--glob", name, "."]
@@ -2751,15 +2707,12 @@ def _t_find_files(args: dict, ctx: dict) -> dict:
     if not name:
         raise agent_tools.ToolError("name 不能为空")
 
-    # 远程工作区：交给服务器上的 rg / find。本机这条路只认本地路径，
-    # `ssh://…` 拿去 resolve 会变成 C:\…\ssh:\… 再空扫一遍本机目录 ——
-    # 又慢又必然 0 命中（用户看到的就是"ssh 下 find_files 很慢"）。
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(args.get("path"), ctx):
-        return _rmt_find_files(args, ctx)
-    # path 自带 ssh://：按那个目标连（会话在本地也能在远程机器上按名字找文件）
-    rctx, rpath = _ssh_path_ctx(args.get("path"), ctx)
-    if rctx:
-        return _rmt_find_files(dict(args, path=rpath), rctx)
+    # 当前工作区 / 自带 ssh:// / 落在别的工作区 root 下的裸路径：全在 route 里判完。
+    # 本机这条路只认本地路径，`ssh://…` 拿去 resolve 会变成 C:\…\ssh:\… 再空扫
+    # 一遍本机目录 —— 又慢又必然 0 命中。
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_find_files(rargs, rctx)
 
     roots = ctx.get("roots") or []
     base = args.get("path") or _default_target(ctx)
@@ -2870,15 +2823,10 @@ def _text_of_path(path: str, ctx: dict) -> tuple:
     以前只有 diff_text 是"本地专用"：给 `ssh://…` 路径会拿去 resolve 成本地
     路径再报错。远程和本地在这件事上没有理由不一样，统一从这里取。
     """
-    rctx, rpath = _ssh_path_ctx(path, ctx)
-    if rctx:
-        raw = _ssh_ws.read_bytes(_rmt(rctx), rpath,
-                                 limit=agent_tools.MAX_READ_BYTES)
-        return _rmt_decode(raw), os.path.basename(rpath)
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(path, ctx):
-        p = _rmt_path(_rmt(ctx), path)
-        raw = _ssh_ws.read_bytes(_rmt(ctx), p,
-                                 limit=agent_tools.MAX_READ_BYTES)
+    rcfg, rargs, rctx = _route_file_args({"path": path}, ctx)
+    if rcfg is not None:
+        p = str(rargs.get("path") or "")
+        raw = _ssh_ws.read_bytes(rcfg, p, limit=agent_tools.MAX_READ_BYTES)
         return _rmt_decode(raw), os.path.basename(p)
     info = agent_tools.read_file(path, ctx.get("roots") or [],
                                  base=ctx.get("workspace") or ctx.get("cwd") or "")
@@ -3348,8 +3296,8 @@ _RMT_FIND_SKIP = sorted(SKIP_DIRS | {".gradle", ".repo", ".ccache", ".tox"})
 #: （build/make/**），Gradle 项目的 build/ 才是产物 —— 名字撞车，宁可多扫
 #: 一点也不能把源码漏掉。真正几十 GB 的是 out / .repo，剪掉它们就够了。
 #:
-#: **不含 `.ai`**：本地那份 `SKIP_DIRS` 同样放行它（见 `ALLOW_HIDDEN`），
-#: 远程要和本地一致 —— 否则同一个工作区走 SSH 就搜不到记忆 / 设计文档 / 日志。
+#: **不含 `.ai`**：本地那份 `SKIP_DIRS` 同样不含它，远程要和本地一致 ——
+#: 否则同一个工作区走 SSH 就搜不到记忆 / 设计文档 / 日志。
 _RMT_SEARCH_SKIP = sorted({".git", ".svn", ".hg", ".repo", ".gradle", ".ccache",
                            "out", "out_sys", "node_modules", "__pycache__",
                            ".venv", "venv", ".tox", ".idea"})
@@ -3515,10 +3463,10 @@ def _rmt_find_files(args, ctx) -> dict:
             rel = rel[2:]
         if not rel or rel == ".":
             continue
-        # rg 带 --no-ignore 会把 .git / build 里的也吐出来，这里再滤一道
+        # rg 带 --no-ignore 会把 .git / build 里的也吐出来，这里再滤一道。
+        # 只认 `_WALK_SKIP`：点目录不因为"以点开头"被剪掉（`.ai` 就在里面）。
         parts = rel.split("/")
-        if any(p in _WALK_SKIP or (p.startswith(".") and p not in ALLOW_HIDDEN)
-               for p in parts[:-1]):
+        if any(p in _WALK_SKIP for p in parts[:-1]):
             continue
         hits.append(base + "/" + rel)
         if len(hits) >= limit:
@@ -3651,7 +3599,7 @@ def _rmt_search(args, ctx) -> dict:
         # 它的父目录、按文件名搜。
         locate = ('T=%s; '
                   'if [ -d "$T" ]; then TGT=.; cd "$T" || exit 9; '
-                  'elif [ -e "$T" ]; then TGT=$(basename "$T"); '
+                  'elif [ -e "$T" ]; then TGT="$T"; '
                   'cd "$(dirname "$T")" || exit 9; '
                   'else echo "路径不存在: $T" >&2; exit 3; fi; '
                   % _rmt_sh(root))
@@ -3689,10 +3637,14 @@ def _rmt_search(args, ctx) -> dict:
         for raw in lines:
             if win:
                 full = _win_hit_path(root, raw.strip())
+                keep = bool(full) and full != root.rstrip("/")
             else:
-                rel = raw.strip().lstrip("./")
-                full = (root.rstrip("/") + "/" + rel) if rel else ""
-            if full and full != root.rstrip("/"):
+                rel = _rel_prefix(raw.strip())
+                full = _join_hit(root, rel) if rel else ""
+                # rel 非空就留着：单文件 scope 时 full 恰好等于 root，
+                # 再按 full != root 过滤会把唯一的命中丢掉。
+                keep = bool(full)
+            if keep:
                 hits.append(full)
             # cmd 那侧没有 `head -n`，条数得在 Python 这边截
             if win and len(hits) >= limit:
@@ -3730,8 +3682,8 @@ def _rmt_search(args, ctx) -> dict:
             rel, no, text = seg
             # 远程是 Linux：路径保持 `/`。以前这里换成 `\`，结果给模型的是一串
             # `\home\work\gp\...` —— 既不像服务器上的路径，也没法直接拿去 open。
-            rel = rel.lstrip("./")
-            hits.append(root.rstrip("/") + "/" + rel + ":" + no + ":" + text)
+            rel = _rel_prefix(rel)
+            hits.append(_join_hit(root, rel) + ":" + no + ":" + text)
     # 0 命中的兜底统一在 `_t_search_text` 入口做（见那里的三条重试），这里只负责
     # 把"到底搜了哪儿、用了什么"说清楚。
     if not hits:
@@ -3745,7 +3697,7 @@ def _rmt_search(args, ctx) -> dict:
     return {"ok": True, "summary": f"命中 {len(hits)} 行（远程）",
             "content": (f"在 {root} 下搜索 {pattern!r}（远程）：\n"
                         + "\n".join(hits) + note)[:MAX_RESULT_CHARS],
-            # lines 给 locate_symbol 用：它要拿原始命中行分类"定义/引用"，
+            # lines 是原始命中行（不含拼装文案）：要按行自己归类的调用方用它，
             # 从拼好的 content 里再解析一遍太脆。
             "data": {"total": len(hits), "remote": True, "lines": list(hits)}}
 
@@ -3758,17 +3710,21 @@ def _looks_regex(pattern: str) -> bool:
 
 def _t_search_text_core(args: dict, ctx: dict) -> dict:
     """本地 / 远程分流 + 真正的搜索。兜底重试在 `_t_search_text` 里统一做。"""
-    # path 可能是逗号分隔的多个根，这里取第一个**只用来分流**（判是不是远程）。
-    # 真正拆根在分支内部：本机在下面按 `[,;]` 拆，远程由 `_rmt_search` 走
-    # `_rmt_paths`。以前远程不拆，整串被拼成一个目录名 → 必然「路径不存在」。
-    _first = str(args.get("path") or "").split(",")[0]
-    if _rmt(ctx) and _ssh_ws and not _is_local_abs(_first, ctx):
-        return _rmt_search(args, ctx)
-    # 会话在本地、path 却指向 ssh:// 目标：按那个目标连。
-    # 多个根里第一个是 ssh:// 时只搜这一个（混着本地 + 远程没有统一语义）。
-    rctx, rpath = _ssh_path_ctx(_first, ctx)
-    if rctx:
-        return _rmt_search(dict(args, path=rpath), rctx)
+    # path 可能是逗号分隔的多个根，只按**第一个**定方向：混着两台机器没有统一
+    # 语义。真正拆根在分支内部 —— 本机在下面按 `[,;]` 拆，远程由 `_rmt_search`
+    # 走 `_rmt_paths`（以前远程不拆，整串被拼成一个目录名 → 必然「路径不存在」）。
+    parts = [x.strip() for x in re.split(r"[,;]", str(args.get("path") or ""))
+             if x.strip()]
+    rcfg, rpath, rctx = path_fix.route(parts[0] if parts else "", ctx)
+    if rcfg is not None:
+        a = dict(args)
+        if not parts:
+            a.pop("path", None)                       # 空 path = 工作区根
+        elif len(parts) > 1 and rcfg is _rmt(ctx):
+            a["path"] = str(args.get("path") or "")   # 同一台机器：多根照旧拆
+        else:
+            a["path"] = rpath                         # 换了目标：其余根不在这台上
+        return _rmt_search(a, rctx)
     pattern = args.get("pattern") or ""
     if not pattern:
         raise agent_tools.ToolError("pattern 不能为空")
@@ -3952,7 +3908,7 @@ def _t_search_text_core(args: dict, ctx: dict) -> dict:
 #: 不能见到 `\` 就换方向 —— `\d` `\.` 这些正则转义会被改成 `/d` `/`。
 _PATHLIKE_RE = re.compile(r"[\w.-]{2,}[\\/][\w.-]+")
 
-def _t_search_text(args: dict, ctx: dict) -> dict:
+def _t_search_text_retry(args: dict, ctx: dict) -> dict:
     """内容搜索入口：0 命中时自动换一种写法重搜，还不行就把诊断交给模型。
 
     三条兜底，命中就返回并说明**改了哪一处**：
@@ -4015,147 +3971,317 @@ def _t_search_text(args: dict, ctx: dict) -> dict:
                       "- regex=true 时 `( ) . | *` 都按正则解释，字面量要转义")
     return r
 
-# ---------------------------------------------------------------------------
-# 找符号：定义 vs 引用
-# ---------------------------------------------------------------------------
 
-#: 各种语言的"定义"写法。宁可多认几种也别漏：不同工程混着 JS/Python/Java 时，
-#: 只认一种会导致"明明有定义却报没找到"，比误判成引用更误导人。
-_DEF_PATTERNS = (
-    r"^\s*(?:async\s+)?def\s+{n}\b",                       # python
-    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+{n}\b",  # js
-    r"^\s*(?:export\s+)?(?:abstract\s+|final\s+)?class\s+{n}\b",        # java/kt/js
-    r"^\s*(?:export\s+)?(?:interface|enum|trait|struct)\s+{n}\b",
-    r"^\s*(?:public|private|protected|static|final|override|async|\s)*"
-    r"(?:fun|void|int|String|boolean|var|val|let|const)\s+{n}\s*[\(:=]",  # kt/js
-    r"^\s*{n}\s*[:=]\s*(?:function|\()",                   # js 赋值式
-    r"^\s*(?:var|let|const)\s+{n}\b",                      # js 变量
-    r"^\s*#\s*define\s+{n}\b",                             # c
-    r"^[{n}]\s*=",                                          # ini/config
-)
+def _t_search_text(args: dict, ctx: dict) -> dict:
+    """搜文件内容，末尾再拼一段 `[memory_search:i/n]`：这个词在 history 里记过什么。
 
-def _t_locate_symbol(args: dict, ctx: dict) -> dict:
-    """按符号名把命中分成「定义」和「引用」两类返回。
-
-    注意：plugin `code_search` 里也有一份更准的实现（工具名 `find_symbol`）。
-    这里保留自己的轻量扫描，因为它是**不依赖插件**的兜底 —— 插件加载失败、
-    或工作区里根本没有 plugins/ 时，找符号这个动作不能跟着一起消失。
+    「代码里怎么写的」和「我以前是不是查过 / 记过这件事」是两个问题，模型几乎
+    总是连着问。拼在同一个结果里，一次调用就都拿到，省掉它拿同一个词再单独
+    调一遍 memory_search（那要多烧一轮）。
     """
-    symbol = str(args.get("symbol") or "").strip()
-    if not symbol:
-        raise agent_tools.ToolError("symbol 不能为空")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.$]*", symbol):
+    r = _t_search_text_retry(args, ctx)
+    a = dict(args or {})
+    # 尾块只是补充：拼不出来（正则里抽不出词 / 数据根不存在 / 超时）就返回空串，
+    # 绝不能因为补充信息把一次正常的搜索变成失败
+    block = _memory_appendix(str(a.get("pattern") or ""), bool(a.get("regex")), ctx)
+    if block:
+        r["content"] = str(r.get("content") or "") + block
+        r["data"] = dict(r.get("data") or {}, memory_appendix=True)
+    return r
+
+
+# ---------------------------------------------------------------------------
+# 文件骨架 / 最近改动：动手前的两个「先看一眼」
+# ---------------------------------------------------------------------------
+
+#: 骨架正文上限。7000 行文件也就 300 来个声明、一行 30 字上下，6000 字符
+#: 足够看全；超了截尾 —— 看骨架是为了决定读哪段，不是为了读完清单。
+OUTLINE_MAX_CHARS = 6000
+
+
+def _outline_content(label: str, ext: str, text: str, clipped: bool = False) -> dict:
+    """把声明清单拼成回灌正文（本地 / 远程共用，差别只在怎么拿到 text）。"""
+    name = label.replace("\\", "/").rsplit("/", 1)[-1]
+    lines = len(text.splitlines())
+    items = agent_tools.symbols(text, ext)
+    head = "骨架：%s（%d 行，%d 个声明）" % (label, lines, len(items))
+    if not items:
+        return {"ok": True, "summary": "没认出声明：%s" % name,
+                "content": head + (
+                    "\n[没认出声明行：%s 不在规则表里（认 py/js/ts/java/kt/c/h/cpp/md），"
+                    "或者这个文件里确实没有类/函数定义。要看内容就用 read_file "
+                    "分段读。]" % (ext or "无扩展名")),
+                "data": {"total": 0, "shown": 0, "lines": lines}}
+
+    rows, used, shown = [], len(head), 0
+    for it in items:
+        kind = it["kind"]
+        # md 的缩进就是标题级别，其他语言按 4 空格一层压成 2 空格。
+        depth = int(kind[1:]) - 1 if kind[:1] == "h" and kind[1:2].isdigit() \
+            else it["indent"] // 4
+        row = "%d|%s%s (%s)" % (it["line"], "  " * min(depth, 8),
+                                it["name"], kind)
+        if used + len(row) + 1 > OUTLINE_MAX_CHARS:
+            break
+        rows.append(row)
+        used += len(row) + 1
+        shown += 1
+    tail = ""
+    if shown < len(items):
+        tail += ("\n[骨架超过 %d 字符，只列了前 %d 个声明；剩下的用 search_text "
+                 "定位，或者先缩到更小的文件]" % (OUTLINE_MAX_CHARS, shown))
+    if clipped:
+        tail += ("\n[文件超过 %d KB，只扫了前面一部分：后面的声明没进清单]"
+                 % (agent_tools.MAX_READ_BYTES // 1024))
+    return {"ok": True,
+            "summary": "骨架 %s：%d 个声明" % (name, shown),
+            "content": head + "\n" + "\n".join(rows) + tail,
+            "data": {"total": len(items), "shown": shown, "lines": lines}}
+
+
+def _t_outline(args: dict, ctx: dict) -> dict:
+    """一个文件里「第几行是什么声明」：类 / 函数 / 宏 / md 标题。
+
+    省的是往返：七千行的文件想找某个方法，read_file 只能猜 offset 翻几次，
+    先看骨架就知道该读哪一段。
+    """
+    path = str(args.get("path") or "").strip()
+    if not path:
         raise agent_tools.ToolError(
-            f"symbol 只能是标识符（字母/数字/下划线），收到 {symbol!r}。"
-            "要找别的东西请用 search_text。")
+            "path 不能为空：outline 一次只看一个文件；要把整个目录的符号列出来，"
+            "先用 find_files 缩到具体文件")
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        return _rmt_outline(rargs, rctx)
 
-    # 别名词表：早期描述里写的是 def / ref，模型按直觉传这两个是常事。
-    # enum 只在 schema 层约束，上游不校验时就会原样送进来 —— 直接落到 both
-    # 会让"只查定义"悄悄变成"全都查"，结果变吵还不知道为什么。
-    mode = str(args.get("mode") or "both").strip().lower()
-    mode = {"def": "definitions", "definition": "definitions",
-            "ref": "references", "reference": "references"}.get(mode, mode)
-    if mode not in ("definitions", "references", "both"):
-        mode = "both"
+    roots = ctx.get("roots") or []
+    base = ctx.get("workspace") or ctx.get("cwd") or ""
+    full = agent_tools.resolve(path, roots, base)
+    if os.path.isdir(full):
+        raise agent_tools.ToolError(
+            "outline 一次只看一个文件，这是目录：%s\n"
+            "看目录里有什么用 list_dir；想知道哪些文件刚被改过用 "
+            "recent_files；先 find_files 缩到具体文件再来。" % full)
+    info = agent_tools.read_file(path, roots, base=base)
+    return _outline_content(info["path"], os.path.splitext(info["path"])[1],
+                            info["text"], bool(info.get("truncated")))
+
+
+def _rmt_outline(args, ctx) -> dict:
+    """远程版：读一次字节，剩下的解析与本地同一套。"""
+    cfg = _rmt(ctx)
+    path = _rmt_path(cfg, args.get("path"))
+    cap = agent_tools.MAX_READ_BYTES
     try:
-        limit = max(1, min(int(args.get("limit") or 40), 200))
+        raw = _ssh_ws.read_bytes(cfg, path, limit=cap + 1)
+    except Exception as e:                    # noqa: BLE001
+        raise agent_tools.ToolError(
+            "远程读取失败（%s）：%s" % (path, e) + _RMT_FAIL_TAIL
+            + _rmt_local_hint(cfg, args.get("path")))
+    clipped = len(raw) > cap
+    text = _rmt_decode(raw[:cap] if clipped else raw)
+    return _outline_content(path, os.path.splitext(path)[1], text, clipped)
+
+
+def _recent_ai_set() -> tuple:
+    """AI 这一轮改过的东西：返回 `(绝对路径集, 相对路径集)`，小写斜杠形态。
+
+    只是标记，**不当数据源**：agent_fsdirty 是进程内环形表，没有 mtime、
+    重启即空，只能回答「我刚改过哪些」。它记的是 args 里**原样**的 path
+    （可能相对、可能绝对），所以两套分开存、比较时分头比。
+    """
+    try:
+        _cur, paths = agent_fsdirty.since(0)
+    except Exception:                         # noqa: BLE001
+        return set(), set()
+    abso, rel = set(), set()
+    for p in paths or ():
+        s = str(p).strip().replace("\\", "/").lower()
+        if not s or s == agent_fsdirty.ANY:
+            continue
+        if s.startswith("/") or (len(s) > 2 and s[1] == ":"):
+            abso.add(s)
+        else:
+            # 只剥前导 "./"：`lstrip("./")` 是按字符集剥，`.ai/x` 会变成 `ai/x`。
+            while s.startswith("./"):
+                s = s[2:]
+            if s:
+                rel.add(s)
+    return abso, rel
+
+
+def _recent_is_ai(path, abso, rel) -> bool:
+    p = str(path).replace("\\", "/").lower()
+    if p in abso:
+        return True
+    return any(p.endswith("/" + r) for r in rel)
+
+
+def _recent_render(label, minutes, res) -> dict:
+    abso, rel = _recent_ai_set()
+    rows = []
+    for it in res["items"]:
+        mark = " [AI]" if _recent_is_ai(it["path"], abso, rel) else ""
+        rows.append("%s  %8d  %s%s" % (
+            time.strftime("%m-%d %H:%M", time.localtime(it["mtime"])),
+            it["size"], it["path"], mark))
+    head = "最近 %d 分钟改过的文件：%s（%s%s）" % (
+        minutes, label,
+        ("看了 %d 个文件" % res["scanned"]) if res.get("scanned") is not None
+        else "一条 find 扫完",
+        "，到上限先停" if res["truncated"] else "")
+    if not rows:
+        return {"ok": True, "summary": "最近 %d 分钟没有改动" % minutes,
+                "content": head + (
+                    "\n[这个窗口里没有文件被改过。要么窗口太短（minutes 放大），"
+                    "要么路径不对（先 list_dir 确认）；刚 svn checkout / 解压出来的"
+                    "文件 mtime 全是落地时间，也会一起命中的。]"),
+                "data": {"count": 0, "scanned": res["scanned"],
+                         "truncated": res["truncated"]}}
+    content = head + "\n" + "\n".join(rows)
+    if res["truncated"]:
+        content += ("\n[结果被上限截断了，可能不全：把 path 收窄到子目录，"
+                    "或把 minutes 调小]")
+    return {"ok": True,
+            "summary": "最近 %d 分钟 %d 个文件" % (minutes, len(rows)),
+            "content": content,
+            "data": {"count": len(rows), "scanned": res["scanned"],
+                     "truncated": res["truncated"]}}
+
+
+#: 远端 find 最多收多少行结果。find 的遍历顺序不是 mtime 顺序，这一刀
+#: 理论上可能丢掉更新的文件 —— 只在上万条的极端情况下发生，正文里会说明。
+_RECENT_SH_MAX = 20000
+
+
+def _rmt_recent_shell(cfg, start, minutes, limit):
+    """POSIX 远端一条 `find` 扫完，失败返回 None 让调用方回落 SFTP。
+
+    为什么必须优先走这条路：SFTP 逐层列目录每层一次往返，实测 **390 个文件
+    就吃掉 3 秒预算** —— 几万文件的工程上永远只能拿到「到上限先停」的半份
+    结果。busybox 之类没有 `-printf` 的，rc 非 0 且无输出，自动回落。
+    """
+    terms = " -o ".join("-name %s" % _rmt_sh(d)
+                        for d in sorted(agent_tools.FIND_SKIP_DIRS))
+    cmd = ("find %s -type d \\( %s \\) -prune -o -type f -mmin -%d "
+           "-printf '%%T@\\t%%s\\t%%p\\n' 2>/dev/null | head -n %d"
+           % (_rmt_sh(start), terms, minutes, _RECENT_SH_MAX + 1))
+    try:
+        rc, out, _err = _ssh_ws.run_stream(
+            cfg, cmd, timeout=40,
+            should_cancel=None)
+    except Exception:                     # noqa: BLE001
+        return None
+    text = str(out or "")
+    if rc != 0 and not text.strip():
+        return None
+    rows = [ln for ln in text.replace("\r", "").split("\n") if ln.strip()]
+    cut = len(rows) > _RECENT_SH_MAX
+    items = []
+    for line in rows[:_RECENT_SH_MAX]:
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        try:
+            items.append({"path": parts[2], "mtime": int(float(parts[0])),
+                          "size": int(parts[1])})
+        except ValueError:
+            continue
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"items": items[:limit], "scanned": None, "truncated": cut,
+            "cutoff": int(time.time() - minutes * 60)}
+
+
+def _rmt_recent(ctx, start, minutes, limit) -> dict:
+    """远程扫最近改动：POSIX 用 `find -mmin`，Windows 回落 SFTP 逐层列。
+
+    Windows 远端只有 cmd.exe，`find -mmin` / `forfiles` 两边不通用（同
+    ssh_workspace.walk 的理由），那条路靠 `st_mtime`。SFTP 每层一次往返，
+    所以用「看过的文件数 + 秒数」两把闸卡住，到顶就标 truncated。
+    """
+    cfg = _rmt(ctx)
+    if not _rmt_win(cfg):
+        res = _rmt_recent_shell(cfg, start, minutes, limit)
+        if res is not None:
+            return res
+    return _rmt_recent_sftp(cfg, start, minutes, limit)
+
+
+def _rmt_recent_sftp(cfg, start, minutes, limit) -> dict:
+    t0 = time.time()
+    cutoff = t0 - minutes * 60
+    cap_files = agent_tools.recent.MAX_SCAN_FILES
+    cap_secs = agent_tools.recent.MAX_SECS
+    items, scanned, truncated = [], 0, False
+    stack = [start]
+    while stack:
+        d = stack.pop()
+        try:
+            entries = _ssh_ws.list_dir(cfg, d, ttl=0)
+        except Exception as e:                # noqa: BLE001
+            if d == start:
+                raise agent_tools.ToolError(
+                    "远程列目录失败（%s）：%s" % (d, e) + _RMT_FAIL_TAIL
+                    + _rmt_local_hint(cfg, d))
+            continue                          # 子树权限不足不该毁掉整次扫描
+        for it in entries:
+            nm = str(it.get("name") or "")
+            if not nm or nm in agent_tools.FIND_SKIP_DIRS:
+                continue
+            full = (d.rstrip("/") + "/" + nm) if d.rstrip("/") else "/" + nm
+            if it.get("isDir"):
+                stack.append(full)
+                continue
+            scanned += 1
+            if scanned > cap_files or (time.time() - t0) > cap_secs:
+                truncated = True
+                break
+            mt = int(it.get("mtime") or 0)
+            if mt < cutoff:
+                continue
+            items.append({"path": full, "mtime": mt,
+                          "size": int(it.get("size") or 0)})
+        if truncated:
+            break
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"items": items[:limit], "scanned": scanned,
+            "truncated": truncated, "cutoff": int(cutoff)}
+
+
+def _t_recent_files(args: dict, ctx: dict) -> dict:
+    """最近 N 分钟被改过的文件，按 mtime 倒序。
+
+    补的是「svn status 只说有没有改动，不说什么时候动的」这个缺口；
+    agent_fsdirty 只记 AI 自己改的，查不了别人刚提交上来的东西。
+    """
+    try:
+        minutes = int(args.get("minutes") or 120)
     except (TypeError, ValueError):
-        limit = 40
+        minutes = 120
+    minutes = max(1, min(minutes, 60 * 24 * 30))
+    try:
+        limit = int(args.get("limit") or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(limit, 200))
 
-    # 远程判断必须在 resolve **之前**：resolve 会把 `ssh://…` 变成
-    # `C:\…\ssh:\…` 这种本地路径，接着 os.walk 空扫一遍、回一句"没找到"。
-    # 以前就是这么"静默不支持远程"的。
-    root_raw = str(args.get("path") or "").strip() or _default_target(ctx)
-    rctx, rpath = _ssh_path_ctx(root_raw, ctx)
-    if rctx:
-        remote_target = rpath
-    elif _rmt(ctx) and _ssh_ws and not _is_local_abs(root_raw, ctx):
-        remote_target = _rmt_path(_rmt(ctx), root_raw)
+    raw = str(args.get("path") or "").strip()
+    # 远程判断必须在 resolve 前：resolve 会把 ssh://… 拼成 C:\…\ssh:\…
+    rcfg, rargs, rctx = _route_file_args(args, ctx)
+    if rcfg is not None:
+        label = str(rargs.get("path") or "")
+        res = _rmt_recent(rctx, label, minutes, limit)
     else:
-        remote_target = ""
-    root = (remote_target if remote_target else
-            agent_tools.resolve(root_raw, ctx.get("roots") or [],
-                                ctx.get("workspace") or ctx.get("cwd") or ""))
-
-    esc = re.escape(symbol)
-    def_res = [re.compile(p.format(n=esc)) for p in _DEF_PATTERNS]
-    # 引用：整个词出现，但不是定义行
-    ref_re = re.compile(r"(?<![A-Za-z0-9_$])" + esc + r"(?![A-Za-z0-9_$])")
-
-    defs, refs = [], []
-    scanned = 0
-
-    # 远程工作区：命中行从服务器拿（本地遍历 UNC 会慢到超时），
-    # 「是定义还是引用」的判定仍在本地 —— 那只是几行正则。
-    # 走 `_t_search_text` 而不是另起一套：正则/斜杠兜底、路径判类型、
-    # 退出码透出都在那边，复制一份必然走样。
-    if remote_target:
-        res = _t_search_text({"pattern": symbol, "path": remote_target,
-                              "max_results": limit * 6, "regex": False},
-                             rctx or ctx)
-        if not res.get("ok"):
+        start = agent_tools.resolve(raw or _default_target(ctx),
+                                    ctx.get("roots") or [],
+                                    ctx.get("workspace") or ctx.get("cwd") or "")
+        if not os.path.isdir(start):
             raise agent_tools.ToolError(
-                "远程找符号失败：%s" % (res.get("content") or ""))
-        ssh_hits = ((res.get("data") or {}).get("lines") or [], None, None)
-    else:
-        ssh_hits = None
-    if ssh_hits is not None:
-        hits, _n, _tr = ssh_hits
-        scanned = -1                      # -1 = 远程，文案里不报文件数
-        for item in hits:
-            parts = item.rsplit(":", 2)
-            line = parts[2].strip() if len(parts) >= 3 else item
-            is_def = any(r.search(line) for r in def_res)
-            (defs if is_def else refs).append(item)
-    else:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for fn in filenames:
-                fp = os.path.join(dirpath, fn)
-                # 和 search_text 同一套：不筛格式、不按大小跳过
-                fh = _open_text(fp)
-                if fh is None:
-                    continue
-                try:
-                    with fh:
-                        lines = fh.read().splitlines()
-                except (OSError, ValueError):
-                    continue
-                scanned += 1
-                for i, line in enumerate(lines):
-                    if not ref_re.search(line):
-                        continue
-                    is_def = any(r.search(line) for r in def_res)
-                    item = f"{fp}:{i + 1}: {line.strip()[:180]}"
-                    (defs if is_def else refs).append(item)
-
-    scan_txt = "远程 SSH 搜索" if scanned < 0 else f"扫描 {scanned} 个文件"
-    out = []
-    if mode in ("definitions", "both") and defs:
-        out.append(f"## 定义（{len(defs)} 处）")
-        out.extend(defs[:limit])
-    if mode in ("references", "both") and refs:
-        room = max(0, limit - (len(defs) if mode == "both" else 0))
-        if room:
-            out.append(f"\n## 引用（{len(refs)} 处，最多列 {room} 条）")
-            out.extend(refs[:room])
-
-    if not out:
-        return {"ok": True, "summary": f"没找到 {symbol}",
-                "content": (f"在 {root} 下没有找到符号 {symbol}"
-                            f"（{scan_txt}）。\n"
-                            "提示：确认拼写/大小写；跨语言关键字差异大，"
-                            "可以退回用 search_text 按文本搜。"),
-                "data": {"total": 0, "definitions": 0, "references": 0}}
-
-    return {
-        "ok": True,
-        "summary": f"{symbol}：{len(defs)} 处定义 / {len(refs)} 处引用",
-        "content": (f"符号 {symbol}（根目录 {root}，{scan_txt}）：\n"
-                    + "\n".join(out))[:MAX_RESULT_CHARS],
-        "data": {"total": len(defs) + len(refs),
-                 "definitions": len(defs), "references": len(refs)},
-    }
+                "不是一个目录：%s\nrecent_files 按目录扫；单个文件的修改时间看 "
+                "list_dir。" % start)
+        res = agent_tools.recent_files(start, minutes, limit)
+        label = start
+    return _recent_render(label, minutes, res)
 
 # ---------------------------------------------------------------------------
 # 待办清单：多步任务时防止中途忘记
@@ -4180,8 +4306,34 @@ def _todo_key(ai_dir: str, sid: str) -> str:
     d = str(ai_dir or "").strip()
     return (d + "\x00" + sid) if d else sid
 
+
+def _image_probe(args: dict) -> dict:
+    """`image(probe=true)`：走 agent_pixel 的像素统计，结果是**纯文本，不带图**。
+
+    故意不返回 image_url：这条路的用途是「读数字」（通道是否恒定、明暗压在
+    alpha 还是色值上、渐变方向），不需要也没必要再把整张图按视觉 token 传一遍。
+    """
+    import agent_pixel
+
+    path = str(args.get("path") or "").strip()
+    try:
+        report = agent_pixel.probe(path, str(args.get("args") or ""))
+    except agent_pixel.PixelError as e:
+        raise agent_tools.ToolError(str(e))
+    return {
+        "ok": True,
+        "summary": "像素事实：" + agent_pixel.headline(report),
+        "content": report,
+        "probe": True,
+    }
+
+
 def _t_image(args: dict, ctx: dict) -> dict:
-    """读本地图片，作为**多模态图片**交给模型。
+    """读本地图片：默认把图当**多模态图片**交给模型，`probe=true` 则只给像素事实。
+
+    两个模式共用 `path`：看「图长什么样」用默认，问「RGB 到底是不是恒定、
+    明暗在 alpha 还是色值、渐变朝哪」用 probe —— 后者给的是纯文本数字，
+    能反复比对、不占视觉 token，改图前定方向就该先跑它。
 
     为什么 data_url 不放进 content（2026-10 改）：
     以前整份 base64 塞进 content，等于让它按**文本 token** 计价 ——
@@ -4196,6 +4348,10 @@ def _t_image(args: dict, ctx: dict) -> dict:
     换成「[截图已省略]」占位，不再随步数累积。
     data_url 仍然整份给出，不在这里裁 —— 裁了就是坏 base64。
     """
+    if args.get("probe") or str(args.get("args") or "").strip():
+        # 给了 args（--roi / --cur ...）本身就意味着要统计口径，不必再补 probe=true
+        return _image_probe(args)
+
     import agent_image
 
     path = str(args.get("path") or "").strip()
@@ -4523,13 +4679,13 @@ def _todo_plans(raw) -> list:
         if not isinstance(p, dict):
             raise agent_tools.ToolError(
                 "plans 第 %d 套不是对象（要 {title, items}）" % i)
-        title = str(p.get("title") or "").strip()[:40]
+        title = str(p.get("title") or "").strip()
         if not title:
             raise agent_tools.ToolError(
                 "plans 第 %d 套缺 title：这套和别套差在哪，得一句话写清" % i)
         if title in seen:
-            # 带上撞车的那一套序号：只说「%s 重复了」，模型分不清是哪两套
-            # （尤其三套标题前 40 字一样的场景），改完再撞一次。
+            # 带上撞车的那一套序号：只说「%s 重复了」，模型分不清是哪两套，
+            # 改完再撞一次。
             raise agent_tools.ToolError(
                 "plans 里标题重复：第 %d 套和第 %d 套都是「%s」——每套标题要能区分"
                 % (i, seen[title], title))
@@ -4544,6 +4700,44 @@ def _todo_plans(raw) -> list:
             "plans 要给 %d-%d 套（现在 %d 套）"
             % (TODO_PLAN_MIN, TODO_PLAN_MAX, len(out)))
     return out
+
+#: 用户在卡片上「✎ 写一句」时，哪些说法算「换个干法」而不是「改清单」。
+#:
+#: doc 必须排在 deliver 前面判：他常把两句写在一起（「别动代码，只改文档」），
+#: 先认 deliver 那批会把它判成「仅回复」——正好判反。
+_PLAN_INTENT_WORDS = (
+    ("doc", ("只改文档", "仅改文档", "只更新文档", "仅更新文档",
+             "只写文档", "仅写文档", "只改说明", "只补文档")),
+    ("deliver", ("仅回复", "只回复", "只给结论", "仅给结论",
+                 "只回答", "仅回答", "别改代码", "不要改代码",
+                 "别动代码", "不要动代码", "别改文件", "不要改文件",
+                 "别动文件", "不要动文件", "停手", "只解释", "仅解释")),
+)
+
+def _plan_intent(text: str) -> str:
+    """从「✎ 写一句」的原话里认出他要把这一轮的干法改成什么，认不出返回 ""。
+
+    为什么要由服务端判，而不是继续全部交给模型 —— `_ask_todo_pick` 的注释里写着
+    「两种意思服务端分不出来（判关键词一换说法就废），所以原话原样交回、由模型
+    分辨」。前半句今天仍然成立：这句**意思**仍要靠模型分辨（他可能只是在改清单）。
+    被推翻的是后半句的推论：光把话交回模型，模型分辨对了也没用 —— 它会在工具
+    结果里看到「仅回复 → next=deliver」，交棒时照样填 apply。因为决定去哪的只有
+    它自填的 next，没有任何一处代码认用户这句话（这才是「我选的仅回复、怎么进
+    apply 了」的真正原因）。
+
+    所以这里只做一件很窄的事：**只认说得最死的几种说法**，命中就写进
+    `stage["intent"]` 由 `finish_stage` 强制覆盖 next；没命中一概返回 ""，原话
+    照旧交回模型分辨 —— 说法新颖的一概不受影响，不会把「改清单」误锁成
+    「仅回复」。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    for sid, words in _PLAN_INTENT_WORDS:
+        for w in words:
+            if w in s:
+                return sid
+    return ""
 
 def _ask_todo_pick(ctx: dict, question: str, cands: list, plans=None):
     """弹一张「定清单」卡，返回 `(条目, 说明, 原话)`；没等到答复时条目为 None。
@@ -4607,6 +4801,33 @@ def _todo_ask(ctx: dict, args: dict, key: str, ai_dir: str, mkey: str) -> dict:
     「第一步的时候 todo 需要 ask 才生成，其他时候 ask_user 还是正常询问」。
     挂在 todo 上还有个好处 —— 填清单和定清单是同一个工具，模型不会漏掉一步。
     """
+    # ★ 他已经在上一张卡上把这一轮的干法定死了（「✎ 写一句」写了「仅回复 /
+    # 只改文档」，`_plan_intent` 认出来锁进 stage["intent"]）。这时候再弹一张卡，
+    # 等于把他那句指令当成「清单没写清」—— 实测他会连说两三遍、卡一张接一张。
+    # 所以直接打回，但仍照旧 append "todo:ask" 标记：闸门问的是「问过用户没有」，
+    # 标记不打会让 finish_stage 的清单闸门判「还没把清单摆给用户勾」把流程锁死。
+    #
+    # 回 ok=True 而不是 False：这不是工具失败（他人确实答了），回 False 会让同一个
+    # 指纹重试两次就吃 failure 刹车、整轮 0 字收场 —— 而他要的正是「别再问了，
+    # 照我说的办」。
+    _intent_locked = ""
+    _st_now = ctx.get("stage")
+    if isinstance(_st_now, dict):
+        _intent_locked = str(_st_now.get("intent") or "")
+    if _intent_locked:
+        bucket = ctx.get("stage_tools")
+        if not isinstance(bucket, list):
+            bucket = ctx["stage_tools"] = []
+        if "todo:ask" not in bucket:
+            bucket.append("todo:ask")
+        _what = "只改文档" if _intent_locked == "doc" else "仅回复（只给结论）"
+        return {"ok": True,
+                "summary": "用户已把干法定为%s，不要再弹卡" % _what,
+                "content": ("用户已经用「✎ 写一句」把这一轮的干法定为「%s」，"
+                            "不会再回答清单卡：**不要再调 todo(action=\"ask\")**，"
+                            "也不要重列清单。\n"
+                            "照他说的办，干完直接交棒，next 填 %s。"
+                            % (_what, _intent_locked))}
     # 删掉 items 入口之后，模型手里还留着旧习惯（老版本 tools.json 写过「没分支就给
     # items」）。静默当 1 组会把"漏写分支"一直藏下去，所以直接退回去教它改成 plans。
     if args.get("items"):
@@ -4650,6 +4871,23 @@ def _todo_ask(ctx: dict, args: dict, key: str, ai_dir: str, mkey: str) -> dict:
         # 标记照打：闸门问的是「问过用户没有」，清单定没定由 todo 文件决定。以前这里
         # 清标记 = 把「清单没定」编码成「没问过」，于是 next=doc 被闸门打回「还没把
         # 清单摆给用户勾」，模型只能再弹卡。
+        # ★ 他这句如果是在改**干法**（仅回复 / 只改文档），顺手锁进本步的 stage：
+        # 以前只把它写进工具结果里劝模型，模型也确实分辨对了，可交棒时照样填
+        # apply —— 因为 next 是它自填的，没有一处代码认用户这句话。
+        # 锁在 stage 上而不是 ctx 顶层：阶段推进时 stage 整体重建
+        # （web_agent 进阶段处），下一段路天然清掉，不会串到下一轮。
+        _intent = _plan_intent(said)
+        _st_cur = ctx.get("stage")
+        if _intent and isinstance(_st_cur, dict):
+            _st_cur["intent"] = _intent
+            print("[flow] 用户在清单卡上把干法定为 %s：%s"
+                  % (_intent, said[:40]))
+        _lock_note = ""
+        if _intent:
+            _lock_note = ("（框架已把这一轮的出口锁成 %s：交棒时 next 填 %s，"
+                          "填别的会被覆盖；清单这次不需要定。）\n"
+                          % ("只改文档" if _intent == "doc" else "仅回复（只给结论）",
+                             _intent))
         bucket = ctx.get("stage_tools")
         if not isinstance(bucket, list):
             bucket = ctx["stage_tools"] = []
@@ -4657,7 +4895,7 @@ def _todo_ask(ctx: dict, args: dict, key: str, ai_dir: str, mkey: str) -> dict:
             bucket.append("todo:ask")
         return {"ok": True,
                 "summary": "用户写了：「%s」" % said[:40],
-                "content": ("用户没有勾选，而是写了一句：「%s」。\n"
+                "content": (_lock_note + "用户没有勾选，而是写了一句：「%s」。\n"
                             "先分辨他这句是哪种意思，再决定做哪件：\n"
                             "1) 在改这份清单（增删条目、换方向）→ 按他这句话**重新列一整份"
                             "清单**，再调 todo(action=\"ask\", plans=[...]) 摆一张新卡；"
@@ -4791,63 +5029,274 @@ def _t_check_files(args: dict, ctx: dict) -> dict:
     roots = ctx.get("roots") or []
     return agent_tools.check_files(paths, roots=roots)
 
-def _t_memory_save(args: dict, ctx: dict) -> dict:
-    """把一条经验写进 AI 记忆（<宿主根>/free/ai_memory/<名字>.md）。
+#: 一次最多回几条：这是「我以前记过吗」的确认，不是检索 —— 三条原文已经能
+#: 占满上下文，再多会把真正要用的挤掉。要看全用 search_text。
+MEMORY_SEARCH_MAX = 3
 
-    这条路**人工不参与**：写完立刻落盘，下一轮它就摆在 user 消息最前面，
-    模型自己看得见。所以宁可少记 —— 记忆越多，噪音越大。
-    写哪一份看 ctx 的 workspace：有工作区就写该工程那份（文件名取目录名），
-    没有就写全局的 AI记忆.md。去重 / 截断 / 满 50 条时挪走哪条都在
-    agent_tools.append_ai_memory 里，两份各算各的。
-    weight 是**写入时自评的泛用性**（0-100）：满 50 条时框架按「weight + 检索命中
-    次数 + 十天内新写的 10 分」排序，把最低的那条挪进 `<名字>_old.md` 归档（还能
-    搜到），这个分数就是这条记忆的续命优先级，别一律给同一个数。
+#: 标签名本身。`[memory_search]` 是无结果的短句；有命中时每条前面挂
+#: `[memory_search:i/n]`，所以序号那半边要拼在这里（见 _t_memory_search）
+MEMORY_SEARCH_TAG = "memory_search"
+
+#: 认的后缀：历史数据根里值得回看的就是笔记（md）、工具输出（json / log）、纯文本
+MEMORY_SEARCH_GLOBS = ["*.md", "*.json", "*.log", "*.txt"]
+
+#: 跳过的目录：屏幕截图、上传附件、备份都挂在这几个名字下，又大又跟「记过什么」无关
+MEMORY_SEARCH_SKIPS = ["adb_screen", "win_screen", "uploads", "backup", "bak"]
+
+#: 过程流水（会话正文 / 每轮改盘 diff / 运行日志）：每轮都在重写，按文件 mtime
+#: 倒序取前 3 条时必然霸榜 —— 搜「落盘」，回的 3 条全是本会话刚写的记录，
+#: 「记过什么」被自己的流水挤空了。所以默认排掉，`include_sessions=true` 才给。
+#:
+#: 只在这里排、**不动 `SKIP_DIRS`**：那张表管的是 search_text 的目录剪枝，
+#: 而 search_text 必须还能回看会话正文与日志（排查就靠它）。
+#:
+#: `sessions` 写两条是因为两套引擎的 `*` 口径不同：rg 的 `*` 不跨 `/`，要 `**/`
+#: 才跨；fnmatch（没装 rg 的兜底路）的 `*` 跨 `/`，但 `**/sessions/**` 又要求
+#: sessions 前还有一段。只留任一条都会漏掉「直接躺在 sessions/ 下的 <会话>.json」
+#: 这个最常见的位置（实测 rg 用 `*/sessions/*.json` 命中 0）。
+#: `agent.log` 两边都按文件名匹配，一条就够。
+#: 别把 `sessions` 整个目录排掉：只排它的 json 正文就够，整目录排会把人工放进去的
+#: md 一起藏了。旧注释说的 `sessions/history/*.md` 核对过数据根：0 处（代码也不往
+#: 那儿写），下面 `**/history/*.md` 命中的全是压缩底稿。
+#:
+#: 压缩底稿（`archive/compact/<会话>-<时间>.md`，路径见 agent_llm.compact_archive_dir）
+#: 也在这里排：它是被判给摘要的模型消息碎片，不是会话记录、更不是笔记 ——
+#: 每压一轮重写一遍、mtime 恒最新，一样会把「记过什么」挤空。要完整流水去搜
+#: `sessions/` 与 `edits/`，那两份才是全程。
+#: 它同样写两条：`**/archive/**` 管 rg 的文件命中，裸名 `archive` 管 Python 兜底
+#: 路的目录剪枝 —— `_walk_search` 只把**目录名**交给 `_match_any` 比，
+#: 带 `/` 的模式匹配不上目录名。
+#: `**/history/*.md` 兜的是早期落点：底稿一度写在 `<ai_dir>/history/` 下
+#: （现存 history\ai\history\20261214-130128-s19.md 就是那种）。这里用 `**/`
+#: 而不是 `*/`：rg 那侧的路径带 `./` 前缀，单个 `*` 不跨 `/` 就命中不了
+#: （同 `*/sessions/*.json` 实测命中 0 的原因），而 fnmatch 的 `*` 跨 `/`，
+#: 一条同时管两条路。只匹配「直接躺在 history/ 下的 md」，`ai/md/*.md` 是笔记，照搜。
+MEMORY_SEARCH_FLOW_GLOBS = ["**/sessions/**/*.json", "*/sessions/*.json",
+                            "**/edits/**", "agent.log",
+                            "**/archive/**", "archive", "**/history/*.md"]
+
+#: 扫描额度（不是返回额度）：结果要按文件 mtime 倒序才准，扫到 limit 就停的话
+#: 拿到的是「谁先被扫到」。实测数据根 4.5GB / 38977 文件全扫约 0.3s、命中行峰值
+#: 不到 900，2000 够用又不至于把结果留在内存里。
+MEMORY_SEARCH_SCAN = 2000
+
+
+def _history_hit_line(line: str, root: str) -> str:
+    """把搜索器的 `<绝对路径>:<行号>: <内容>` 改写成 `history/<工作区>/<相对路径>:<行号>: <内容>`。
+
+    绝对路径又长又是本机的，模型抄不进 read_file 的入参；换成相对数据根的前缀，
+    换个工作区、换台机器都还认得出来是哪个文件。Windows 盘符里也有冒号，
+    所以从右边找": "和":<数字>"来拆，不能按第一个冒号切。
     """
-    text = args.get("text") or args.get("content") or ""
-    if not str(text).strip():
-        # ai 空参不当错误：交付那条路（_save_deliver_memory，:6699-6701）本来就是
-        # 空就 return ""，不写也不报错。工具这里再抛红只会让人以为记忆丢了。
-        # 但 content 必须明说「没写」—— 模型只读 content、不读 status，别让它以为记上了。
-        return {"ok": True,
-                "content": "没写：text 为空，这条记忆没有落盘"
-                           "（没有内容要记就别调这个工具）。"}
-    ws = str(ctx.get("workspace") or "")
-    r = agent_tools.append_ai_memory(str(text), str(args.get("tag") or ""), ws,
-                                     args.get("weight"))
-    name = r["path"].replace("\\", "/").rsplit("/", 1)[-1]
-    if r.get("duplicate"):
-        return {"ok": True, "duplicate": True,
-                "content": "这条已经记过了，没重复写（%s 现有 %d 条）：%s"
-                           % (name, r.get("count") or 0, r["path"])}
-    msg = "已记入 AI 记忆 %s（现有 %d 条，权重 %d）：%s" % (
-        name, r.get("count") or 0, r.get("weight") or 0, r["path"])
-    if r.get("archived"):
-        msg += "；已满 %d 条，把分最低的「%s」挪进了 %s" % (
-            agent_tools.AI_MEMORY_MAX_ITEMS, r["archived"],
-            r["archived_path"].replace("\\", "/").rsplit("/", 1)[-1])
-    return {"ok": True, "duplicate": False, "content": msg}
+    head, body = line, ""
+    cut = line.rfind(": ")
+    if cut > 0:
+        head, body = line[:cut], line[cut + 2:]
+    no = ""
+    m = re.match(r"^(.*):(\d+)$", head)
+    if m:
+        head, no = m.group(1), m.group(2)
+    try:
+        rel = os.path.relpath(head, root).replace(os.sep, "/")
+    except ValueError:                  # 不同盘符：relpath 抛 ValueError，原样留着
+        rel = head
+    out = "history/" + rel + (":" + no if no else "")
+    return out + (": " + body if body else "")
+
+
+def _hit_file_mtime(path: str, cache: dict) -> float:
+    """文件 mtime，一次搜索里每个文件只 stat 一次；stat 失败当最旧（排最后）。"""
+    if path not in cache:
+        try:
+            cache[path] = os.path.getmtime(path)
+        except OSError:
+            cache[path] = 0.0
+    return cache[path]
+
+
+def _newest_hits(hits: list, limit: int) -> tuple:
+    """按「文件 mtime 倒序、同文件行号升序」取前 limit 条，返回 ``(行, 总命中数)``。
+
+    搜索器吐的是目录遍历序：额度一到就停，命中谁完全看磁盘上哪个目录先被读到。
+    所以扫描额度放大到 `MEMORY_SEARCH_SCAN` 扫完整根，排序在这里做 —— 回的是
+    「最近改过的文件里先说的事」，而不是「碰巧排在前面的事」。
+
+    上下文行（`-` 分隔）丢掉：本工具传的 ctx_lines=0，真出现也是同文件的邻近行，
+    混进排序只会把三条额度占掉。
+    """
+    rows, cache = [], {}
+    for ln in hits:
+        m = _RG_LINE_RE.match(ln)
+        if not m or m.group(2) == "-":
+            continue
+        path = m.group(1)
+        rows.append((-_hit_file_mtime(path, cache), path, int(m.group(3)), ln))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [r[3] for r in rows[:limit]], len(rows)
+
 
 def _t_memory_search(args: dict, ctx: dict) -> dict:
-    """按关键词翻 AI 记忆整个目录（含 `<名字>_old.md` 归档）。
+    """按关键词在所有工作区的历史数据根 `history/` 里搜，回最近改动的至多 3 条。
 
-    每轮注入只带工作区 + 全局那两份的最近 50 条，更早的被挪进归档；要证明
-    「某件事我以前记过」就靠这条。命中的条目会加一次命中分，直接影响它以后
-    被归档的优先级 —— 所以关键词写具体，别拿「的」这种词去刷。
+    记忆、笔记（md）、工具输出（json / log / txt）都落在
+    `history/<工作区名>/` 下，所以「这件事我以前记过 / 查过吗」问这里。
+    结果按**文件修改时间倒序**：最新写的排最前，用来回答「最近怎么样」比
+    命中密度更靠得住（见 `_newest_hits`）。每条给成
+    `[memory_search:i/n] history/<工作区名>/<相对路径>:<行号>: <原文>`，能直接
+    拿去 read_file；`n` 是这套关键词在数据根里的总命中处数，所以 `1/121` 一眼
+    能看出「只回了最新的一条、剩下 120 处没看」。
+    关键词要具体（命令名 / 路径 / 报错片段）：拿「怎么」这种词在整个数据根上扫，
+    60 秒配额扫不完，那就一条都拿不回来。
+
+    默认**不搜过程流水**（会话正文 `sessions/**/*.json`、每轮改盘 diff
+    `edits/`、运行日志 `agent.log`、压缩底稿 `archive/compact/*.md`，见
+    `MEMORY_SEARCH_FLOW_GLOBS`）：这几样每轮都在重写，按 mtime 倒序必然霸榜，
+    等于把「记过什么」挤空。要连它们一起搜，传 `include_sessions=True`。
+    压缩底稿尤其别当笔记用：它只是被判给摘要的消息碎片，原文在 `sessions/`。
     """
     kw = str(args.get("keyword") or args.get("query") or "").strip()
     if not kw:
-        raise agent_tools.ToolError("缺少 keyword（要在记忆里找什么）")
-    ws = str(ctx.get("workspace") or "")
+        raise agent_tools.ToolError("缺少 keyword（要在历史里找什么）")
     try:
-        limit = int(args.get("limit") or 20)
+        limit = int(args.get("limit") or MEMORY_SEARCH_MAX)
     except (TypeError, ValueError):
-        limit = 20
-    text = agent_tools.search_ai_memory(kw, ws, max(1, min(50, limit)))
-    if not text:
+        limit = MEMORY_SEARCH_MAX
+    limit = max(1, min(MEMORY_SEARCH_MAX, limit))
+    # 过程流水默认排掉（原因见 MEMORY_SEARCH_FLOW_GLOBS）；显式要才给
+    include_flow = bool(args.get("include_sessions"))
+    excludes = list(MEMORY_SEARCH_SKIPS)
+    if not include_flow:
+        excludes += MEMORY_SEARCH_FLOW_GLOBS
+
+    root = wshome.HISTORY_DIR
+    if not os.path.isdir(root):
         return {"ok": True,
-                "content": "AI 记忆里没有搜到「%s」（搜的是 free/ai_memory/ "
-                           "整个目录，含 _old 归档）。" % kw}
-    return {"ok": True, "content": text}
+                "content": "历史数据根还不存在：%s（还没有工作区落过数据）。" % root,
+                "data": {"keyword": kw, "total": 0, "error": "root_missing"}}
+    # 停止探针和 search_text 一样要接：数据根有几十万文件，点了停止得真停
+    stop_ok = (ctx or {}).get("should_cancel")
+    # 扫描额度 ≠ 返回额度：给到 MEMORY_SEARCH_SCAN 才能扫完整根再按时间排
+    scan = max(limit, MEMORY_SEARCH_SCAN)
+    try:
+        rg_res = _rg_search(kw, root, scan, MEMORY_SEARCH_GLOBS,
+                            excludes, False, 0, True,
+                            should_cancel=stop_ok)
+        if rg_res is None:                  # 没装 rg / 跑挂了 → 逐行扫的兜底
+            hits, _matched, _nf, truncated, _to, _ab = _walk_search(
+                kw, root, scan, MEMORY_SEARCH_GLOBS, excludes,
+                False, 0, True, should_cancel=stop_ok)
+        else:
+            hits, _matched, truncated, _to, _ab = rg_res
+    except agent_tools.ToolError as e:      # 超时：说清楚，别让模型当成「没记过」
+        return {"ok": True,
+                "content": "搜索没跑完：%s\n换成更具体的关键词（命令 / 路径 / "
+                           "报错片段）再搜；或用 search_text，path 指到 %s 下"
+                           "某个工作区目录收窄范围。" % (e, root),
+                "data": {"keyword": kw, "total": 0, "error": "timeout"}}
+    # 收集时每文件最多 100 行（见 _rg_search 的 --max-count），总量在排序后截
+    picks, total = _newest_hits(hits, limit)
+    # 跳过规则要写在正文里：模型看不见就不知道，会把「本会话刚写的流水被排掉了」
+    # 读成「历史里没记过」，然后转头用 search_text 把同一件事再扫一遍
+    skip_note = "" if include_flow else \
+        "；会话正文 / 改盘记录 / 运行日志 / 压缩底稿已跳过，要这些传 " \
+        "include_sessions=true"
+    if not picks:
+        return {"ok": True,
+                "content": "history 里没有搜到「%s」（搜的是 %s 下所有工作区的 "
+                           "md / json / log / txt%s）。" % (kw, root, skip_note),
+                "data": {"keyword": kw, "total": 0, "shown": 0,
+                         "include_sessions": include_flow}}
+    # 每条前面挂序号 `[memory_search:i/n]`：i 是这一批里的第几条，n 是这套关键词
+    # 在数据根里命中的总处数（不是回灌条数）。看到 [memory_search:1/121] 就知道
+    # 拿到的是最新一条、还有 120 处没看，自己决定要不要换更具体的词 —— 光写「回了
+    # 3 条」看不出总量，模型会以为已经看全了。扫描被额度截断时分母记 `n+`。
+    denom = "%d%s" % (total, "+" if truncated else "")
+    lines = ["[%s:%d/%s] %s" % (MEMORY_SEARCH_TAG, i, denom, _history_hit_line(ln, root))
+             for i, ln in enumerate(picks, 1)]
+    if total > limit or truncated:
+        # 截断时 total 只是额度内的下界，别写成确定的「共 N 处」
+        more = ("还命中 %d 处" % total) if total > limit else \
+               ("至少命中 %d 处（扫描被额度截断）" % total)
+        lines.append("…（按文件修改时间倒序取最新的 %d 条，这套关键词 %s："
+                     "要更早的用 search_text，path 填 %s 下的某个工作区目录）"
+                     % (limit, more, root))
+    if not include_flow:
+        # 命中时也要提一句：不然「流水被排掉」只体现在少的那些条数上，模型看
+        # 到 3 条命中就以为这就是全部了
+        lines.append("（会话正文 / 改盘记录 / 运行日志 / 压缩底稿已跳过；"
+                     "要这些传 include_sessions=true）")
+    return {"ok": True, "content": "\n".join(lines),
+            "data": {"keyword": kw, "total": total, "shown": len(picks),
+                     "include_sessions": include_flow}}
+
+
+#: search_text 结果末尾那一块的标签：模型看到这行就知道下面是「历史里记过的」，不是代码
+MEMORY_APPENDIX_TAG = "[" + MEMORY_SEARCH_TAG + "]"
+
+#: 从正则里切字面量用的分隔：转义序列（\s / \d）和元字符都算分隔符
+_REGEX_SPLIT_RE = re.compile(r"\\[A-Za-z]+|[\^$.|?*+()\[\]{}\\]")
+
+#: 路径型 pattern 取文件名用
+_PATH_SPLIT_RE = re.compile(r"[\\/]+")
+
+
+def _memory_keyword(pat: str, use_regex: bool) -> str:
+    """把 search_text 的 pattern 变成 memory_search 能用的字面量关键词。
+
+    memory_search 按字面量搜（use_regex=False），正则整串塞进去必然 0 命中 ——
+    拼出一句「history 里没记过」比不拼更误导。规则三条：
+      - 路径（`D:\\x\\y.py`）：取文件名去后缀。历史里存的是「哪天改过哪个文件」，
+        整条路径几乎不会原样出现；不这么处理会退化成搜盘符 `D:`。
+      - 正则：抽出最长的一段字面量；等长取靠后的那段（正则里靠前的多是
+        def / class 这类通用词）。
+      - 字面量：原样用。
+    抽不出够长的词就返回空串，调用方整块不拼。
+    """
+    p = str(pat or "").strip()
+    if not p:
+        return ""
+    if not use_regex:
+        if "\\" in p or "/" in p:
+            base = _PATH_SPLIT_RE.split(p.strip("\\/"))[-1]
+            stem = base.rsplit(".", 1)[0] if "." in base.lstrip(".") else base
+            return stem if len(stem) >= 3 else ""
+        if not _looks_regex(p):
+            return p if len(p) >= 2 else ""
+    parts = [s.strip() for s in _REGEX_SPLIT_RE.split(p) if len(s.strip()) >= 2]
+    if not parts:
+        return ""
+    longest = max(len(s) for s in parts)
+    return [s for s in parts if len(s) == longest][-1]
+
+
+def _memory_appendix(pat: str, use_regex: bool, ctx: dict) -> str:
+    """search_text 末尾追加的 `[memory_search]` 块（连前面的空行一起返回）。
+
+    有命中时正文每行自带 `[memory_search:i/n]` 序号，这里只补两个换行、原样接上；
+    数据根不存在 / 超时照实说一句；没命中只回一行短的 —— 「这个词 history 里没有」
+    本身有用，模型不必再单独调一次 memory_search。
+    """
+    kw = _memory_keyword(pat, use_regex)
+    if not kw:
+        return ""
+    try:
+        # 故意不传 include_sessions：这块是 search_text 的附属信息，把当前会话
+        # 正文塞回来，「历史上记过什么」就退化成流水复读
+        r = _t_memory_search({"keyword": kw, "limit": MEMORY_SEARCH_MAX}, ctx)
+    except agent_tools.ToolError:       # 空关键词之类：不拼，别弄脏搜索结果
+        return ""
+    d = r.get("data") or {}
+    body = str(r.get("content") or "").strip()
+    if d.get("total"):
+        # 命中时正文每行已经带着 `[memory_search:i/n]` 序号，够说明来源和总量了；
+        # 再来一行「记过 N 处」纯属重复，白占上下文，所以直接接正文
+        return "\n\n" + body
+    if d.get("error") == "timeout":
+        return "\n\n%s %s" % (MEMORY_APPENDIX_TAG, body)
+    if d.get("error"):
+        return "\n\n%s 历史数据根还不可用，这次没查。" % MEMORY_APPENDIX_TAG
+    return "\n\n%s history 里没有「%s」的记录。" % (MEMORY_APPENDIX_TAG, kw)
+
 
 def _t_plugin_admin(args: dict, ctx: dict) -> dict:
     """插件管理：看列表 / 重载 / 禁用 / 启用。
@@ -4948,10 +5397,10 @@ def _login_profile_hint(url: str, cfg: dict) -> str:
     return "【本机已配 profile】%s。\n" % pick
 
 def _save_web_text(ctx: dict, url: str, text: str) -> str:
-    """把抓回来的正文落到 `<工作区>/.ai/temp/web/<host>-<时间戳>.txt`，返回绝对路径。
+    """把抓回来的正文落到 `<工作区数据目录>/temp/web/<host>-<时间戳>.txt`，返回绝对路径。
 
-    为什么落 `.ai/temp`：全工作区的"可重建数据"都归在那儿（`plugins/_shared/wsdata.py`
-    的约定），本身就在 `.gitignore` 里，删了不心疼，也不会污染工作区。
+    为什么落数据根的 `temp/web`：全工作区的"可重建数据"都归在那儿（`plugins/_shared/wsdata.py`
+    的约定），在仓库外面，删了不心疼，也不会污染工作区。
 
     没有工作区、或正文为空时返回空串 —— 调用方按"没落盘"退回普通回灌。
     """
@@ -4961,14 +5410,9 @@ def _save_web_text(ctx: dict, url: str, text: str) -> str:
     import time as _time
     m = re.match(r"^https?://([^/?#]+)", url or "", re.I)
     host = re.sub(r"[^0-9A-Za-z._-]+", "_", (m.group(1) if m else ""))[:60] or "page"
-    # 远程工作区先换成本地镜像目录（`ssh://…` 是协议串，直接 join 会在应用根
-    # 下造出 `ssh:/user@host:22/…` 的残骸目录），判定见 ssh_workspace.local_base
-    if _ssh_ws is not None:
-        try:
-            ws = _ssh_ws.local_base(ws)
-        except Exception:             # noqa: BLE001  判不出来就按原样落
-            pass
-    d = os.path.join(ws, ".ai", "temp", "web")
+    # `ssh://…` 是协议串，直接 join 会在应用根下造出 `ssh:/user@host:22/…` 的残骸
+    # 目录；换名 + 落到 history/<名> 都由 wshome 负责
+    d = wshome.spot(ws, "temp", "web")
     try:
         os.makedirs(d, exist_ok=True)
         base = os.path.join(d, "%s-%s" % (host, _time.strftime("%Y%m%d-%H%M%S")))
@@ -5239,7 +5683,7 @@ TOOL_SCHEMAS.append({
                 "save": {
                     "type": "boolean",
                     "description": "长页面（文档 / 列表 / 论坛帖）传 true：正文全文"
-                                   "落盘到 <工作区>/.ai/temp/web/，回灌只给路径 + 前 30 行"
+                                   "落盘到 <工作区数据目录>/temp/web/，回灌只给路径 + 前 30 行"
                                    "预览，省 token；之后按需用 read_file 配 offset/limit"
                                    "分段读。只查一两处关键词的话别用它，传 grep 更省。",
                 },
@@ -5340,23 +5784,6 @@ TOOL_SCHEMAS.append({
 TOOL_SCHEMAS.append({
     "type": "function",
     "function": {
-        "name": "memory_save",
-        "description": "",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": ""},
-                "tag": {"type": "string", "description": ""},
-                "weight": {"type": "integer", "description": ""},
-            },
-            "required": ["text", "tag", "weight"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
         "name": "memory_search",
         "description": "",
         "parameters": {
@@ -5364,6 +5791,7 @@ TOOL_SCHEMAS.append({
             "properties": {
                 "keyword": {"type": "string", "description": ""},
                 "limit": {"type": "integer", "description": ""},
+                "include_sessions": {"type": "boolean", "description": ""},
             },
             "required": ["keyword", "limit"],
         },
@@ -5424,14 +5852,10 @@ TOOL_SCHEMAS.append({
                             "minItems": 1, "maxItems": 6,
                             "description": ""},
                 "multi": {"type": "boolean", "description": ""},
-                # true = 这次问的就是「让用户写记忆」：用户**自己写**的内容
-                # 原样落进 AI 记忆（点选项不算、什么都没写也不记 —— 可以为空）。
-                # 和 AI 自己的 memory_save / 交付 memory 参数写的是同一份 AI 记忆。
-                "memory": {"type": "boolean", "description": ""},
                 # 没有 timeout 参数：等多久不该由模型猜。固定 ASK_MAX_WAIT（2 小时），
                 # 用户随时可以点选项、点停止结束等待，不需要模型来调短。
             },
-            "required": ["question", "options", "multi", "memory"],
+            "required": ["question", "options", "multi"],
         },
     },
 })
@@ -5973,6 +6397,19 @@ def _ask_wait(ctx: dict, question: str, options: list, multi: bool,
     picked = _ask_picked(rec.get("value"))
     if not picked:
         return [], "empty"
+    # ai: 真正的回答落一条隐藏历史（kind="ask_done"，由 web_agent._note_ask 记）——
+    # 卡片和它的回答都只活在这一轮，精简档跨轮只剩用户消息和各步结论，不记的话
+    # 模型下一轮会把同一件事照同样的选项再问一遍。危险命令确认（kind="confirm"）
+    # 不给：那是那一轮的机械回执，记下来等于每轮重发一串命令。
+    if kind in ("", "todo"):
+        _note = ctx.get("ask_note")
+        if callable(_note):
+            try:
+                _note(kind, question, list(picked))
+            except Exception as e:      # noqa: BLE001
+                agent_log.record("ask.note_fail",
+                                 "%s: %s" % (type(e).__name__, e),
+                                 base=_log_base)
     # 「✎ 写一句」交上来的是一句话，不是一个能照着干的决定 —— 单独一个状态交给
     # 调用方：普通 ask_user 里这句话**就是答案**（原样回给模型，它自己拆）；
     # 清单卡（todo 的 ask）上它定不了清单，由模型照它重列整份清单再弹一张。
@@ -5981,37 +6418,8 @@ def _ask_wait(ctx: dict, question: str, options: list, multi: bool,
         return picked, "custom"
     return picked, "ok"
 
-#: 用户手写记忆的长度上限（字符）。比框架默认的 20 字宽 —— 这句是**用户**
-#: 写的，截到 20 字基本只剩半句；但每份记忆最多 50 条、且整份要带进每轮
-#: 上下文，所以也不能无限长（再长就该写进 md 文档，而不是记忆条目）。
-ASK_MEMORY_MAX_LEN = 80
-
-def _remember_ask_text(custom: list, ctx: dict) -> str:
-    """把用户在卡片上自己写的内容落进 AI 记忆，返回一行回执（拼进 content）。
-
-    失败只写回执、不抛：这是收口动作，不能把用户刚答完的那一问弄挂。
-    正文重复由 append_ai_memory 判掉，这里照它给的结论说。
-    """
-    if not custom:
-        return ("\n（用户这次什么都没写，没有记入 AI 记忆 —— 不要替他编，"
-                "也不要再问一遍。）")
-    text = "；".join(custom)
-    try:
-        r = agent_tools.append_ai_memory(
-            text, "", str(ctx.get("workspace") or ""),
-            weight=agent_tools.AI_MEMORY_DELIVER_WEIGHT,
-            max_len=ASK_MEMORY_MAX_LEN)
-    except Exception as e:         # noqa: BLE001
-        return "\n（写 AI 记忆失败：%s。不影响这轮继续，别重试。）" % e
-    name = str(r.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]
-    if r.get("duplicate"):
-        return ("\n（这条记忆里已经有了，没重复写：%s 现有 %d 条）"
-                % (name, int(r.get("count") or 0)))
-    return ("\n（已按用户原话记入 AI 记忆 %s（现有 %d 条）：%s）"
-            % (name, int(r.get("count") or 0), text))
-
 def _ask_custom_reply(question: str, text: str, options: list) -> dict:
-    """「用户自己写了一句」的兜底回包：只服务 memory=True（记忆卡）。"""
+    """「用户自己写了一句」的兜底回包。"""
     return {"ok": True,
             "summary": "用户自己写了：" + text,
             "content": ("用户没有选你给的选项，而是自己写了：%s。就按这个继续 —— "
@@ -6059,44 +6467,20 @@ def _t_ask_user(args: dict, ctx: dict) -> dict:
                 "content": "用户没有作答（%s）。这件事**还没有定下来**：不要替他选，"
                            "也不要继续动手。把当前进展和这一问原样写给人，停下等他回话。"
                            % status}
-    # 用户点的是「✎ 写一句」：普通询问里这句话**就是答案**，原样回给模型。
+    # 用户点的是「✎ 写一句」：这句话**就是答案**，原样回给模型。
     # 曾经在这里把它拆成 todo 清单、再弹一张卡让人勾一遍 —— 做过头了，用户反馈
     # 「第一步 todo 需要 ask 才生成，其他时候 ask_user 还是正常询问」。定清单只有
-    # 一个入口：todo(action="ask")。memory=True 那一问同样原样落盘（要的就是原文）。
-    if status == "custom" and not bool(args.get("memory")):
+    # 一个入口：todo(action="ask")。
+    if status == "custom":
         return _ask_custom_reply(question, "、".join(picked), options)
     if not multi:
         picked = picked[:1]
     label = "、".join(picked)
-    # 哪些是用户**自己写的**（不在模型给的 options 里）。卡片上的「✎ 自定义」
-    # 入口允许写任意文本，而 `_ask_picked` 只滤空串和重复、不校验白名单 ——
-    # 那是自定义能走通的前提，也意味着这里必须把两类答案分开告诉模型：
-    # 否则它会对着一个自己没给过的值说「你选的方案 B」，或者干脆回一句
-    # 「用户没有选择」（老文案只认选项）。
-    custom = [x for x in picked if x not in options]
-    data = {"question": question, "options": options,
-            "multi": multi, "value": picked, "custom": custom}
-    # memory=True 的那一问，落盘的是**用户自己写的原文**：点选项只是这次的
-    # 选择，不是要长期记住的经验；什么都没写就跳过 —— 用户说过可以为空。
-    # 回执拼进 content，模型才知道到底记没记上、记的是什么。
-    mem_note = _remember_ask_text(custom, ctx) if bool(args.get("memory")) else ""
-    if custom:
-        chosen = [x for x in picked if x in options]
-        if chosen:
-            content = ("用户选了：%s；另外自己写了：%s（不在你给的选项里，"
-                       "同样按用户的意思办）。就按这些继续，不要再说「没有选择」，"
-                       "也不要再问一遍。" % ("、".join(chosen), "、".join(custom)))
-        else:
-            content = ("用户没有选你给的选项，而是自己写了：%s。就按这个继续 —— "
-                       "不要再说「用户没有选择」，也不要再问一遍。" % "、".join(custom))
-        return {"ok": True,
-                "summary": "用户自己写了：" + "、".join(custom),
-                "content": content + mem_note, "data": data}
     return {"ok": True,
             "summary": "用户选择：" + label,
-            "content": "用户从选项里选了：%s。就按这个继续，不要再问一遍。" % label
-                       + mem_note,
-            "data": data}
+            "content": "用户从选项里选了：%s。就按这个继续，不要再问一遍。" % label,
+            "data": {"question": question, "options": options,
+                     "multi": multi, "value": picked, "custom": []}}
 
 # ---------------------------------------------------------------------------
 # 人工作业（handoff）：派一件必须**人**做的事，AI 自己接着往下跑
@@ -6638,9 +7022,9 @@ def _free_gate(ctx: dict, args: dict):
                 "`run_command`、`python -c`，都算绕过）。\n"
                 "注意这张卡问的是「未登记」：free 只放**以后还会再跑**的脚本。"
                 "如果这次只是一次性任务：纯 Python 计算写到 "
-                "`<工作区>/.ai/temp/tmp_py/xxx.py`，再用 `run_command` 跑 "
-                "`python <那个文件>`（`.ai` 不进版本控制、也不弹卡）；"
-                "编译 / adb / push 这类命令脚本写到 `<工作区>/.ai/auto/` 用 "
+                "`<工作区数据目录>/temp/tmp_py/xxx.py`，再用 `run_command` 跑 "
+                "`python <那个文件>`（数据目录在仓库外、不进版本控制，也不弹卡）；"
+                "编译 / adb / push 这类命令脚本写到 `<工作区数据目录>/auto/` 用 "
                 "`run_script` 跑；"
                 "如果这段确实该复用，就把它放进 free/src 并在 "
                 "`free/md/free_list.md` 登记一行再说。"),
@@ -6738,42 +7122,6 @@ def reset_todos(ctx: dict) -> None:
             agent_todo.clear(ai_dir, key)
         except Exception as e:         # noqa: BLE001
             print("[warn] 清上一轮待办失败（不影响本轮）：%s" % e)
-
-def _save_deliver_memory(args: dict, ctx: dict) -> str:
-    """交付步顺手落一条 AI 记忆（0~20 字，空串就不写），返回一行回执。
-
-    为什么挂在交棒上而不是把 memory_save 摆进交付阶段：交付阶段的工具表是空的
-    （modes/*.json 的 deliver 段 `"tools": []`），模型想调也没有手柄；而交棒之后
-    明令不许再发工具。两头一堵，AI 记忆就永远是空的 —— 实测过一整轮流程走完
-    `<宿主根>/free/ai_memory/` 一条都没有。所以记忆写不写由模型定，落盘由框架
-    保证，不赌它记得再调一次工具。
-
-    args["memory"] 是「以后还用得上的一句话」，不是这次的结论（结论在
-    conclusion 里）。`memory_weight` 是它的泛用性自评，缺省
-    AI_MEMORY_DELIVER_WEIGHT —— 不给这个参数，append_ai_memory 就按中性 50
-    落盘，整批记忆同分，淘汰退化成按时间 FIFO。失败只打 warn：收口动作不能
-    把交棒弄挂。
-    """
-    text = str(args.get("memory") or "").strip()[:20]
-    if not text:
-        return ""
-    try:
-        w = int(args.get("memory_weight"))
-    except (TypeError, ValueError):
-        w = agent_tools.AI_MEMORY_DELIVER_WEIGHT
-    w = max(0, min(agent_tools.AI_MEMORY_WEIGHT_MAX, w))
-    try:
-        r = agent_tools.append_ai_memory(text, "", str(ctx.get("workspace") or ""),
-                                         weight=w)
-    except Exception as e:         # noqa: BLE001
-        print("[warn] 交付记忆落盘失败（不影响交棒）：%s" % e)
-        return ""
-    name = str(r.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1]
-    if r.get("duplicate"):
-        return ("\n（AI 记忆里已有这条，没重复写：%s 现有 %d 条）"
-                % (name, int(r.get("count") or 0)))
-    return ("\n（已写入 AI 记忆 %s（现有 %d 条，[w:%d]）：%s）"
-            % (name, int(r.get("count") or 0), w, text))
 
 def _t_finish_stage(args: dict, ctx: dict) -> dict:
     """流程阶段交棒：记下这一步的结论，并决定下一步去哪。
@@ -6887,6 +7235,26 @@ def _t_finish_stage(args: dict, ctx: dict) -> dict:
         if _ask == "skip":
             print("[flow] 阶段 %s 声明本轮不需要问用户，放行" % (st.get("id") or ""))
 
+    # allowed / nxt 提到清单闸门之前算：下面几道闸门都要看**纠正后**的 nxt。
+    allowed = [str(x) for x in (st.get("next") or ())]
+    nxt = str(args.get("next") or "").strip()
+    # ★ 用户意图优先于模型自填的 next。
+    #
+    # 用户在清单卡上「✎ 写一句」说了「仅回复 / 只改文档」时，`_todo_ask` 把这句话
+    # 解析成 `st["intent"]`（见 `_plan_intent`）。以前这里没有这一层：工具结果里
+    # 明明白白写着「仅回复 → next 填 deliver」，模型也分辨对了，交棒照样填 apply
+    # —— 决定去哪的只有它自填的 next，没有任何代码认用户那句话。用户看到的就是
+    # 「我明明选的仅回复，怎么进入 apply 了」。
+    # 只在 intent 确实是本步合法出口时才覆盖：task 模式没有 doc，硬指过去会被下面
+    # 的 next 校验拒掉，等于把流程锁死。
+    _intent = str(st.get("intent") or "")
+    _intent_forced = ""
+    if _intent and _intent in allowed and nxt != _intent:
+        _intent_forced = nxt
+        print("[flow] 阶段 %s 按用户意图把 next 从 %s 纠正为 %s"
+              % (st.get("id") or "", nxt or "(没传)", _intent))
+        nxt = _intent
+
     # ★ 清单闸门：scan 阶段不许跳过「把这一轮要做的事摆给用户勾一遍」。
     #
     # 用户原话：「第一步的时候 todo 需要 ask 才生成，其他时候 ask_user 还是
@@ -6898,7 +7266,7 @@ def _t_finish_stage(args: dict, ctx: dict) -> dict:
     # todo(action="ask")，那张卡要人点「确定」才返回 —— 在这种模式里逼它定清单，
     # 等于把「不作停」换成一次按小时计的等待，或者逼它去调一个工具表里没有的卡。
     if (str(st.get("id") or "") == "scan"
-            and str(args.get("next") or "") != "deliver"
+            and nxt != "deliver"
             and _ask_avail
             and _has_todo(st, _stage_names)
             and "todo:ask" not in (ctx.get("stage_tools") or [])):
@@ -6907,8 +7275,7 @@ def _t_finish_stage(args: dict, ctx: dict) -> dict:
                             "不调它会一直被拒 —— 清单只能从这次勾选里来"
                             "（普通 ask_user 的答案不写清单）。\n"
                             "（只有 next=deliver 那种不改代码的轮次才不需要清单。）")}
-    allowed = [str(x) for x in (st.get("next") or ())]
-    nxt = str(args.get("next") or "").strip()
+    # allowed / nxt 已在清单闸门之前算好（那里要按纠正后的 nxt 判），这里只做校验。
     # 有下一步可走的阶段：next 必须显式传、且必须是 allowed 里的一项。
     #
     # 为什么不再「静默纠正到 allowed[0]」：早先 apply 的 allowed 把自己排在
@@ -7047,6 +7414,10 @@ def _t_finish_stage(args: dict, ctx: dict) -> dict:
     _stop = ("交棒已生效：阶段到此结束，系统会立即进入下一步。不要再调用任何工具"
              "（再交一次也不会推进），也不必再补正文 —— 同一批里排在交棒后面的"
              "调用会被拒绝执行，那边的活留给后面的步骤。")
+    if _intent_forced:
+        _stop += ("\n（next 已按用户意图从 %s 纠正为 %s —— 他在清单卡上把这一轮的"
+                  "干法定死了，不要再试图改回去。）"
+                  % (_intent_forced or "(没传)", nxt))
     if not st["next_id"]:
         # 交付步直接清盘，不做逐条勾「完成」。
         #
@@ -7064,13 +7435,52 @@ def _t_finish_stage(args: dict, ctx: dict) -> dict:
             print("[warn] 收尾清清单失败（不影响交付）：%s" % e)
         return {"ok": True, "summary": "本步完成（终点）",
                 "content": "已记下结论。这是流程的最后一步，接下来正常交付。"
-                           + _save_deliver_memory(args, ctx) + _swept,
+                           + _swept,
                 "data": {"conclusion": conclusion, "next": "",
                          "todo_items": []}}
     return {"ok": True, "summary": "本步完成",
             "content": (("已记下结论，接下来进入下一步：%s。" % st["next_id"])
                         + _stop + _swept),
             "data": {"conclusion": conclusion, "next": st["next_id"]}}
+
+def _full_desc(name: str) -> str:
+    """工具的长版说明（`full`）；没配返回空串。
+
+    两表查找在 `model_tips.full` 里 —— `agent_llm` 也要用同一份，
+    放两处迟早不同步（那边不 import 本模块，所以只能收到 model_tips）。
+    """
+    return model_tips.full(name)
+
+
+def _t_search_tools(args: dict, ctx: dict) -> dict:
+    """按工具名返回它的完整说明与参数形状 —— 纯查阅，不改变下一轮工具表。
+
+    工具表里每个工具的 description 只有一句「干什么」、参数 hint 也就 20 字；
+    真要动手前想看清约定（★ 那些坑、默认值、副作用），用它取一次长版。
+    """
+    name = str((args or {}).get("tool") or "").strip()
+    schemas = {str((s.get("function") or {}).get("name") or ""): s
+               for s in all_schemas()}
+    schema = schemas.get(name)
+    if not schema:
+        near = sorted(n for n in schemas
+                      if name and (name[:2] in n or n[:2] in name))
+        tail = ("；是不是想找：" + "、".join(near[:8])) if near else ""
+        return {"ok": True, "summary": "没有这个工具",
+                "content": "没有名为 %r 的工具%s" % (name, tail)}
+    func = schema.get("function") or {}
+    prm = func.get("parameters") or {}
+    props = prm.get("properties") or {}
+    req = set(prm.get("required") or ())
+    lines = []
+    for k, v in props.items():
+        desc = (v or {}).get("description") or ""
+        lines.append("  %s%s: %s" % (k, "" if k in req else "（可选）", desc))
+    head = (_full_desc(name) or func.get("description") or name).strip()
+    body = "%s\n\n参数：\n%s" % (head, "\n".join(lines) or "  （无）")
+    return {"ok": True, "summary": "已取回 %s 的完整说明" % name,
+            "content": body}
+
 
 _HANDLERS = {
     "list_dir": _t_list_dir,
@@ -7081,12 +7491,12 @@ _HANDLERS = {
     "search_text": _t_search_text,
     "find_files": _t_find_files,
     "diff_text": _t_diff_text,
-    "locate_symbol": _t_locate_symbol,
+    "outline": _t_outline,
+    "recent_files": _t_recent_files,
     "image": _t_image,
     "todo": _t_todo,
     "remind": _t_remind,
     "check_files": _t_check_files,
-    "memory_save": _t_memory_save,
     "memory_search": _t_memory_search,
     "plugin_admin": _t_plugin_admin,
     "fetch_url": _t_fetch_url,
@@ -7097,6 +7507,8 @@ _HANDLERS = {
     # 多步流程里"交棒给下一步"。不在任何智能体的白名单里也能调：
     # 有 stages 的智能体会被 filter_schemas 自动补上这个名字。
     "finish_stage": _t_finish_stage,
+    # 按工具名查它的完整说明：短描述之外的 ★ 约定都放在 tools.json 的 full 里。
+    "search_tools": _t_search_tools,
     # SSH 远程 ↔ 本机搬运：run_command 带 ssh:// cwd 是在**服务器**上跑，
     # 拿它去碰 D:\ 之类的本机路径必然 No such file or directory。
     "remote_fetch": _t_remote_fetch,
@@ -7119,17 +7531,23 @@ TOOL_SCHEMAS.append({
                 # 需要问），结果就是标准模式全程零询问照样一路交棒到底。
                 "ask": {"type": "string", "enum": ["asked", "skip"],
                         "description": ""},
-                # 交付阶段的工具表是空的（modes/*.json 的 deliver 段 "tools": []），
-                # 交棒后又不许再发工具 —— 模型想在最后落一条 AI 记忆只能借这个
-                # 参数，落盘由 _save_deliver_memory 保证（空串就不写）。
-                "memory": {"type": "string", "description": ""},
-                # 交付这条记忆的自评权重。此前不给它，append_ai_memory 就按
-                # DEFAULT=50 落盘，实测一批记忆清一色 [w:50] —— 排序分只剩命中
-                # 次数和新旧在起作用。不缺省必填（进 required）是为了不让交付步
-                # 多一轮纠结：不填按 AI_MEMORY_DELIVER_WEIGHT。
-                "memory_weight": {"type": "integer", "description": ""},
             },
-            "required": ["conclusion", "next", "ask", "memory", "memory_weight"],
+            "required": ["conclusion", "next", "ask"],
+        },
+    },
+})
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "search_tools",
+        "description": "",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "description": ""},
+            },
+            "required": ["tool"],
         },
     },
 })

@@ -28,6 +28,7 @@ import zipfile
 from .._shared import adb          # adb 路径查找 / 引号 / 路径工具
 from .._shared import device       # 设备与 ls 解析、报错归类
 from .._shared import wspath       # 相对路径的基准是工作区根，不是进程 cwd
+from .._shared import wsdata       # 插件数据的本地落盘根（logcat / 截图都在这儿）
 from . import _logcat              # 日志行解析与过滤（含常驻 LogcatEngine）
 from . import _inject              # 点击快路径：sendevent 解析 / 坐标映射 / 拼命令
 from . import _scrcpy              # 投屏参数拼装 / 退出分类
@@ -3160,7 +3161,8 @@ def _ui_build(args: dict):
     """真正起一条常驻连接。成功返回状态字典，失败返回 None（已记原因）。"""
     jar = _ui_jar()
     if not jar:
-        _ui_dead(args, "本机没有 uidaemon.jar —— 先跑 .ai/auto/build_uidaemon.bat")
+        _ui_dead(args, "本机没有 uidaemon.jar —— 先跑 run_script "
+                       "build_uidaemon.bat（在工作区数据目录的 auto/ 下）")
         return None
 
     # 上一轮被强杀时可能留下孤儿进程 / forward，先清一遍
@@ -3924,7 +3926,7 @@ def do_probe_start(args: dict, ctx: dict) -> dict:
     out = _probe_dir(ctx)
     if not out:
         return {"ok": False, "summary": "没有工作区",
-                "content": "采样要落到工作区的 .ai/probe 下，请先打开一个工作区。"}
+                "content": "采样要落到工作区数据目录的 probe 下，请先打开一个工作区。"}
     secs = _probe_secs(args, _timeline.DEFAULT_SECONDS, _timeline.MAX_SECONDS)
     try:
         interval = float(args.get("interval") or _timeline.DEFAULT_INTERVAL)
@@ -4068,7 +4070,7 @@ def do_timeline(args: dict, ctx: dict) -> dict:
         return {"ok": False,
                 "summary": "这段时间没有可分析的数据",
                 "content": ("最近 %d 秒里既没有 logcat 也没有界面采样"
-                            "（也查过 .ai/probe 下归档的历史轮次）。"
+                            "（也查过 <工作区数据目录>/probe 下归档的历史轮次）。"
                             "检查：① logcat 流有没有在跑（logcat_start）；"
                             "② 派活时带没带 capture 参数（或界面点过「开始采集」）；"
                             "③ keywords 是不是太窄。"
@@ -4078,7 +4080,7 @@ def do_timeline(args: dict, ctx: dict) -> dict:
             "[log] 是 logcat。\n")
     if anchored:
         head = ("（这段时间没有新采样，已把窗口对齐到上一轮采集的末尾 —— "
-                "采样落在 .ai/probe/ 下，隔几轮回来问也还能分析。）\n" + head)
+                "采样落在工作区数据目录的 probe/ 下，隔几轮回来问也还能分析。）\n" + head)
     return {
         "ok": True,
         "summary": "时间线 %d 秒 / %d 行%s" % (
@@ -4319,14 +4321,23 @@ def do_logcat_start(args: dict, ctx: dict) -> dict:
     with eng._lock:
         cursor = eng.seq
         tail = [_entry_brief(e) for e in eng.visible[-INIT_TAIL:]]
-    return {"ok": True, "summary": "实时日志已启动（%s）" % eng.runner.adb,
+    # 工具卡只渲染 summary，而 summary 以前给的是 adb 程序路径 —— 模型真正要的
+    # 是「这次日志落到哪个文件」，好看清这条流在写盘、下一条 search / read_file
+    # 能直接引它。文件名进 summary，全路径进 data。
+    log_path = str(getattr(sink, "log_file", "") or "")
+    if log_path:
+        summary = "实时日志已启动 · 落盘 %s" % os.path.basename(log_path)
+    else:
+        summary = "实时日志已启动（未落盘，搜的时候改 dump 设备缓冲）"
+    return {"ok": True, "summary": summary,
             "content": "正在抓 %s，缓冲区 %s。\n崩溃缓冲（crash）也在内，"
                        "所以 native 崩溃、tombstone 都能收到。\n"
                        "%s"
                        % (eng.serial or "默认设备",
                           ",".join(eng.buffers or _logcat.DEFAULT_BUFFERS),
                           _head_note(eng)),
-            "data": {"status": st, "cursor": cursor, "entries": tail}}
+            "data": {"status": st, "cursor": cursor, "entries": tail,
+                     "path": log_path}}
 
 
 def do_logcat_stop(args: dict, ctx: dict) -> dict:
@@ -4515,21 +4526,27 @@ def _scan_log(pattern: str, target: str, regex: bool = False,
             "truncated": truncated}
 
 
-def _search_reply(pattern: str, got: dict, head: str, extra: str = "") -> dict:
-    """把扫描结果拼成工具返回：命中行按 `文件:行号: 内容`，与 search_text 同形。"""
+def _search_reply(pattern: str, got: dict, head: str, extra: str = "",
+                  path: str = "") -> dict:
+    """把扫描结果拼成工具返回：命中行按 `文件:行号: 内容`，与 search_text 同形。
+
+    `path` 是这次搜的那份日志，文件名进 summary 的括号里 —— 工具卡只渲染
+    summary，不带它的话模型和用户都看不出「搜的是哪一份」，只看到命中数。
+    """
     hits = got.get("hits") or 0
     rows = got.get("rows") or []
     files = got.get("files") or []
+    tag = ("（%s）" % os.path.basename(path)) if path else ""
     if got.get("files_only"):
         content = (head + extra + "pattern %s —— %d 个文件里出现：\n%s\n"
                    % (pattern, len(files), "\n".join(files)))
         return {"ok": True,
-                "summary": "命中 %d 个文件：%s" % (len(files), pattern),
+                "summary": "命中 %d 个文件：%s%s" % (len(files), pattern, tag),
                 "content": content,
                 "data": {"hits": hits, "files": files, "files_only": True,
                          "truncated": got.get("truncated")}}
     if not hits:
-        return {"ok": True, "summary": "没命中：%s" % pattern,
+        return {"ok": True, "summary": "没命中：%s%s" % (pattern, tag),
                 "content": head + extra +
                 ("pattern %s 一行都没搜到。先确认现象复现了；日志就在上面这个文件里，"
                  "read_file 配 offset 直接翻也行，或者把 regex 打开放宽写法。\n" % pattern),
@@ -4542,7 +4559,7 @@ def _search_reply(pattern: str, got: dict, head: str, extra: str = "") -> dict:
     content = (head + extra +
                "pattern %s —— 共命中 %d 行（%d 个文件），下面贴 %d 行：\n"
                % (pattern, hits, len(files), len(rows)) + body + more)
-    return {"ok": True, "summary": "命中 %d 行：%s" % (hits, pattern),
+    return {"ok": True, "summary": "命中 %d 行：%s%s" % (hits, pattern, tag),
             "content": content,
             "data": {"hits": hits, "files": files, "lines": len(rows),
                      "truncated": got.get("truncated")}}
@@ -4695,7 +4712,10 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
     # ① 给了 path：只读搜盘上的文件，不动流
     target = str(args.get("path") or "").strip()
     if target:
-        base = str(_WORKSPACE["path"] or "").strip()
+        # 日志落在**本机**（`wsdata.data_dir` 那一层），基准就得是本地可写根：
+        # 拿 `ssh://…` 这种协议串去 join，拼出来的路径 os.path.exists 永远为假，
+        # 于是「文件明明在盘上」也会掉进下面的「改搜最新那一份」。
+        base = wsdata.local_base(str(_WORKSPACE["path"] or "").strip())
         path = target if os.path.isabs(target) else (
             os.path.join(base, target) if base else target)
         # 路径写错是常事。盘上本来就有日志，回一句「搜不了」只会让它下一条再猜
@@ -4711,13 +4731,13 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
                             "要设备缓冲里已经有的东西：不给 path 直接再调一次 "
                             "logcat_search，会自动 `logcat -d` dump 成一份 "
                             "`current-<设备>-<时间>.log` 再搜（秒回，不用起流）。\n"
-                            "要指定文件：日志落在 `<工作区>/.ai/temp/logcat/` 下，"
+                            "要指定文件：日志落在 `<工作区数据目录>/temp/logcat/` 下，"
                             "把路径写全。")}
             got = _scan_log(pattern, alt, **got_kw)
             if not got.get("error"):
                 head = ("📄 搜 %s\n（给的那个 %s 不存在，改搜了盘上最新这份；"
                         "只读，不动正在跑的流）\n" % (alt, target))
-                out = _search_reply(pattern, got, head)
+                out = _search_reply(pattern, got, head, path=alt)
                 out["data"].update({"path": alt, "stream": False,
                                     "requested_path": target, "fallback": True})
                 out["summary"] = ("搜不了：%s（路径不存在），改搜了 %s"
@@ -4733,7 +4753,7 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
             return {"ok": False, "summary": "搜不了：%s（%s）" % (target, why),
                     "content": got["error"]}
         head = "📄 搜 %s（只读，不动正在跑的流）\n" % path
-        out = _search_reply(pattern, got, head)
+        out = _search_reply(pattern, got, head, path=path)
         out["data"].update({"path": path, "stream": False})
         return out
 
@@ -4768,7 +4788,7 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
                     "content": got["error"]}
         head = ("📄 日志 %s\n（%s 上一次落盘的那份；正在跑的是 %s 的流，"
                 "只读没动它，也没另起一条）\n" % (path, serial, live_serial))
-        out = _search_reply(pattern, got, head)
+        out = _search_reply(pattern, got, head, path=path)
         out["data"].update({"path": path, "stream": False,
                             "serial": serial, "live_serial": live_serial})
         return out
@@ -4797,7 +4817,8 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
                    _logcat.ARCHIVE_KEEP_DAYS))
         # 时间线按「不限起点」取（传 0）：dump 覆盖的是过去一整段缓冲，
         # 拿「现在」当起点只会把它整段切掉。
-        out = _search_reply(pattern, got, head, _search_timeline(ctx, 0))
+        out = _search_reply(pattern, got, head, _search_timeline(ctx, 0),
+                            path=path)
         out["data"].update({"path": path, "stream": False, "dump": True,
                             "serial": serial})
         return out
@@ -4852,7 +4873,8 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
                 % (path, (dump.get("bytes") or 0) / 1024.0,
                    _logcat.ARCHIVE_KEEP_DAYS))
         # 时间线按「不限起点」取：dump 覆盖的是过去一整段缓冲。
-        out = _search_reply(pattern, got, head, _search_timeline(ctx, 0))
+        out = _search_reply(pattern, got, head, _search_timeline(ctx, 0),
+                            path=path)
         out["data"].update({"path": path, "stream": False, "dump": True,
                             "stopped": True, "serial": serial})
         return out
@@ -4863,7 +4885,8 @@ def do_logcat_search(args: dict, ctx: dict) -> dict:
     head = ("📄 日志 %s\n（这条流已停止，并归档备份成这一份（留 %d 天，不会被下次 "
             "logcat_start 覆盖）；要看新的再 logcat_start 一次）\n"
             % (archive, _logcat.ARCHIVE_KEEP_DAYS))
-    out = _search_reply(pattern, got, head, _search_timeline(ctx, t0_ms))
+    out = _search_reply(pattern, got, head, _search_timeline(ctx, t0_ms),
+                        path=archive)
     out["data"].update({"path": archive, "stream": False, "was_running": True,
                         "stopped": True, "archive": archive != src,
                         "source": src, "serial": serial})

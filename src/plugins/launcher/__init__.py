@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 
 import threading
 import time
@@ -41,52 +42,12 @@ except Exception:                 # noqa: BLE001  同上
 NAME = "launcher"
 DESCRIPTION = "运行脚本（.bat/.cmd/.ps1/.sh/.py），自动选解释器；编译/推送优先用它"
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "run_script",
-#         "description": (
-#             "运行脚本（.bat/.cmd/.ps1/.sh/.py），按扩展名挑解释器、工作目录跟脚本走。"
-#             "编译 / 安装 / push 这类工程操作写成脚本跑，别拼 run_command。"
-#             "本地和 ssh:// 远程工作区都支持 —— 远程交给那台服务器执行，"
-#             "只认 .sh / .bash / .py（.bat/.cmd/.ps1 要 Windows 解释器，得在本地跑）。"
-#             "约定放工作区根的 .ai/auto/ 下，名字 <工程目录>__<模块目录>__<动作>.bat"
-#             "（双下划线分隔；动作 build / install / clean / test / push / pull / "
-#             "init / start / stop / status / reset / md5，"
-#             "compile、make 都算 build；md5 用在链路末尾，比对装机包与本地包一致，"
-#             "多个用单下划线连）——这只是命名约定，不是硬前提，给绝对路径也能跑。"
-#             "设备序列号、绝对路径写死在脚本里。"
-#             "拼好直接跑，脚本还不存在时会返回建脚本的骨架要求。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "action": {
-#                     "type": "string",
-#                     "enum": ["run", "recent"],
-#                     "description": "run 跑脚本；recent 看跑过的历史（按累计运行次数降序，最常用的排最前）",
-#                 },
-#                 "path": {"type": "string",
-#                          "description": "脚本路径（run 用），默认放当前工作区根的 .ai/auto/ 下"},
-#                 "args": {"type": "array", "items": {"type": "string"},
-#                          "description": "一般留空（固定值写在脚本里）；"
-#                                         "只有同一个脚本要跑多套参数时才用，脚本里读 %1 %2"},
-#                 "cwd": {"type": "string",
-#                         "description": "工作目录，默认脚本所在目录"},
-#                 "timeout": {"type": "integer", "description": "超时秒数，默认 300"},
-#             },
-#             "required": ["action"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "run_script",
         "description": (
-            "Run a script (.bat/.cmd/.ps1/.sh/.py); the interpreter is picked by extension and the working directory follows the script. ★ Engineering operations like build / install / push belong in a script, don't piece them together with run_command. Local and ssh:// remote workspaces both work — remote accepts only .sh / .bash / .py (.bat/.cmd/.ps1 need a Windows interpreter, so they run locally). The naming convention under `.ai/auto/` is described in the action param; device serials and absolute paths are hard-coded in the script. A script that doesn't exist yet returns the skeleton to create."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -94,19 +55,15 @@ SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["run", "recent"],
-                    "description": "run executes a script; recent shows the run history (by cumulative "
-                                   "runs, most used first)",
+                    "description": "",
                 },
                 "path": {"type": "string",
-                         "description": "Script path (for run), default under the current workspace root's "
-                                        ".ai/auto/"},
+                         "description": ""},
                 "args": {"type": "array", "items": {"type": "string"},
-                         "description": "Normally left empty (fixed values live in the script); only for "
-                                        "running one script with several param sets, read %1 %2 inside the "
-                                        "script"},
+                         "description": ""},
                 "cwd": {"type": "string",
-                        "description": "Working directory, default the script's own directory"},
-                "timeout": {"type": "integer", "description": "Timeout seconds, default 300"},
+                        "description": ""},
+                "timeout": {"type": "integer", "description": ""},
             },
             "required": ["action", "path", "args", "cwd", "timeout"],
         },
@@ -167,11 +124,48 @@ RUNNERS = {
     ".ps1": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
     ".sh": ["sh"],
     ".bash": ["bash"],
-    ".py": ["python"],
+    ".py": ["python3"],
     ".bat": None,
     ".cmd": None,
     ".exe": None,
 }
+
+# `.py` 的解释器名不写死：这台机器上叫什么、有没有，由 PATH 说了算。
+#
+# 以前表里固定 `python` —— 而 macOS 自带的是 `python3`，`python` 根本不存在
+# （实测 PATH 里 `command -v python` 为空）。于是「本机跑一个 .py」永远报
+# `[Errno 2] No such file or directory: 'python'`，被当成「脚本需要的解释器
+# 可能没装」，跟脚本内容毫无关系。反过来也有只装了 `python`（Windows 常见、
+# 老 python2 环境）而没 `python3` 的机器，所以不能一刀切成 python3。
+# 按顺序探测，第一个在 PATH 里存在的就用；一个都没有就由调用方报错。
+_PY_CANDIDATES = ("python3", "python")
+
+
+def _pick_python() -> str:
+    """PATH 里第一个能用的 Python 解释器名；都没有返回空串。"""
+    for name in _PY_CANDIDATES:
+        if shutil.which(name):
+            return name
+    return ""
+
+
+def _runner_for(path: str) -> tuple:
+    """返回 (命令行前缀, 错误信息)。"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in RUNNERS:
+        return None, (f"不认识的脚本类型：{ext or '(无扩展名)'}。"
+                      f"支持：{'、'.join(sorted(RUNNERS))}")
+    prefix = RUNNERS[ext]
+    if ext == ".py":
+        # 表里那个名字只是「首选」，实际用哪个由 PATH 决定；一个都没有就明确
+        # 说清缺什么，别让调用方去看 subprocess 的 'No such file or directory'。
+        py = _pick_python()
+        if not py:
+            return None, ("这台机器上没有 Python 解释器（PATH 里既没有 python3 "
+                          "也没有 python）。装上再跑，或改用别的脚本类型。")
+        prefix = [py]
+    return (prefix or []), ""
+
 
 # 编辑器接线：这些扩展名的文件在编辑器里显示 ▶ 运行。
 #
@@ -193,22 +187,6 @@ def _decode(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
-def _remote_key(ws: str) -> str:
-    """ssh:// 工作区在本地磁盘上的目录名：`主机_端口_工程末段_<sha1 前 6 位>`。
-
-    展示部分给人看（`example.com_9400_gp`），sha1 负责不撞名 ——
-    同一台机器上 /home/dev/project 和 /home/dev/GP 是两个工程，光看末段都会拼成
-    `_gp`，撞了就把两边的历史混成一份。所以拼 key 前统一小写、去掉首尾斜杠，
-    让「同一工程的写法差异」落到同一个 key 上。
-    """
-    u = re.sub(r"^ssh://", "", str(ws or "").strip(), flags=re.I).rstrip("/").lower()
-    host, _, rest = u.partition("/")
-    tail = rest.rsplit("/", 1)[-1] if rest else ""
-    shown = f"{host.split('@')[-1].replace(':', '_')}_{tail or 'root'}"
-    shown = re.sub(r"[^0-9a-z._-]+", "_", shown) or "remote"
-    return f"{shown}_{hashlib.sha1(u.encode('utf-8')).hexdigest()[:6]}"
-
-
 def _history_path(src: dict) -> str:
     """历史记录落在 `<工作区>/.ai/temp/launcher/scripts.json`。
 
@@ -224,8 +202,7 @@ def _history_path(src: dict) -> str:
     # 掉到下面那句就整段回落用户主目录 —— gp 工程的「最近运行」于是读出一堆
     # 本机脚本，还和本机那份共用一个文件、互相覆盖。远程按工程各存一份。
     if wspath.is_remote(ws):
-        return os.path.join(os.path.expanduser("~"), ".ai", "temp", "launcher",
-                            "remote", _remote_key(ws), "scripts.json")
+        return os.path.join(wsdata.data_dir(ws, "launcher"), "scripts.json")
     base = ws if ws and os.path.isdir(ws) else os.path.expanduser("~")
     # 统一在 .ai/temp 下（见 _shared/wsdata.py）。老位置是 `<工作区>/.ai/scripts.json`，
     # 里面可能还有用户要留的历史，第一次取路径时搬过来。
@@ -266,8 +243,8 @@ def _remember(ctx: dict, path: str, exit_code) -> None:
     """记一次运行。同一个脚本只占一条，累加 `count`。
 
     去重按 path（同一脚本跑一百次也不该占一百条，MAX_HISTORY 只有 30），
-    但把次数留在记录里 —— 这是「哪个脚本常用」的唯一数据源：记忆尾部
-    那行常用脚本、recent 的排序都读它。
+    但把次数留在记录里 —— 这是「哪个脚本常用」的唯一数据源：每轮请求开头
+    那行常用脚本（`agent_tools.core.script_freq_digest`）、recent 的排序都读它。
     """
     items = _load_history(ctx)
     key = os.path.abspath(path)
@@ -484,6 +461,20 @@ def do_recent(args: dict, ctx: dict) -> dict:
             "content": "\n".join(lines), "data": {"scripts": items}}
 
 
+def _auto_dir(args: dict, ctx: dict) -> str:
+    """脚本的默认目录：`<工作区数据根>/auto`，即 `history/<工作区名>/auto`。
+
+    远程工作区返回空串：那种脚本要在服务器上跑，落到本机数据根没有意义
+    （`do_run` 对 `ssh://` 路径已经提前转给 `_run_remote`）。
+    """
+    s = args or {}
+    ws = (str(s.get("workspace") or "").strip()
+          or str((ctx or {}).get("workspace") or "").strip())
+    if not ws or wspath.is_remote(ws):
+        return ""
+    return os.path.join(wsdata.local_base(ws), "auto")
+
+
 def do_run(args: dict, ctx: dict) -> dict:
     raw = str(args.get("path") or "").strip()
     if not raw:
@@ -495,14 +486,18 @@ def do_run(args: dict, ctx: dict) -> dict:
         # 以前这里直接返回失败，BSP 编译全被推回 run_command 手拼 ssh ——
         # 也正因为如此，模型干脆不用 run_script。
         return _run_remote(path, args, ctx)
-    # schema 写的是「默认放工作区根的 .ai/auto/ 下」，模型于是只传文件名。不补这一下，
-    # 纯文件名会解析到工作区根，永远判「没有这个脚本」—— 教它写进 .ai/auto/ 之后
-    # 用同一个名字再跑，还是找不到，来回两轮原地打转。
+    # 模型常常只传文件名（脚本都堆在默认目录里）。默认目录的真源只有一个：工作区
+    # 数据根下的 `auto/`（`history/<工作区名>/auto`），和会话 / 记忆 / md 同一棵树，
+    # 工程目录里不留东西。老位置 `<工作区>/.ai/auto` 只作**只读兜底** —— 存量脚本
+    # 还在那儿，能找到就照跑，但新脚本一律写新位置。
     if not os.path.isfile(path) and os.path.basename(raw) == raw:
-        auto = wspath.abs_path(".ai/auto", args, ctx)
-        cand = os.path.join(auto, raw) if auto and not wspath.is_remote(auto) else ""
-        if cand and os.path.isfile(cand):
-            path = cand
+        for cand in (_auto_dir(args, ctx), wspath.abs_path(".ai/auto", args, ctx)):
+            if not cand or wspath.is_remote(cand):
+                continue
+            hit = os.path.join(cand, raw)
+            if os.path.isfile(hit):
+                path = hit
+                break
 
     if not os.path.isfile(path):
         # 调用方是「拼好名字直接跑」，所以走到这里不是执行失败，是这个脚本还没写。
@@ -510,10 +505,11 @@ def do_run(args: dict, ctx: dict) -> dict:
         return {"ok": False, "summary": f"没有这个脚本：{raw}",
                 "content": (
                     f"没有这个脚本：{path}\n"
-                    + ("（.ai/auto/ 下也没有）\n"
+                    + ("（auto/ 下也没有）\n"
                        if os.path.basename(raw) == raw else "")
                     + "（不是它跑失败了 —— 是这个文件还没写。）\n\n"
-                    "现在要把要跑的东西写成脚本：write_file 落到 .ai/auto/ 下，"
+                    f"现在要把要跑的东西写成脚本：write_file 落到 "
+                    f"{_auto_dir(args, ctx) or 'auto/'} 下，"
                     "然后 action=run 同一个 path，名字别改。\n"
                     "1) 文件名 <工程目录>__<模块目录>__<动作>.bat，双下划线分隔，"
                     "如 321_AACP__AA__build_install.bat\n"
@@ -691,6 +687,64 @@ def run(args: dict, ctx: dict) -> dict:
     return _run(args, ctx)
 
 
+def _remote_script_cwd(path: str) -> str:
+    """`ssh://u@h:p/D:/w/.ai/auto/x.bat` → `ssh://u@h:p/D:/w/.ai/auto`。
+
+    必须保留 `ssh://` 原串：终端把它当 cwd 交给 `/api/exec`，由
+    `web_agent._remote_term_ctx` 再换成服务器上的绝对路径。拆成裸
+    `/D:/w/...` 本机这边就不知道它是哪台机器上的目录了。
+    """
+    s = str(path or "")
+    i = s.rfind("/")
+    # `i` 落在 scheme 的 `//` 里（`ssh://host` 没有路径）时原样返回
+    return s[:i] if i > s.find("://") + 2 else s
+
+
+def _command_line_remote(path: str, args: dict) -> dict:
+    """ssh:// 脚本 → 在**服务器**上该敲的那一行（编辑器 ▶ 与「脚本」视图用）。
+
+    命令本身不带 `cd`：终端的 cwd 就是脚本目录，`/api/exec` 的远端分支
+    自己拼 `cd /d "D:\\…" & <cmd>`（`_handle_exec` → `_remote_term_ctx`）。
+    这里只管「垫哪个解释器、引号怎么打」—— 与 `_run_remote` 同一套表
+    （`platform_compat.probe_remote` → `remote_runner`），远端是 Windows 还是
+    POSIX 由探测结果决定，不再假设「远程 = Linux」。
+    """
+    if ssh_workspace is None or platform_compat is None:
+        return {"ok": False, "summary": "SSH 支持不可用",
+                "error": "ssh_workspace / platform_compat 没加载，算不出远程执行命令"}
+    cfg = ssh_workspace.target(path)
+    if not cfg:
+        return {"ok": False, "summary": "这个 ssh:// 工作区没登记连接参数",
+                "error": ("%s 在服务器上，但拿不到连接参数（host / user）。"
+                          "去设置里补一次，或确认 .ai/ssh_targets.json 里有这台机器。"
+                          % path)}
+    try:
+        plat = platform_compat.probe_remote(cfg)
+    except Exception as e:                    # noqa: BLE001
+        plat = None
+        err = f"{type(e).__name__}: {e}"
+    else:
+        err = ""
+    if plat is None:
+        return {"ok": False, "summary": "平台判定不可用",
+                "error": err or "判断不了远端是 Windows 还是 POSIX，算不出执行命令"}
+
+    rpath = _plain_dir(path)      # ssh:// 是本工具的写法，服务器不认
+    prefix, why = plat.remote_runner(os.path.splitext(rpath)[1].lower())
+    if prefix is None:
+        return {"ok": False, "summary": "远端跑不了这个脚本", "error": why}
+
+    extra = args.get("args")
+    extra = [str(a) for a in extra] if isinstance(extra, list) else []
+    # prefix 原样（`call` / `powershell …` 是命令名，包引号 cmd 反而不认，
+    # 见 _run_remote 的注释），脚本名和用户参数才交给平台的 quote。
+    line = " ".join([*prefix, plat.quote(os.path.basename(rpath)),
+                     *[plat.quote(a) for a in extra]])
+    return {"ok": True, "command": line, "cwd": _remote_script_cwd(path),
+            "path": path, "name": os.path.basename(rpath), "remote": True,
+            "runner": prefix[0] if prefix else ""}
+
+
 def command_line(payload: dict) -> dict:
     r"""算出「在终端里执行这个脚本要敲什么」。
 
@@ -702,7 +756,17 @@ def command_line(payload: dict) -> dict:
       · 交给内置终端就不一样了：命令看得见、输出实时滚、随时能掐掉。
 
     Windows 上 `.bat` / `.cmd` / `.exe` 直接敲路径就能跑（`RUNNERS` 里是 None），
-    别的类型前面要挂解释器（`.ps1` 要 `powershell -File`、`.py` 要 `python`）。
+    别的类型前面要挂解释器（`.ps1` 要 `powershell -File`、`.py` 挂本机探测到的
+    python3 / python，见 `_pick_python`）。
+
+    执行环境跟着**脚本自己**走：`ssh://` 的脚本交远端，本机路径的脚本留本机。
+    返回的 `cwd` 就是这条判据的载体 —— `/api/exec` 只看 cwd（`_remote_term_ctx`），
+    所以本机脚本即使当前会话在远程工作区，也不会被送到服务器上跑。
+
+    `ssh://` 的脚本同样交给终端，但命令要在**服务器**上成立 → 走
+    `_command_line_remote`（远端系统由 `platform_compat.probe_remote` 判），
+    返回的 cwd 是 `ssh://` 原串，`/api/exec` 的远端分支负责换成服务器路径
+    并 cd 过去。远程能跑什么扩展名由那台机器的系统决定，不再一律拒绝。
     """
     args = dict(payload or {})
     raw = str(args.get("path") or "").strip()
@@ -711,7 +775,7 @@ def command_line(payload: dict) -> dict:
 
     path = wspath.abs_path(raw, args)
     if wspath.is_remote(path):
-        return {"ok": False, "error": "远程工作区的脚本本机跑不了：%s" % path}
+        return _command_line_remote(path, args)
     if not os.path.isfile(path):
         return {"ok": False, "error": "文件不存在：%s" % raw}
 

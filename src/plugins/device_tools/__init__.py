@@ -74,168 +74,12 @@ DESCRIPTION = ("设备：看控件表（ui）/ 点按（tap）/ 滑动（swipe�
                + _THIS_COMPUTER_ZH
                + "给 Android 序列号、iOS UDID 或 \"ios\" 走真机。")
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "device",
-#         "description": (
-#             "看界面 / 点按 / 截屏，安卓 / iOS / 这台电脑同一套调用。"
-#             "**点界面固定两步：先 ui 再 tap。**"
-#             "翻页 / 滚列表 / 下拉用 action=swipe：direction 是**手指方向**"
-#             "（left=看右边一页、up=看下面内容），默认跨屏 60%、400ms；"
-#             "只滚某一区域加 from_x/from_y。"
-#             "serial：\"win\"=这台 Windows、\"mac\"=这台 Mac（需先在"
-#             "系统设置→隐私与安全性→辅助功能 勾上 osascript，否则 ui/tap/text/key 报这一条）、"
-#             "iOS UDID 或 \"ios\"=苹果手机（走 Appium，首次会话几十秒）、"
-#             "省略或安卓序列号=安卓设备。"
-#             "action=ui 出可点控件表，表尾给「点第 N 个：tap x=… y=…」照抄即可，"
-#             "**别从截图目测**；只判存在性加 all=true。"
-#             "安卓连续输入用 tap points=\"x,y x,y …\" 一次点完整串，按文字点用 tap text。"
-#             "电脑用 tap ref=N（走 UIA，不移动鼠标）或给 x/y；"
-#             "text / key 在电脑侧走 SendInput，**只发给当前前台窗口**，"
-#             "先 tap ref=N 聚焦；安卓 input text 只认 ASCII。"
-#             "action=screenshot 只在 ui 答不了时用，返回路径、用 image 工具看；"
-#             "电脑侧给 hwnd / title 只截那个窗口。"
-#             "安卓日志（logcat）与其余 adb 命令**不在本工具**，用 adb。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "action": {
-#                     "type": "string",
-#                     "enum": ["ui", "tap", "mouse", "swipe", "text", "key", "screenshot"],
-#                     "description": "ui 看控件表、tap 按 ref 点（走 UIA / PostMessage，"
-#                                    "不移动鼠标）、mouse 按坐标点（**只电脑侧**，会移动你的鼠标，"
-#                                    "执行前会先问你）、swipe 滑动、text 输入文字、"
-#                                    "key 按键 / 组合键、screenshot 截屏。",
-#                 },
-#                 "direction": {
-#                     "type": "string",
-#                     "enum": ["left", "right", "up", "down"],
-#                     "description": "swipe 用：手指划动方向。left=看右边一页、up=看下面内容，"
-#                                    "right / down 反向（下拉 / 回顶部）。",
-#                 },
-#                 "span": {
-#                     "type": "number",
-#                     "description": "swipe 用：划动跨度占屏幕比例，默认 0.6，范围 0.2~0.9；"
-#                                    "列表想小步滚动就调小它。",
-#                 },
-#                 "from_x": {
-#                     "type": "integer",
-#                     "description": "swipe 用：划动中心的横坐标，只滚某一块区域时给；0 = 屏幕中线。",
-#                 },
-#                 "from_y": {
-#                     "type": "integer",
-#                     "description": "swipe 用：划动中心的纵坐标，只滚某一块区域时给；0 = 屏幕中线。",
-#                 },
-#                 "serial": {
-#                     "type": "string",
-#                     "description": "设备：给 \"win\" 操作这台 Windows 电脑、\"mac\" 操作这台 Mac；"
-#                                    "给序列号（如 demo_device_p）操作该安卓设备；"
-#                                    "给 iOS UDID（如 00008120-0011045C1A69A01E）或 \"ios\" 操作苹果手机；"
-#                                    "省略用唯一在线的那台安卓设备。",
-#                 },
-#                 "filter": {
-#                     "type": "string",
-#                     "description": "ui 用：只列文本 / id 含这个子串的控件，一屏几十个时用它收窄。",
-#                 },
-#                 "all": {
-#                     "type": "boolean",
-#                     "description": "ui 用：连容器 / 自绘区一起列，用来判断某块东西在不在。",
-#                 },
-#                 "limit": {
-#                     "type": "integer",
-#                     "description": "ui 用：最多列几个控件，默认 100（all 时 120）。",
-#                 },
-#                 "deep": {
-#                     "type": "boolean",
-#                     "description": "ui 用：补回被裁掉的控件。",
-#                 },
-#                 "budget": {
-#                     "type": "integer",
-#                     "description": "ui 用（电脑侧）：本次 dump 最多花多少毫秒，默认 5000；"
-#                                    "浏览器 / 大型 IDE 这种控件特别多的窗口调大它。",
-#                 },
-#                 "ref": {
-#                     "type": "integer",
-#                     "description": "tap 用（电脑侧）：ui 返回的 ref。只在最近几次 ui 之后有效。",
-#                 },
-#                 "x": {
-#                     "type": "integer",
-#                     "description": "mouse 用：横坐标（屏幕绝对像素）。tap 不要给坐标，"
-#                                    "它只认 ref。",
-#                 },
-#                 "y": {
-#                     "type": "integer",
-#                     "description": "mouse 用：纵坐标（屏幕绝对像素）。",
-#                 },
-#                 "points": {
-#                     "type": "string",
-#                     "description": "tap 用（安卓）：一次点一串坐标，形如 \"1,2 3,4\"，"
-#                                    "整串只付一次 adb 往返，一屏最多 24 个点。",
-#                 },
-#                 "text": {
-#                     "type": "string",
-#                     "description": "tap 用（安卓）：按控件文字 / id 找中心点再点，省一次 ui；"
-#                                    "text 动作时是要输入的那串字符（安卓只认 ASCII）。",
-#                 },
-#                 "key": {
-#                     "type": "string",
-#                     "description": "key 动作：键名或组合键。电脑侧认 enter / tab / esc / "
-#                                    "backspace / 方向键，以及 ctrl+s、alt+tab 这类组合；"
-#                                    "安卓侧只认单键（enter / back / home / tab / 方向 / "
-#                                    "字母数字，或 keycode_66 这种码值），不支持 + 组合。",
-#                 },
-#                 "hold": {
-#                     "type": "integer",
-#                     "description": "tap 用：按住多少毫秒（长按）。",
-#                 },
-#                 "double": {
-#                     "type": "boolean",
-#                     "description": "tap 用（电脑侧）：双击。",
-#                 },
-#                 "button": {
-#                     "type": "string",
-#                     "enum": ["left", "right", "middle"],
-#                     "description": "tap 用（电脑侧）：哪个键，默认 left。",
-#                 },
-#                 "hwnd": {
-#                     "type": "integer",
-#                     "description": "电脑侧：目标窗口句柄。不给就用 title 找，再不给用前台窗口。",
-#                 },
-#                 "title": {
-#                     "type": "string",
-#                     "description": "电脑侧：按标题子串找窗口（忽略大小写），多个命中取最上面那个。",
-#                 },
-#                 "keep": {
-#                     "type": "integer",
-#                     "description": "screenshot 用（电脑侧）：截图最多留几张，默认 20。",
-#                 },
-#                 "tag": {
-#                     "type": "string",
-#                     "description": "screenshot 用（电脑侧）：文件名后缀，方便区分 before / after。",
-#                 },
-#                 "full": {
-#                     "type": "boolean",
-#                     "description": "screenshot 用（电脑侧）：存原始分辨率不缩放，只有要逐像素抠细节才加。",
-#                 },
-#                 "max_side": {
-#                     "type": "integer",
-#                     "description": "screenshot 用（电脑侧）：自定义长边上限（像素），0 = 不缩。",
-#                 },
-#             },
-#             "required": ["action"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "device",
         "description": (
-            "Look at the UI / tap / screenshot — Android, iOS and this computer share one set of calls. **Operating the UI is always two steps: ui first, then tap.** action=ui returns a tappable control table and its tail gives \"tap item N: tap x=… y=…\" — copy it verbatim, **never eyeball coordinates from a screenshot**. action=screenshot only when ui can't answer; it returns a path, read it with the image tool. Android logs (logcat) and other adb commands are **not this tool**, use adb. Per-parameter details (serial / direction / span / ref / points / text / key / hwnd) live in the parameter descriptions."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -243,138 +87,109 @@ SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["ui", "tap", "mouse", "swipe", "text", "key", "screenshot"],
-                    "description": "ui shows the control table, tap clicks by ref (through UIA / "
-                                   "PostMessage, doesn't move the mouse), mouse clicks by coordinates "
-                                   "(**computer side only**, moves your mouse and asks first), swipe "
-                                   "scrolls, text types, key presses a key / combo, screenshot captures.",
+                    "description": "",
                 },
                 "direction": {
                     "type": "string",
                     "enum": ["left", "right", "up", "down"],
-                    "description": "swipe: finger direction. left = look at the page on the right, up = "
-                                   "look further down, right / down the reverse (pull down / back to top). "
-                                   "swipe exists only on touch devices (Android / iOS): on a computer "
-                                   "scroll with action=key + key=down / pagedown (tap the list first so "
-                                   "the focus is inside it).",
+                    "description": "",
                 },
                 "span": {
                     "type": "number",
-                    "description": "swipe: fraction of the screen to travel, default 0.6, range 0.2~0.9; "
-                                   "shrink it to nudge a list a little.",
+                    "description": "",
                 },
                 "from_x": {
                     "type": "integer",
-                    "description": "swipe: x of the swipe center, pass it to scroll one region only; "
-                                   "0 = screen center line.",
+                    "description": "",
                 },
                 "from_y": {
                     "type": "integer",
-                    "description": "swipe: y of the swipe center, pass it to scroll one region only; "
-                                   "0 = screen center line.",
+                    "description": "",
                 },
                 "serial": {
                     "type": "string",
-                    "description": "Device: " + _THIS_COMPUTER +
-                                   "; a serial (e.g. demo_device_p) operates that Android device; an iOS UDID "
-                                   "(e.g. 00008120-0011045C1A69A01E) or \"ios\" operates an iPhone; "
-                                   "**pass an empty string** to use the single online Android device.",
+                    "description": "",
                 },
                 "filter": {
                     "type": "string",
-                    "description": "ui: list only controls whose text / id contains this substring, to "
-                                   "narrow a screen with dozens of them.",
+                    "description": "",
                 },
                 "all": {
                     "type": "boolean",
-                    "description": "ui: include containers / self-drawn regions, to tell whether "
-                                   "something exists at all.",
+                    "description": "",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "ui: max controls listed, default 100 (120 with all).",
+                    "description": "",
                 },
                 "deep": {
                     "type": "boolean",
-                    "description": "ui: bring back the trimmed-away controls.",
+                    "description": "",
                 },
                 "budget": {
                     "type": "integer",
-                    "description": "ui (computer side): how many milliseconds this dump may take, "
-                                   "default 5000; raise it for windows with a huge number of controls "
-                                   "such as browsers / big IDEs.",
+                    "description": "",
                 },
                 "ref": {
                     "type": "integer",
-                    "description": "tap (computer side): the ref returned by ui. Only valid for the last "
-                                   "few ui calls.",
+                    "description": "",
                 },
                 "x": {
                     "type": "integer",
-                    "description": "mouse: x coordinate (absolute screen pixels). tap takes no "
-                                   "coordinates, it only knows ref.",
+                    "description": "",
                 },
                 "y": {
                     "type": "integer",
-                    "description": "mouse: y coordinate (absolute screen pixels).",
+                    "description": "",
                 },
                 "points": {
                     "type": "string",
-                    "description": "tap (Android): tap a string of coordinates at once, shaped like "
-                                   "\"1,2 3,4\", one adb round trip for the whole string, up to 24 points "
-                                   "per screen.",
+                    "description": "",
                 },
                 "text": {
                     "type": "string",
-                    "description": "tap (Android): find the center by control text / id and tap it, "
-                                   "saving a ui call; for the text action it is the string to type "
-                                   "(Android accepts ASCII only).",
+                    "description": "",
                 },
                 "key": {
                     "type": "string",
-                    "description": "key action: key name or combo. The computer side knows enter / tab / "
-                                   "esc / backspace / arrow keys and combos like ctrl+s, alt+tab; the "
-                                   "Android side knows single keys only (enter / back / home / tab / "
-                                   "arrows / letters and digits, or a code like keycode_66), no + combos.",
+                    "description": "",
                 },
                 "hold": {
                     "type": "integer",
-                    "description": "tap: how many milliseconds to hold (long press).",
+                    "description": "",
                 },
                 "double": {
                     "type": "boolean",
-                    "description": "tap (computer side): double click.",
+                    "description": "",
                 },
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
-                    "description": "tap (computer side): which button, default left.",
+                    "description": "",
                 },
                 "hwnd": {
                     "type": "integer",
-                    "description": "Computer side: target window handle. **Pass 0** to find it by title, "
-                                   "otherwise the foreground window.",
+                    "description": "",
                 },
                 "title": {
                     "type": "string",
-                    "description": "Computer side: find a window by title substring (case-insensitive); "
-                                   "several hits take the topmost.",
+                    "description": "",
                 },
                 "keep": {
                     "type": "integer",
-                    "description": "screenshot (computer side): how many screenshots to keep, default 20.",
+                    "description": "",
                 },
                 "tag": {
                     "type": "string",
-                    "description": "screenshot (computer side): filename suffix, to tell before / after apart.",
+                    "description": "",
                 },
                 "full": {
                     "type": "boolean",
-                    "description": "screenshot (computer side): store the original resolution unscaled, "
-                                   "only when picking details pixel by pixel.",
+                    "description": "",
                 },
                 "max_side": {
                     "type": "integer",
-                    "description": "screenshot (computer side): custom long-edge cap in pixels, 0 = no scaling.",
+                    "description": "",
                 },
             },
             "required": ["action", "direction", "span", "from_x", "from_y", "serial", "filter", "all", "limit", "deep", "budget", "ref", "x", "y", "points", "text", "key", "hold", "double", "button", "hwnd", "title", "keep", "tag", "full", "max_side"],

@@ -220,7 +220,7 @@ function clearTreeMount() {
   treeMountPending = "";
 }
 
-/** 把文件树面板重画一遍 —— 当前工作区那一棵，外加下面那个「远程」分组。
+/** 把文件树面板重画一遍 —— 顶上那行「本地数据」，外加当前工作区那一棵。
  *
  *  `force` 透传给 renderDir = 绕过远程目录的 8 秒短缓存。只有
  *  「刷新文件树」这种"我就是要看最新"的入口传 true；切换工作区、
@@ -291,9 +291,9 @@ async function loadTree(force) {
     // 先把展开集合换成**这个工作区自己**那份：keep 用来恢复「本地数据」行的展开，
     // 后面挂回来的 DOM 节点本身就是展开着的，不用再逐个 click。
     for (const p of slot.expanded) expanded.add(p);
-    // 「本地数据」那行（远程工作区才有）每次重建：它要问一次 /api/ssh/workspace
-    // 拿目录名，本地接口几毫秒，重建比复用更省心（缓存里那份带 localData 标记，跳过）
-    if (String(root).startsWith("ssh://")) await renderLocalData(new Set(expanded), force);
+    // 「本地数据」那行每次重建：它要问一次 /api/ai/traces 拿数据目录，本地接口
+    // 几毫秒，重建比复用更省心（缓存里那份带 localData 标记，跳过）
+    await renderLocalData(new Set(expanded), force);
     if (seq !== treeLoadSeq) return;
     for (const n of slot.nodes) {
       if (n.dataset && n.dataset.localData) continue;
@@ -311,7 +311,7 @@ async function loadTree(force) {
     return;
   }
 
-  // 远程工作区：顶上先挂一行「本地数据」目录，再画远程那棵树
+  // 顶上先挂一行「本地数据」目录，再画工作区那棵树
   await renderLocalData(keep, force);
   if (seq !== treeLoadSeq) return;          // 已经被下一次 loadTree 顶掉了
 
@@ -350,7 +350,7 @@ async function foldAllTree() {
 
 /** 缓存命中后，悄悄把根这一层和磁盘对一遍（不拦界面）。 */
 async function treeReloadRootQuietly(root, force) {
-  // 跳过「本地数据」那一块（远程工作区顶上挂的，dataset.root 是本地目录）
+  // 跳过「本地数据」那一块（顶上挂的，dataset.root 是数据目录）
   const section = Array.from(treeBox.children)
     .find((x) => x.dataset && x.dataset.root === root && !x.dataset.localData);
   if (!section || !section.firstChild) return;
@@ -420,22 +420,23 @@ async function treeReloadRootQuietly(root, force) {
 }
 
 /**
- * 远程工作区顶上那一行「本地数据」。
+ * 文件树顶上那一行「本地数据」：这个工作区的数据目录。
  *
- * 远程工作区的文件都在服务器上，但笔记 / md 这类东西得存在本地（也方便
- * 版本管理、方便别的工具打开）。所以给每个 ssh:// 工作区配一个本地目录
- * `<应用根>/remote/<远程目录名>`（后端 ssh_workspace.local_dir_for 建的），
- * 在这儿挂成第一行。它走的是本地路径，新建 / 重命名 / 删除全都照常可用。
+ * 会话 / 记忆 / 笔记 / 工具输出都落在 `<应用根>/history/<工作区名>`，和源码
+ * 在哪儿无关 —— 远程工作区的源码根本不在本机，本地工作区也不该把 AI 自己
+ * 写的东西混进仓库。所以两种工作区都挂这一行，让这些文件在左栏直接翻得到。
+ *
+ * 路径不自己拼：远程重名会改成 `gp@主机`、数据目录也可能被挪走，规则只在后端
+ * （`wshome.home`），所以问 `/api/ai/traces` 的 `ai_dir`。它走的是本地路径，
+ * 新建 / 重命名 / 删除全都照常可用。
  */
 async function renderLocalData(keep, force) {
-  if (!String(S.workspace || "").startsWith("ssh://")) return;
   let local = "";
   try {
-    const r = await api("/api/ssh/workspace");
-    const hit = ((r && r.workspaces) || []).find((w) => w.ws === S.workspace);
-    local = (hit && hit.local_dir) || "";
+    const r = await api("/api/ai/traces");
+    local = (r && r.ai_dir) || "";
   } catch (e) {
-    return;                      // 老后端没这个字段：不显示，不影响远程树
+    return;                      // 老后端没这个字段：不显示，不影响工作区树
   }
   if (!local) return;
 
@@ -451,8 +452,8 @@ async function renderLocalData(keep, force) {
   row.innerHTML = '<span class="arrow">▸</span><span class="ico">📝</span>'
                 + '<span class="nm"></span>';
   const arrow = row.querySelector(".arrow");
-  row.querySelector(".nm").textContent = "本地数据（remote/" + baseName(local) + "）";
-  row.title = local + "\n\n这个远程工作区对应的本地目录：笔记 / md 存这儿，不走网络";
+  row.querySelector(".nm").textContent = "本地数据（history/" + baseName(local) + "）";
+  row.title = local + "\n\n这个工作区的数据目录：会话 / 记忆 / 笔记 / 工具输出都在这儿，不在源码目录里";
 
   let box = null;
   let open = false;
@@ -492,7 +493,7 @@ async function renderLocalData(keep, force) {
     setTimeout(() => { if (!open) row.click(); }, 0);
   }
 
-  // 和下面的远程树之间留一条分界，否则看起来像一个目录的两段
+  // 和下面的工作区树之间留一条分界，否则看起来像一个目录的两段
   const sep = document.createElement("div");
   sep.className = "tree-sep";
   sep.dataset.localData = "1";   // 同上：缓存命中时这一条也要重建，别挂两份
@@ -503,7 +504,7 @@ async function renderLocalData(keep, force) {
  * 这个路径该按哪个 scope 列目录。
  *
  * 主树是"当前工作区之内"（scope=workspace，后端会拿工作区根做约束）；
- * 远程工作区顶上额外挂的「本地数据」目录不在工作区下面，必须走
+ * 顶上那行「本地数据」目录（history/<工作区名>）不在工作区下面，必须走
  * scope=roots（fs_roots 白名单），否则后端直接回"路径不合法"。
  */
 function treeScope(path) {
@@ -1072,8 +1073,8 @@ async function treeRevealFile(path, wantDir) {
   if (!path) return false;
   const key = treePathKey(path);
 
-  // 已知的根：当前工作区 + 树上挂着的其它根（远程工作区的「本地数据」目录）。
-  // 只认 S.workspace 的话，在远程工作区里打开 web/remote/gp/xx.md 永远定位不到。
+  // 已知的根：当前工作区 + 树上挂着的其它根（顶上那行「本地数据」目录）。
+  // 只认 S.workspace 的话，打开 history/<工作区名>/md/x.md 永远定位不到。
   const roots = [];
   if (S.workspace) roots.push(S.workspace);
   for (const el of treeBox.querySelectorAll("[data-root]")) {
@@ -1476,7 +1477,7 @@ function remoteNodeMenu(x, y, en) {
   item("复制路径", () => copyText(en.path));
 
   // 添加到对话：和本地菜单（`addAttachment` / `addDirAttachment`）同一套入口，
-  // 所以任务台开着时由 boardRouteAttach 自动转过去，不用在这里再判一次。
+  // 往哪儿加由 boardRouteAttach 统一判（内嵌态留本地），不用在这里再判一次。
   //
   // 名字取法和 `openContextMenu`（`:1202`）保持一致：折叠目录（`src\main\java\com\server`
   // 显示成一串链）的 `en.name` 是整串 label，要退回 `baseName(path)` 取末级，

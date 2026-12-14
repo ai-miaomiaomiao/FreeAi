@@ -370,13 +370,13 @@ def _int(v, default=0):
 
 
 def _shot_dir(ctx):
-    """截图落盘目录：<工作区>/.ai/temp/screenshot/。"""
+    """截图落盘目录：`history/<工作区名>/temp/screenshot/`。"""
     ws = ""
     if isinstance(ctx, dict):
         ws = str(ctx.get("workspace") or ctx.get("base_dir") or "").strip()
     ws = ws or os.getcwd()
-    # 远程工作区先换成本地镜像目录：`ssh://…` 是协议串，直接 join 会造出残骸目录
-    path = os.path.join(wsdata.local_base(ws), ".ai", "temp", "screenshot")
+    # wsdata.local_base 已经远程换成本地目录（history/<名>），照着拼就行
+    path = os.path.join(wsdata.local_base(ws), "temp", "screenshot")
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:

@@ -44,7 +44,43 @@ function unescHtml(s) {
 //   · 字符集是白名单：英文、数字、下划线、点、横线、中文。空格/引号/括号
 //     /逗号/竖线/星号/问号都不吃，否则「见 a/b.md，还有…」会把逗号带进去。
 //   · 可选的 `:123` 当行号（`src/a.js:124`），跳过去直接定位。
-const FILE_PATH_RE = /(?:[A-Za-z]:)?[\\/]?(?:[A-Za-z0-9_.\-\u4e00-\u9fa5]+[\\/])+[A-Za-z0-9_.\-\u4e00-\u9fa5]+\.[A-Za-z0-9]{1,12}(?::(\d{1,6}))?/g;
+//   · `ssh://` 远程全路径单列一支、并放在最前：下面的盘符分支只要求「一个字母 + 冒号」，
+//     `ssh://…` 里的 `h:` 正好符合，会被从 `h` 起匹配、开头 `ss` 吞掉。
+//     已知限制：ssh 分支的字符类会把行尾的 `:29` 一起吃掉 —— 远程路径的行号不再单独
+//     捕获（盘符/相对分支靠 `(?::(\d{1,6}))?` 拿行号，ssh 分支拿到行号也是尾巴的一部分）。
+const FILE_PATH_RE = /(?:ssh:\/\/[^\s"'<>|，。；：、）】\u4e00-\u9fa5]+|(?:[A-Za-z]:)?[\\/]?(?:[A-Za-z0-9_.\-\u4e00-\u9fa5]+[\\/])+[A-Za-z0-9_.\-\u4e00-\u9fa5]+\.[A-Za-z0-9]{1,12})(?::(\d{1,6}))?/g;
+
+// 第二套认法（任务台 `dtLinkify` 用）：消息纯文本节点里的路径。
+//   D:\workspace\demo\temp\md\x.md   （绝对）
+//   temp\md\x.md / src/main/X.kt   （相对会话所属工作区）
+// 和上面 FILE_PATH_RE 刻意不同、不能合并：
+//   · 中文**显式排除**（上面的白名单含中文并支持 `:行号`，这里反过来 ——
+//     `D:\a\b.md分析` 会把"分析"一起吃进去）；
+//   · 不吃 `:行号`（纯文本里 `a.kt:12` 多半是在说别的东西）；
+//   · 绝对路径那段允许任意非空白字符直到扩展名，能认带空格以外的长路径。
+//   · `ssh://` 远程全路径单列一支、放在最前（和上面的 FILE_PATH_RE 同一个理由），
+//     盘符分支再加一个前置断言 `(?<![A-Za-z0-9_.:-])`：`ssh://h…` 和 `http://h…`
+//     里的 `h:`、`p:` 都长得像盘符，断言挡住前面还有字母/冒号的情况。
+const DT_FILE_RE = new RegExp(
+  "(?:ssh://[^\\s\"'<>|，。；：、）】\\u4e00-\\u9fa5]+"
+  + "|(?<![A-Za-z0-9_.:-])[A-Za-z]:[\\\\/][^\\s\"'<>|，。；：、）】\\u4e00-\\u9fa5]+"
+  + "|(?:[\\w.\\-]+[\\\\/])+[\\w.\\-]+\\.(?:md|txt|kt|java|xml|json|py|js|ts|html|css|gradle|properties|ya?ml|log|png|jpe?g))",
+  "g"
+);
+
+/**
+ * 「路径 → `<a class="file-jump">`」的唯一构造点。
+ *
+ * `text` 是**已经转义好的 HTML 片段**（正文里就是原串，行内码里是
+ * `<code class="md-code">…</code>`），原样放进链接体。
+ * 以前 `linkifyFiles` 和 `renderInlineCode` 各拼一份，属性顺序和 `title`
+ * 文案都得改两处。
+ */
+function makeFileLink(path, line, text) {
+  return '<a class="file-jump" href="#" data-file="' + escAttr(path) + '"'
+    + (line ? ' data-line="' + line + '"' : "")
+    + ' title="在编辑器中打开">' + text + "</a>";
+}
 
 /** 整串就是一句路径时返回 {path, line}，否则 null。 */
 function matchFilePath(s) {
@@ -65,9 +101,7 @@ function linkifyFiles(t) {
     const prev = offset > 0 ? whole.charAt(offset - 1) : "";
     if (prev && /[\\/:A-Za-z0-9_.-]/.test(prev)) return m;
     const path = line ? m.slice(0, m.length - line.length - 1) : m;
-    return '<a class="file-jump" href="#" data-file="' + escAttr(unescHtml(path)) + '"'
-      + (line ? ' data-line="' + line + '"' : "")
-      + ' title="在编辑器中打开">' + m + "</a>";
+    return makeFileLink(unescHtml(path), line, m);
   });
 }
 
@@ -76,9 +110,7 @@ function renderInlineCode(rawHtml) {
   const code = '<code class="md-code">' + rawHtml + "</code>";
   const f = matchFilePath(unescHtml(rawHtml));
   if (!f) return code;
-  return '<a class="file-jump" href="#" data-file="' + escAttr(f.path) + '"'
-    + (f.line ? ' data-line="' + f.line + '"' : "")
-    + ' title="在编辑器中打开">' + code + "</a>";
+  return makeFileLink(f.path, f.line, code);
 }
 
 // 正文净化：把不该出现在气泡里的东西剥掉。
@@ -276,8 +308,10 @@ if (typeof importScripts === "function" && typeof document === "undefined") {
       clean = sanitizeText(d.src);
       html = mdToHtml(clean);
     } catch (_) {
-      // 渲染崩了也得回包，否则主线程那一条正文永远等不到结果（一片空白）
-      html = escHtml(clean);
+      // 渲染崩了也得回包，否则主线程那一条正文永远等不到结果（一片空白）。
+      // 兜底必须保住换行：以前回 escHtml 纯文本，而 .bubble 是 white-space:normal，
+      // 换行一塌、`**`/反引号裸奔，整段正文挤成一行 —— 崩一次全站看着就像坏了。
+      html = mdLongHtml(clean);
     }
     self.postMessage({ id: d.id, text: clean, html: html });
   };
@@ -340,11 +374,34 @@ function _mdWorker() {
   return _MD_W;
 }
 
+//: 超过这个长度就不再走 Markdown。mdToHtml 是一条条正则替换，几万字要跑几百
+//: 毫秒，而这段文本在主界面流式时每来一段要算一次、任务台每秒轮询还要重算
+//: 一次 —— 交付步的结论动辄几万字，那就是"交付的时候卡一下"。降级成 <pre>
+//: 只是排版朴素，内容一个字不少，比让界面停住强。判据与降级 HTML 只有这一份。
+const MD_LONG_MAX = 40000;
+
+/** 这段正文该不该降级成 <pre>。 */
+function mdIsLong(text) {
+  return String(text == null ? "" : text).length > MD_LONG_MAX;
+}
+
+/** 降级后的 HTML：内容原样，只做转义。 */
+function mdLongHtml(text) {
+  return '<pre class="dt-md-long">' + escHtml(text) + "</pre>";
+}
+
 function _mdPump() {
   if (_MD_BUSY) return;
   while (_MD_Q.length) {
     const job = _MD_Q.shift();
     _MD_HELD.delete(job.key);
+    // 超长正文不派给 worker：派过去也是白跑一遍正则再把结果丢掉。按**原始长度**
+    // 判，省掉主线程这趟 sanitizeText —— 它只会缩短字符串，原始短就一定不超。
+    if (job.src.length > MD_LONG_MAX) {
+      const clean = sanitizeText(job.src);
+      _mdDone(job, mdLongHtml(clean), clean);
+      continue;
+    }
     const w = _mdWorker();
     if (w) {
       try {
@@ -378,3 +435,36 @@ function mdAsync(key, src, cb) {
   _MD_Q.push(job);
   _mdPump();
 }
+
+// 埋点：mdToHtml 是纯函数、调用点很多，包一层比改内部省事也不会漏分支。
+// 单次 ≥300ms 记一条（带源码长度）—— 交付那一下"卡死"到底是哪一段正文，
+// 拿它和 scroll.task 的 paint 条对时间即可。
+(function () {
+  const raw = mdToHtml;
+  // 这里自己算时间，不借 02-segs-paint.js 的 `_segNow`：01 先加载，
+  // 借用会让「哪个文件先到」变成一个隐式依赖。
+  const now = () => (typeof performance !== "undefined" && performance.now)
+    ? performance.now() : Date.now();
+  // 埋点只在主线程做：worker 是 new Worker("/html/js/01-md-core.js")，只加载
+  // 本文件，00-core.js 的 rtCur / rtScroll 在那边根本不存在。以前这里无条件
+  // 调 rtCur，worker 里每次渲染都抛 ReferenceError，被上面 onmessage 的
+  // catch 吞成纯文本回包 —— 正文挤成一行、卡片全退化，而异常没逃出 worker，
+  // _MD_W.onerror 也就永远不触发，同步兜底接不上。
+  const traced = (typeof rtCur === "function");
+  mdToHtml = function (src) {
+    const t0 = now();
+    const self = this, args = arguments;
+    const r = traced
+      ? rtCur("md", function () { return raw.apply(self, args); })
+      : raw.apply(self, args);
+    const dt = now() - t0;
+    if (dt >= 300 && typeof rtScroll === "function") {
+      try {
+        rtScroll("scroll.task", "mdToHtml 慢", {
+          path: "md", ms: Math.round(dt), len: String(src || "").length,
+        });
+      } catch (e) { /* 埋点不能影响业务 */ }
+    }
+    return r;
+  };
+})();

@@ -19,6 +19,15 @@ rem  it logs when the service stops answering but never restarts or kills it
 rem  (an over-eager kill on 2026-11-28 truncated in-flight sessions).
 rem  The scheduled tasks still launch the service at boot / logon via
 rem  `watchdog.py --once` (start only, never kill) -- see src\watchdog.py.
+rem  Every task fires 30s after boot / logon, then twice more 60s apart
+rem  (0:30, 1:30, 2:30). A single shot is not enough: the resident watchdog can
+rem  be killed hours later and nothing would bring it (or the tray) back before
+rem  the next logon.
+rem  Why 60s and not 30s: one minute is the smallest repetition interval
+rem  Windows accepts. An Interval of PT30S makes Set-ScheduledTask fail with
+rem  0x80041318 "task XML contains a value which is incorrectly formatted or
+rem  out of range" (measured here) -- do not "fix" it back to 30 seconds. The
+rem  30-second start DELAY is a different field and is accepted.
 rem
 rem  NOTE: keep every line of this file ASCII. cmd parses UTF-8 batch files
 rem  byte by byte; multi-byte characters can be cut apart into commands
@@ -167,6 +176,17 @@ if errorlevel 1 (
   echo       added.
 )
 
+rem Both tasks were created single-shot above and are upgraded here to a
+rem repeating trigger: fire 30s after logon / boot, then twice more 60s apart
+rem (0:30, 1:30, 2:30 -- 60s is the minimum repetition interval Windows takes).
+rem Why: ONLOGON fires exactly once, so a resident
+rem watchdog killed later in the session stayed dead until the next logon and
+rem the tray disappeared with it. Repeated launches are harmless -- watchdog.py
+rem holds WATCHDOG_MUTEX and exits at once when one is already resident.
+echo [2b/3] adding repeat triggers (30s start, 3 launches) ...
+call :set_repeat "%TASK%" logon
+call :set_repeat "%TASK%-boot" boot
+
 rem Start the watchdog now instead of waiting for the next logon, but only if
 rem nothing is running yet -- it also has its own single-instance guard.
 echo [3/3] starting watchdog now ...
@@ -244,15 +264,55 @@ if exist "%WRAP%" (
   for /f "tokens=2 delims==" %%a in ('findstr /i "AGENT_PORT" "%WRAP%"') do set "STATUS_PORT=%%a"
 )
 echo [tasks]
-schtasks /query /tn "%TASK%" /fo LIST 2>nul | findstr /i "TaskName Status Next"
-schtasks /query /tn "%TASK%-boot" /fo LIST 2>nul | findstr /i "TaskName Status Next"
+rem Not schtasks: on a Chinese Windows /fo LIST localizes the field names, so a
+rem findstr for "TaskName Status Next" matches nothing and this section printed
+rem nothing at all on every Chinese box. Ask the Task Scheduler API instead --
+rem its property names stay English on every locale.
+powershell -NoProfile -Command "foreach($n in @('%TASK%','%TASK%-boot')){ $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; if(-not $t){ '{0,-18} not installed' -f $n; continue }; $i = Get-ScheduledTaskInfo -TaskName $n; '{0,-18} {1,-8} last={2} next={3}' -f $n, $t.State, $i.LastRunTime, $i.NextRunTime }"
 echo.
 echo [processes]
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"name='pythonw.exe' or name='python.exe'\" | Where-Object { $_.CommandLine -like '*watchdog.py*' -or $_.CommandLine -like '*web_agent.py*' } | Select-Object ProcessId,Name,@{n='Cmd';e={ if ($_.CommandLine -like '*watchdog.py*') {'watchdog'} else {'web_agent'} }} | Format-Table -AutoSize"
 echo [port %STATUS_PORT%]
 netstat -ano | findstr "LISTENING" | findstr ":%STATUS_PORT%"
 echo.
+echo [triggers]
+powershell -NoProfile -Command "Get-ScheduledTask -TaskName '%TASK%','%TASK%-boot' -ErrorAction SilentlyContinue | ForEach-Object { $t = $_.Triggers[0]; '{0,-20} delay={1} repeat={2}/{3}' -f $_.TaskName, $t.Delay, $t.Repetition.Interval, $t.Repetition.Duration }"
+echo.
 call :maybe_pause
+exit /b 0
+
+rem ===========================================================================
+rem  :set_repeat -- upgrade a single-shot task to a repeating trigger
+rem
+rem  %1 = task name, %2 = logon | boot
+rem  Fires 30s after logon / boot, then twice more 60s apart (0:30, 1:30,
+rem  2:30). 60s is the floor: an Interval of PT30S is rejected with
+rem  0x80041318, so three launches cannot be packed into 90 seconds.
+rem  schtasks /create cannot express a repetition, Set-ScheduledTask
+rem  can, and -Trigger replaces ONLY the trigger -- action, principal and
+rem  settings stay exactly as schtasks wrote them. A failure is non-fatal:
+rem  the task keeps firing once, which is the old behaviour.
+rem ===========================================================================
+:set_repeat
+set "RPS=%TEMP%\_wa_rep.ps1"
+> "%RPS%" echo $ErrorActionPreference = 'Stop'
+>> "%RPS%" echo $rep = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Minutes 2)).Repetition
+if /i "%~2"=="boot" (
+  >> "%RPS%" echo $t = New-ScheduledTaskTrigger -AtStartup
+) else (
+  >> "%RPS%" echo $t = New-ScheduledTaskTrigger -AtLogOn
+)
+>> "%RPS%" echo $t.Delay = 'PT30S'
+>> "%RPS%" echo $t.Repetition = $rep
+>> "%RPS%" echo Set-ScheduledTask -TaskName '%~1' -Trigger $t ^| Out-Null
+powershell -NoProfile -ExecutionPolicy Bypass -File "%RPS%" >nul 2>&1
+set "RERR=%errorlevel%"
+del "%RPS%" >nul 2>&1
+if not "%RERR%"=="0" (
+  echo       [warn] %~1 keeps a single-shot trigger (repetition not applied).
+  exit /b 0
+)
+echo       %~1: fires 30s after start, 3 launches (0:30 / 1:30 / 2:30).
 exit /b 0
 
 rem ===========================================================================

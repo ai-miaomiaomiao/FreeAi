@@ -156,6 +156,12 @@ function initSvnView() {
   // （onshow → refreshSvnOnShow，**必定刷**，不看「自动」开关）。
   // 这里**不要再注册一次**：viewRegister 是覆盖赋值而不是合并，
   // 两处写同一个钩子只会让"到底谁在刷"变得说不清。
+  //
+  // 但右边那块空白要在这里也摆一次：setters 只在**第一次**进视图时跑，
+  // 正好覆盖「上次退出就停在 SVN 视图、这次启动直接落在这里」——
+  // 那条路是否经过 switchView 的 onshow 取决于启动流程，不保证。
+  // svnBlankDiffPane 本身幂等（已开着对比 / 已摆过空白就返回），重复调无害。
+  svnBlankDiffPane();
 
   // 换入换出：把上一个工作区画着的东西整份收进 SVN_BY_WS，再换出新工作区那份。
   function svnSwapWs() {
@@ -163,6 +169,7 @@ function initSvnView() {
     if (SVN_WS_SHOWN && SVN_WS_SHOWN !== next) {
       SVN_BY_WS.set(SVN_WS_SHOWN, {
         tree: SVN_TREE, snap: SVN_SNAP, wcs: SVN_WCS, wcAge: SVN_WC_AGE,
+        remote: SVN_REMOTE,
         sel: new Map(SVN_SEL), open: new Map(SVN_OPEN),
       });
       // 只留最近 6 个：每份是一整棵改动树，全留着内存会一直涨
@@ -173,6 +180,7 @@ function initSvnView() {
     SVN_SNAP = c ? (c.snap || {}) : {};
     SVN_WCS = c ? (c.wcs || null) : null;
     SVN_WC_AGE = c && typeof c.wcAge === "number" ? c.wcAge : -1;
+    SVN_REMOTE = !!(c && c.remote);
     SVN_SEL.clear();
     if (c && c.sel) for (const [k, v] of c.sel) SVN_SEL.set(k, v);
     SVN_OPEN.clear();
@@ -183,6 +191,10 @@ function initSvnView() {
   // 折叠记忆 / 勾选里存的是**绝对路径**，跨工作区留着就是给「按 Delete」埋雷；
   // 树和快照按工作区各留一份（见 svnSwapWs），切回来先画缓存、后台再补。
   WS_HANDLERS.svn = () => {
+    // 切工作区（含切到非 svn 的工作区）时对比面板必须关掉：它画的是上一个工作区
+    // 的文件，留着就是拿旧内容当新工作区的 diff。closeEditorDiff 与这里调過的
+    // openEditorDiff 对称，内核自己会重画编辑器区。
+    svnHideDiffPane();
     svnSwapWs();
     SVN_UNV.cache = {};
     SVN_NAV_PEND = null;
@@ -411,6 +423,11 @@ let SVN_ERR = "";
  * **嵌套副本**会以 `? xxx/` 的样子出现在树里，和真正的未纳管目录长得一样。
  * 后端已经会在 status 时补探一层，但缓存机制还在，所以这个年龄要摆到界面上。 */
 let SVN_WC_AGE = -1;
+/** 当前工作区是不是 `ssh://` 远程（后端 status 回传的 `remote`）。
+ *
+ * 远程时「清理 / 删除」是在**那台服务器**上真删：后端走服务器本机命令，
+ * 没有系统回收站可以捡回来。确认框不能再说「还能还原」——那是在骗人。 */
+let SVN_REMOTE = false;
 /** 最近一次 status 结果的「快照信息」（后端 data.snapshot：at / age_ms / ms /
  *  stale）。状态栏用它显示"多少秒前刷的""正在后台更新"，见 svnSnapTail。 */
 let SVN_SNAP = {};
@@ -865,6 +882,7 @@ async function svnPlanRun(action, body) {
   // name 在函数开头就算好了（失败提示也要用），这里不再重复声明。
   if (sum) {
     sum.textContent = (plan.summary || name)
+      + (plan.remote ? "｜在服务器上执行" : "")
       + "｜输出见终端 / 任务台，可随时停止";
   }
   const multi = $("svnSummary");
@@ -1308,11 +1326,17 @@ async function svnDeletePaths(paths) {
   const trash = !!SVN_OPTS.useTrash;
   const preview = paths.slice(0, 8)
     .map((p) => "  " + relPath(p, S.workspace)).join("\n");
+  // 远程时后端在**服务器**上用系统命令删，那台机器没有回收站可捡 ——
+  // 还写「进回收站」就是骗人，文案必须跟着 SVN_REMOTE 换。
+  const onServer = SVN_REMOTE;
   const ok = await confirmBox(
-    trash ? "删除这些文件（进系统回收站）" : "永久删除这些文件",
+    onServer ? "在服务器上删除这些文件"
+             : (trash ? "删除这些文件（进系统回收站）" : "永久删除这些文件"),
     "将删除 " + paths.length + " 项：\n\n" + preview
     + (paths.length > 8 ? "\n  …… 还有 " + (paths.length - 8) + " 项" : "")
-    + "\n\n" + (trash ? "· 默认进回收站，还能捡回来" : "· ⚠ 永久删除，找不回来")
+    + "\n\n" + (onServer
+        ? "· ⚠ 在服务器上删除：那台机器没有回收站，删了找不回来"
+        : (trash ? "· 默认进回收站，还能捡回来" : "· ⚠ 永久删除，找不回来"))
     + "\n· 带 .svn 的嵌套副本会被跳过（删了会丢整份未提交代码）", "删除");
   if (!ok) return;
   $("svnSummary").textContent = "清理中…";
@@ -1452,6 +1476,14 @@ const SVN_DIRTY_MS = 2500;
 const SVN_DIRTY = { cursor: -1, timer: null, busy: false };
 // 对比面板此刻在看哪个文件 —— AI 改到它就是那个面板要重画
 let SVN_DIFF_PATH = "";
+// 本插件交给 openEditorDiff 的那个 paint 闭包，用来认"编辑区这块对比是不是我开的"。
+// 只能比闭包本身：内核的 ED_DIFF 是各插件共用的，dirsync 也往里面塞，
+// 只判"有没有 ED_DIFF"会把别人的面板一起关掉。
+let SVN_DIFF_PAINT = null;
+// 「进 svn 视图时编辑区摆的那块空白」也是 openEditorDiff 开的，一样得能认出来 ——
+// 否则离开视图时 svnHideDiffPane 只认 SVN_DIFF_PAINT，空白面板会一路挂在编辑区上。
+// 必须是**同一个**函数引用（不是每次新建闭包），才能拿 === 认。
+const SVN_BLANK_PAINT = (box) => { box.innerHTML = ""; };
 
 const SVN_LABEL = {
   modified: "已修改", added: "已添加", deleted: "已删除", missing: "文件丢失",
@@ -1669,11 +1701,16 @@ function svnSamePath(a, b) {
  * 在敲的内容提前写盘，还可能盖掉 AI 刚改的那几行 —— 让下一拍再画。
  */
 function svnRepaintDiff() {
-  if (typeof ED_SHOW_DIFF === "undefined" || !ED_SHOW_DIFF || !ED_DIFF) return;
+  // svnDiffShown 而不是「有没有 ED_DIFF」：用户可能已经把编辑区换成别的插件
+  // 的对比了，那时 ED_DIFF.paint 是人家的，重画一次等于把人家的面板刷成 diff。
+  if (!svnDiffShown()) return;
   const box = $("edDiffView");
   if (!box) return;
   const st = svnEditState(box);
   if (st.busy || (st.dirty && st.dirty.size)) return;
+  // 走到这里说明是「盘上真的变了、要重画」：缓存里那份就是旧的，全丢
+  // （这条路径本来就低频，不必猜是哪个文件变了）。
+  svnDiffDropCache();
   // 真正滚的是左右两栏本体（.diff-scroll 自己 overflow:hidden，见 svnDiffParts）
   const cols = box.querySelectorAll(".diff-pane-l, .diff-pane-r");
   const tops = Array.prototype.map.call(cols, (el) => el.scrollTop);
@@ -1868,6 +1905,8 @@ function svnSnapTail(snap) {
 }
 
 async function refreshSvn(targets, rescan, fresh) {
+  // 手动刷新 / 换工作区：盘上可能整体变过，缓存一律作废
+  if (fresh) svnDiffDropCache();
   if (SVN_AUTO.busy) {
     // 切工作区正好撞上一次还在跑的扫描：记下来，结束后自动补一次。
     // 直接 return 的话新工作区就一直停在"正在重新扫描…"。
@@ -1919,6 +1958,7 @@ async function refreshSvn(targets, rescan, fresh) {
       // 树缓存下来：折叠 / 懒展开只需要重画，不必再扫一遍（55 个副本约 2 秒）
       SVN_TREE = res.tree || [];
       SVN_WC_AGE = (typeof res.wc_age === "number") ? res.wc_age : -1;
+      SVN_REMOTE = !!res.remote;
       SVN_UNV.cache = {};
       renderSvnTree();
       if (snap.stale) scheduleSvnStalePickup(snap);
@@ -1933,6 +1973,8 @@ async function refreshSvn(targets, rescan, fresh) {
   } finally {
     SVN_AUTO.busy = false;
     SVN_AUTO.at = Date.now();
+    // 树稳了才去后台拉 diff：这时候「哪些文件能出 diff」才是准的
+    if (!SVN_ERR) svnPrefetchDiff();
     if (SVN_AUTO.again) { SVN_AUTO.again = false; refreshSvn(); }
   }
 }
@@ -1963,7 +2005,6 @@ function scheduleSvnStalePickup(snap) {
 }
 
 // ---------------------------------------------------------------------------
-
 
 /**
  * 提交面板：勾选要提交的项 + 写提交说明。
@@ -2321,101 +2362,10 @@ async function svnCommitPanel(scopeDir) {
 // ---------------------------------------------------------------------------
 // 差异对比：左右两列（同 VSCode 的 diff 视图）
 // ---------------------------------------------------------------------------
-// 后端 `diff_text` 给的是 unified diff 解析后的结构化数据（每行带 `t`：
-// `+` / `-` / 空格）。并排显示要把「先一段 -、再一段 +」按顺序一行对一行
-// 摊成两列：左边是仓库里的旧行，右边是本地的新行，多出来的一边留空。
-function svnHunkStart(header) {
-  const m = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(String(header || ""));
-  return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : [0, 0];
-}
-
-/**
- * 相邻两段改动之间最多夹几行未改动内容，还并成**同一块**。
- *
- * svn diff 的顺序是「先 - 后 +」，中间只要夹一行 ctx 就会被切成两块：
- * 界面上绿块在上、红块在下，中间隔着几行同样的内容 —— 看着就是两处
- * 互不相干的改动，而它其实是一次「把这行注释换成那个定时器」。
- *
- * 这个值必须和后端 `__init__.py` 的 `BLOCK_MERGE_CTX` 一致：两边按同一个
- * 顺序给块编号，规矩一变，第几块的箭头就对不上第几块，点 ◀ 会还错行。
- */
-const SVN_BLOCK_CTX = 3;
-
-function svnPairHunk(hunk) {
-  const [a, b] = svnHunkStart(hunk.header);
-  let oldNo = a, newNo = b;
-  const rows = [];
-  const lines = hunk.lines || [];
-  const row = (l, ln, r, rn, lt, rt) => {
-    rows.push({ l, ln, r, rn, lt, rt });
-    return rows[rows.length - 1];
-  };
-
-  // 先切成段：上下文段 / 改动段（连续的 - 紧跟连续的 +）。行号在切段时就
-  // 推进完，后面的合并只搬行、不再碰行号，省得两套游标各算各的又错开。
-  const segs = [];
-  for (let i = 0; i < lines.length;) {
-    const t = lines[i].t;
-    if (t === " ") {                       // 上下文行：两边都画同样的内容
-      const items = [];
-      while (i < lines.length && lines[i].t === " ") {
-        items.push({ txt: lines[i].s, old: oldNo++, cur: newNo++ });
-        i++;
-      }
-      segs.push({ ctx: items });
-      continue;
-    }
-    if (t !== "-" && t !== "+") { i++; continue; }
-
-    const del = [], add = [];
-    const oldAt = oldNo, newAt = newNo;    // 这一段从哪一行开始
-    while (i < lines.length && lines[i].t === "-") del.push(lines[i++].s), oldNo++;
-    while (i < lines.length && lines[i].t === "+") add.push(lines[i++].s), newNo++;
-    segs.push({ del: del, add: add, oldAt: oldAt, newAt: newAt });
-  }
-
-  // 再合成块：夹在两段改动之间、且不超过 SVN_BLOCK_CTX 行的那几行 ctx
-  // 留在同一块里 —— 红绿两半因此紧挨着，一眼能看出"这行换成了那几行"。
-  const blocks = [];
-  let cur = null;
-  for (let k = 0; k < segs.length; k++) {
-    const s = segs[k];
-    if (s.ctx) {
-      const between = k > 0 && k + 1 < segs.length &&
-                      !segs[k - 1].ctx && !segs[k + 1].ctx;
-      if (cur && between && s.ctx.length <= SVN_BLOCK_CTX) {
-        for (const c of s.ctx) {
-          const r = row(c.txt, c.old, c.txt, c.cur, "ctx", "ctx");
-          r.blkCtx = true;
-          cur.rows.push(r);                // 并进当前块，箭头要按整块居中
-        }
-        continue;
-      }
-      cur = null;
-      for (const c of s.ctx) row(c.txt, c.old, c.txt, c.cur, "ctx", "ctx");
-      continue;
-    }
-    if (!cur) { cur = { rows: [] }; blocks.push(cur); }
-    const n = Math.max(s.del.length, s.add.length);
-    for (let j = 0; j < n; j++) {
-      const hasDel = j < s.del.length, hasAdd = j < s.add.length;
-      cur.rows.push(row(hasDel ? s.del[j] : null, hasDel ? s.oldAt + j : 0,
-                        hasAdd ? s.add[j] : null, hasAdd ? s.newAt + j : 0,
-                        hasDel ? "del" : "empty", hasAdd ? "add" : "empty"));
-    }
-  }
-
-  // 每块的第一行打上标记：渲染时在这一块的中缝放「◀ 还原这一处」。
-  // `span` 记这块一共几行（含并进来的 ctx），箭头要落在**整块的正中**
-  // 而不是首行居中：删 13 行增 3 行这种大块，贴首行看着就是"偏上去没对齐"；
-  // 而块首行一旦滚出视区，箭头被竖带的 overflow:hidden 裁掉，看着像这一处
-  // 根本没有按钮。
-  for (const blk of blocks) {
-    blk.rows[0].start = true;
-    blk.rows[0].span = blk.rows.length;
-  }
-  return rows;
-}
+// 「一行对一行」的摊平是在**后端**算的（`svn_tools/__init__.py` 的
+// `_pair_hunk`，和 `revert_hunk` 的块编号共用 `_hunk_segs`），前端拿到
+// `hunk.rows` 直接建 DOM。以前这份规则在这里（svnPairHunk），而染色另发
+// 两趟请求、自己也拼一遍整段文本 —— 两处各拼一次，偏移就容易漂。
 
 /**
  * 一格 HTML 转义。为什么不复用内核的 `esc`：插件脚本虽然和内核共享作用域，
@@ -2426,59 +2376,9 @@ function svnHlEsc(s) {
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// 染色上限跟编辑器保持一致（80-editor.js 的 HL_LIMIT / HL_TOKEN_LIMIT）：
-// 同一个文件在编辑器里不染、在对比里染了，反而会让人觉得"两边不一样"。
-// 超限/没插件/请求失败一律返回 null，调用方退纯文本 —— 颜色丢了不影响 diff。
-const SVN_HL_LIMIT = 120000;
-const SVN_HL_TOKEN_LIMIT = 20000;
-const SVN_HL_CACHE_MAX = 8;
-const SVN_HL_CACHE = new Map();
-
-/** 这个文件交给哪个插件染色（内核能力表里没有就返回 null）。 */
-function svnHlTarget(path) {
-  const caps = (typeof EDITOR_CAPS !== "undefined" && EDITOR_CAPS)
-    ? EDITOR_CAPS.highlight : null;
-  if (!caps) return null;
-  const m = /\.([A-Za-z0-9+]+)$/.exec(path || "");
-  if (!m) return null;
-  const hit = caps[m[1].toLowerCase()];
-  return (hit && hit.plugin && hit.func) ? { plugin: hit.plugin, func: hit.func } : null;
-}
-
-/**
- * 拿一侧整段文本的 token 表（失败/不适用返回 null）。
- *
- * 为什么**整段一次请求**：并排对比里一个文件动辄几百行，按行发请求就是几百次
- * HTTP —— 面板会卡死、服务端也会被打爆。token 是相对整段文本的字符偏移，
- * 拿到以后按行切（见 svnLineHtml）。
- *
- * `path` 一定要带上：cfamily 那套靠扩展名区分 c / cpp / java，只给 code
- * 的话 .java 会被当成 C 处理，`import` / `extends` 一个都认不出来。
- */
-async function svnHighlight(path, text) {
-  const h = svnHlTarget(path);
-  if (!h || !text || text.length > SVN_HL_LIMIT) return null;
-  // key 里带长度：同一个文件的左右两段（BASE / 本地）长度通常不同，
-  // 只按 path+func 存会互相顶掉，来回切文件时白跑请求。
-  const key = h.func + "|" + path + "|" + text.length;
-  const hit = SVN_HL_CACHE.get(key);
-  if (hit && hit.text === text) return hit.tokens;
-  try {
-    const r = await api("/api/plugin/" + h.plugin + "/" + h.func,
-                        { code: text, path: path });
-    const tokens = (r.result && r.result.tokens) || null;
-    // token 太多的话拼出来的 DOM 比纯文本更卡（编辑器那边同样的取舍）
-    if (!tokens || !tokens.length || tokens.length > SVN_HL_TOKEN_LIMIT) return null;
-    SVN_HL_CACHE.set(key, { text: text, tokens: tokens });
-    // Map 按插入顺序迭代，超了就丢最早那条（够用，不做 LRU 命中重排）
-    if (SVN_HL_CACHE.size > SVN_HL_CACHE_MAX) {
-      SVN_HL_CACHE.delete(SVN_HL_CACHE.keys().next().value);
-    }
-    return tokens;
-  } catch (e) {
-    return null;
-  }
-}
+// 染色用的 token 现在随 diff 一起由后端返回（`svn_tools` 的 `_hl_side`：
+// 查 `agent_plugins.editor()["highlight"]` 那张表，调染色插件）。
+// 前端只负责按行切 token —— 见 svnLineHtml。
 
 /**
  * 把一行行的 diff 拼成**整段文本**，同时记下每一行在整段里的 `[start, end)`。
@@ -2585,8 +2485,9 @@ function svnDiffCell(no, text, kind, side, html, opt) {
  * 在**编辑区**打开某个文件「仓库 BASE ↔ 本地」的差异（左右两列）。
  *
  * 不是弹窗：编辑区里那块由内核的 `openEditorDiff(...)` 提供（跟 Logcat 同一
- * 套路 —— 占住编辑区、标签条上有一个格子、点别的文件标签就切走）。这里只负责
- * 把内容画进去，`paint(box)` 会在每次切回这个标签时重画一遍。
+ * 套路 —— 占住编辑区）。**标签条上没有格子**（2026-12-10 起）：关掉它只能点
+ * 面板内导航条右侧的「✕ 关闭对比」，点别的文件标签则直接销毁这块面板。
+ * 这里只负责把内容画进去，`paint(box)` 在每次重画时被调一次。
  *
  * 左边 = 仓库里的版本，右边 = 本地文件；红底是被删掉的行，绿底是新加的行。
  * 行号各走各的：左列是旧行号，右列是新行号。
@@ -2600,9 +2501,58 @@ function svnShowDiff(path, name) {
   // 左边那棵树跟着标一下「现在看的是这个文件」——点行、右键、跨文件跳转
   // 三条路都经过这里，所以放在这一个点上，别在三处各写一遍。
   svnMarkCur(path);
-  openEditorDiff("对比 " + (name || baseName(path)), (box) => paintSvnDiff(box, path));
+  // 用户自己点开了：停掉后台预取，别跟这一趟抢后端（每个 diff 要起一个
+  // svn 子进程，预取正在跑时会让这一下明显变慢）。
+  svnPrefetchStop();
+  SVN_DIFF_PAINT = (box) => paintSvnDiff(box, path);
+  openEditorDiff("对比 " + (name || baseName(path)), SVN_DIFF_PAINT);
   // 记下"现在看的是哪个文件"：AI 改到它时脏表轮询会调 svnRepaintDiff 重画
   SVN_DIFF_PATH = String(path || "");
+}
+
+/** 编辑区此刻显示的是不是**本插件**开的那块对比。
+ *  比的是 paint 闭包本身：ED_DIFF 是各插件共用的槽位，dirsync 也往里塞，
+ *  只判「有没有 ED_DIFF」会把别人的面板一起关掉。 */
+function svnDiffShown() {
+  return !!(typeof ED_SHOW_DIFF !== "undefined" && ED_SHOW_DIFF &&
+    typeof ED_DIFF !== "undefined" && ED_DIFF && ED_DIFF.paint === SVN_DIFF_PAINT);
+}
+
+/** 编辑区那块空白是不是本插件摆的（判法同 svnDiffShown：比 paint 引用）。 */
+function svnBlankShown() {
+  return !!(typeof ED_SHOW_DIFF !== "undefined" && ED_SHOW_DIFF &&
+    typeof ED_DIFF !== "undefined" && ED_DIFF && ED_DIFF.paint === SVN_BLANK_PAINT);
+}
+
+/** 收起本插件开的对比（离开 svn 视图 / 切工作区都走这里）。
+ *  和 closeEditorDiff 对称：内核负责把编辑区重画回普通文件或空态。
+ *  面板都没了还留 SVN_DIFF_PATH 的话，脏表轮询会对着不在屏幕上的面板
+ *  白跑一趟 svn diff，所以两个状态一起清。 */
+function svnHideDiffPane() {
+  // **空白面板也要收**：它同样是 openEditorDiff 开的，不收就一路挂在编辑区上，
+  // 切到文件视图后右边还是空的。
+  if ((svnDiffShown() || svnBlankShown()) && typeof closeEditorDiff === "function") closeEditorDiff();
+  SVN_DIFF_PAINT = null;
+  SVN_DIFF_PATH = "";
+}
+
+/** 进 svn 视图时把编辑区摆成一块空白。
+ *
+ *  为什么不能"什么都不做"：切视图内核不重画编辑区（switchView 只跑 onhide/onshow），
+ *  而 onhide 已经把本插件的对比收掉了 —— 右边于是回落到内核的普通文件分支，
+ *  显示上一个打开的文件、或者"点左侧文件…"那两句提示，看着像没切干净。
+ *
+ *  也不给内核加"空白态"：借 openEditorDiff 这条现成的「插件独占编辑区」通道就够，
+ *  空白由 paint 把上次的对比 DOM 清空得到。此时 ED_SHOW_DIFF 为真，内核的 diff-mode
+ *  本来就把顶栏和标签条一起藏了，视觉上就是纯空白。
+ *
+ *  已开着本插件的对比就不动它（切回来不该被弹回空白）。
+ *  SVN_DIFF_PAINT / SVN_DIFF_PATH 一律不碰：这块空白不是"在对比某个文件"，
+ *  svnDiffShown() 因而为假，脏表轮询不会把它当成要重画的面板。 */
+function svnBlankDiffPane() {
+  if (typeof openEditorDiff !== "function") return;
+  if (svnDiffShown() || svnBlankShown()) return;
+  openEditorDiff("", SVN_BLANK_PAINT);
 }
 
 /** 改动块中缝的 ◀：把这一处恢复成仓库里的版本。
@@ -2638,6 +2588,9 @@ function svnRevertArrow(path, panel, hi, bi) {
       return;
     }
     toast(res.summary || "已还原");
+    // 盘上刚被改过：缓存里那份立刻作废。不丢的话下面这次重画会命中旧数据，
+    // 界面上刚还原掉的那一块会原地不动 —— 看着像没生效。
+    svnDiffDropCache(path);
     // 重新拉一遍，序号也跟着更新。只有整个文件都还原干净了才去刷左侧列表 ——
     // 这个工作区下有 55 个副本，一次 status 要扫两秒，每点一个箭头都刷太亏。
     const still = await paintSvnDiff(panel, path);
@@ -2671,6 +2624,183 @@ function svnAllDiffFiles() {
     }
   })(SVN_TREE);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// diff 缓存 + 后台预取
+// ---------------------------------------------------------------------------
+// 浏览对比时的真实动作是「A 看一眼、B 看一眼、再回 A」—— 每次都重走一趟
+// svn 子进程（这一趟里现在还带染色）纯属白烧，切回去还要把整棵树重建一遍。
+//
+// 所以结果按 `path + ignoreEol` 缓存一份；其余文件的由 `svnPrefetchDiff`
+// 在树刷新完之后用延迟的串行请求偷偷拉好 —— 用户点开时命中缓存，面板直接出内容。
+//
+// 失效分两路：明确的写入点（保存落盘 / 还原一处 / 脏表轮询命中 / 手动刷新 /
+// 换 ignoreEol / 切工作区）就地删掉；剩下没被通知到的靠 TTL 兜底。
+// 缓存宁可早失效，也不能把上一版的 diff 当成当前状态摆给人看。
+const SVN_DIFF_CACHE_MAX = 100;        // 条目数：够把整个工作副本的改动文件装下
+const SVN_DIFF_CACHE_BYTES = 8 << 20;  // 总字节闸（8MB）—— 它管「单个文件大」
+const SVN_DIFF_CACHE_TTL = 120000;     // 2 分钟兜底
+const SVN_DIFF_CACHE = new Map();      // key -> { at, data, bytes }
+const SVN_DIFF_USED = { bytes: 0 };    // 已占字节，随上面那张 Map 同步加减
+const SVN_DIFF_INFLIGHT = new Map();   // key -> Promise（预取与点开共用一趟）
+// 预取上限就是缓存上限：文件不多就全部拉进来，「点开就出」靠的就是缓存里已经有。
+const SVN_PREFETCH_MAX = SVN_DIFF_CACHE_MAX;
+
+const SVN_PREFETCH = { timer: null, queue: [], at: 0 };
+
+function svnDiffKey(path) {
+  return (SVN_OPTS.ignoreEol ? "1|" : "0|") + String(path || "");
+}
+
+/**
+ * 一份 diff 大概占多少内存。
+ *
+ * 真正的体积几乎全在两处：左右两侧的整段文本（每字符 UTF-16 两字节，用后端
+ * 给的 `llen / rlen` 算，不自己重拼一遍）和 token 数组（每条是个小对象，按
+ * 24 字节估）。后端还回来之前拿不到这两个字段，就当 0 —— 它只是给 8MB 那道
+ * 闸用的量级，不需要精确到字节。
+ */
+function svnDiffBytes(res) {
+  let n = 0;
+  for (const f of res.files || []) {
+    n += ((f.llen || 0) + (f.rlen || 0)) * 2;
+    n += ((f.ltokens ? f.ltokens.length : 0) +
+          (f.rtokens ? f.rtokens.length : 0)) * 24;
+  }
+  return n;
+}
+
+/** 缓存里那份（过期的当场丢掉，当没有）。 */
+function svnDiffCached(path) {
+  const key = svnDiffKey(path);
+  const hit = SVN_DIFF_CACHE.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > SVN_DIFF_CACHE_TTL) {
+    SVN_DIFF_USED.bytes -= hit.bytes || 0;
+    SVN_DIFF_CACHE.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+/** 丢掉缓存：给 path 只丢那一个，不给就全丢（连带停掉预取队列）。 */
+function svnDiffDropCache(path) {
+  if (path) {
+    const key = svnDiffKey(path);
+    const hit = SVN_DIFF_CACHE.get(key);
+    if (hit) {
+      SVN_DIFF_USED.bytes -= hit.bytes || 0;
+      SVN_DIFF_CACHE.delete(key);
+    }
+    return;
+  }
+  SVN_DIFF_CACHE.clear();
+  SVN_DIFF_USED.bytes = 0;
+  svnPrefetchStop();
+}
+
+/**
+ * 取一个文件的 diff（优先缓存）。同一文件的并发请求共用一趟 ——
+ * 预取和用户点开撞在一起时不该发两次。
+ */
+function svnFetchDiff(path) {
+  const hit = svnDiffCached(path);
+  if (hit) return Promise.resolve(hit);
+  const key = svnDiffKey(path);
+  const fly = SVN_DIFF_INFLIGHT.get(key);
+  if (fly) return fly;
+  const p = api("/api/plugin/svn_tools/diff_text",
+                { path: path, ignore_eol: !!SVN_OPTS.ignoreEol })
+    .then((r) => {
+      const res = r.result || {};
+      // 失败不缓存：多半是 svn 忙 / 锁冲突，下次该重试而不是记住这个失败
+      if (res.ok) {
+        const bytes = svnDiffBytes(res);
+        // 单份就超过总预算的，压根不缓存：插进去只会把一屋子小文件先挤掉，
+        // 而它自己下次打开照样要重拉 —— 白白牺牲了别的文件。
+        if (bytes > SVN_DIFF_CACHE_BYTES) return res;
+        SVN_DIFF_CACHE.set(key, { at: Date.now(), data: res, bytes: bytes });
+        SVN_DIFF_USED.bytes += bytes;
+        // Map 按插入顺序迭代，超上限丢最早那条（够用，不做 LRU 重排）。
+        // 两道闸都得看：条目数管「改动文件多」，字节数管「单个文件特别大」——
+        // 只看条目数时，十几个几万行的文件能把内存吃穿。
+        while (SVN_DIFF_CACHE.size > SVN_DIFF_CACHE_MAX ||
+               SVN_DIFF_USED.bytes > SVN_DIFF_CACHE_BYTES) {
+          const old = SVN_DIFF_CACHE.keys().next().value;
+          const it = SVN_DIFF_CACHE.get(old);
+          SVN_DIFF_USED.bytes -= it ? (it.bytes || 0) : 0;
+          SVN_DIFF_CACHE.delete(old);
+        }
+        if (SVN_DIFF_USED.bytes < 0) SVN_DIFF_USED.bytes = 0;
+      }
+      return res;
+    })
+    .then((res) => { SVN_DIFF_INFLIGHT.delete(key); return res; },
+          (e) => { SVN_DIFF_INFLIGHT.delete(key); throw e; });
+  SVN_DIFF_INFLIGHT.set(key, p);
+  return p;
+}
+
+function svnPrefetchStop() {
+  SVN_PREFETCH.queue.length = 0;
+  if (SVN_PREFETCH.timer) {
+    clearTimeout(SVN_PREFETCH.timer);
+    SVN_PREFETCH.timer = null;
+  }
+}
+
+/**
+ * 后台把还没缓存的 diff 一个个拉好。
+ *
+ * 为什么延迟 + 串行：后端每个 diff 都要起一个 svn 子进程，一口气全并起来
+ * 会把用户正在看的那个挤到后面（他反而觉得更慢了）。所以等树刷完 600ms、
+ * 再一个一个来，中间留 250ms 空隙 —— 用户一在面板里点开别的文件就让路。
+ *
+ * 拉多少：文件不多时**全部**拉（上限就是缓存上限），这样点开任何一个都命中；
+ * 内存装不下就停 —— 装不下的继续拉只会把刚拉好的挤掉，白起一轮子进程。
+ */
+function svnPrefetchDiff() {
+  svnPrefetchStop();
+  // 一分钟内不重复预取：refreshSvn 每 30 秒自己转一次，缓存里的东西刚才
+  // 才拉过；没有这道闸，30 秒一轮就会变成对同一个文件反复起 svn 子进程。
+  const now = Date.now();
+  if (now - SVN_PREFETCH.at < 60000) return;
+  // 内存闸：已经装满了就干脆不排 —— 拉进来的会立刻把前面的挤掉，
+  // 白起一轮 svn 子进程，用户点开时还是冷的。放在改 at 之前，装满了
+  // 不消耗这一分钟的额度：后面缓存被腾空时还能再预取。
+  if (SVN_DIFF_USED.bytes >= SVN_DIFF_CACHE_BYTES) return;
+  SVN_PREFETCH.at = now;
+  const queue = [];
+  for (const n of svnAllDiffFiles()) {
+    if (queue.length >= SVN_PREFETCH_MAX) break;
+    if (!n.fsPath) continue;
+    // 当前开着的那份已经在缓存里了，跳过
+    if (SVN_DIFF_PATH && svnSamePath(n.fsPath, SVN_DIFF_PATH)) continue;
+    if (svnDiffCached(n.fsPath)) continue;
+    queue.push(n.fsPath);
+  }
+  if (!queue.length) return;
+  SVN_PREFETCH.queue = queue;
+  SVN_PREFETCH.timer = setTimeout(svnPrefetchStep, 600);
+}
+
+function svnPrefetchStep() {
+  SVN_PREFETCH.timer = null;
+  // 每拉一个都复核内存：预取过程中用户自己点开几份、或者碰上大文件，
+  // 字节数会涨上来。满了就把剩下的队列丢掉，别把刚拉好的挤出去。
+  if (SVN_DIFF_USED.bytes >= SVN_DIFF_CACHE_BYTES) {
+    SVN_PREFETCH.queue.length = 0;
+    return;
+  }
+  const path = SVN_PREFETCH.queue.shift();
+  if (!path) return;
+  // 静默失败：用户点开时 svnFetchDiff 还会再试一次
+  svnFetchDiff(path).catch(() => null).then(() => {
+    if (SVN_PREFETCH.queue.length) {
+      SVN_PREFETCH.timer = setTimeout(svnPrefetchStep, 250);
+    }
+  });
 }
 
 /**
@@ -2797,6 +2927,18 @@ function svnDiffNav(anchors, bar, ctx) {
   }
   bar.appendChild(cnt);
   bar.appendChild(mkEolBtn());
+  // 关闭对比：标签栏里已经没有「对比 xxx」那一格了，关掉它只能在这里点。
+  // 放在导航条最右；closeEditorDiff 是内核的全局函数（80-editor.js）。
+  {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "✕ 关闭对比";
+    b.title = "关掉这块对比面板，回到文件";
+    b.addEventListener("click", () => {
+      if (typeof closeEditorDiff === "function") closeEditorDiff();
+    });
+    bar.appendChild(b);
+  }
   // 跨文件跳过来：落在这个文件的首处（向下）或末处（向上）
   if (pend && anchors.length) focus(pend > 0 ? 0 : anchors.length - 1);
   return bar;
@@ -3117,9 +3259,12 @@ async function svnEditFlush(panel, repaint) {
       // 存盘成功就不用管箭头了：下面重画会重新拉一份 diff，重画时
       // `panel._svnEditedBlk` 被清空（见 paintSvnDiff 清两列那段），
       // 那颗 ◀ 反映的是磁盘上的新事实。
-      // 对比本身要重画（红绿块变了）。**不 await**：重画要拉 diff + 染色两趟，
+      // 对比本身要重画（红绿块变了）。**不 await**：重画要重新拉一趟 diff，
       // 等它回来再让用户敲下一个字会明显卡。重画会保留滚动位置（见
       // paintSvnDiff 里 `panel._svnPath !== path` 那段）。
+      // 盘上刚变了：缓存里那份就是旧内容，丢掉再重画（否则重画会命中旧 diff，
+      // 用户改的那一行颜色不跟着变）。
+      svnDiffDropCache(path);
       if (repaint !== false) svnEditRepaint(panel, path);
     }
   } catch (e) {
@@ -3370,8 +3515,8 @@ async function paintSvnDiff(panel, path) {
     head.textContent = t;
     navOnly();
   };
-  /** 改完 SVN_OPTS.ignoreEol 就整块重画：后端得按新参数重新拉一次 diff。 */
-  const repaint = () => { paintSvnDiff(panel, path); };
+  /** 改完 SVN_OPTS.ignoreEol 就整块重画：缓存里的是按旧参数拉的，全丢。 */
+  const repaint = () => { svnDiffDropCache(); paintSvnDiff(panel, path); };
   /**
    * 出不了改动块（二进制 / 没差异 / 读取失败）时，导航条只留「忽略 LF/CRLF」开关。
    * **不能**像以前那样整条清空再 hide：纯行尾差异被忽略掉之后走的正是这里，
@@ -3415,9 +3560,9 @@ async function paintSvnDiff(panel, path) {
   };
 
   try {
-    const r = await api("/api/plugin/svn_tools/diff_text",
-      { path, ignore_eol: !!SVN_OPTS.ignoreEol });
-    const res = r.result || {};
+    // 命中缓存就直接渲染（预取已经把它拉好了）：切回上一个文件不再走
+    // svn 子进程，也不再重算一遍染色。
+    const res = await svnFetchDiff(path);
     if (!res.ok) {
       if (relay()) return false;
       showMsg(res.content || "读取失败");
@@ -3522,10 +3667,10 @@ async function paintSvnDiff(panel, path) {
      * 所以行号、染色字符区间、块序号（后端按第几块还原）全都没变过。
      * 这也是折叠必须发生在输出阶段、不能缩短 `allRows` 的原因。
      *
-     * `tkBox.v` 是染色结果的「稍后填」盒子：展开可能发生在染色回来之前
-     * （那时铺纯文本并登记进 `fill`）或之后（直接铺带色的行）。
+     * `tk` 是本文件两侧的 token 表，建行时就已经在手上了：展开时直接铺带色
+     * 的行，不存在「先纯文本、等染色回来再补」那一步。
      */
-    const pushFoldBar = (fd, rows, gBase, ljoin, rjoin, fill, tkBox) => {
+    const pushFoldBar = (fd, rows, gBase, ljoin, rjoin, tk) => {
       const mk = () => {
         const el = document.createElement("div");
         el.className = "diff-fold";
@@ -3540,7 +3685,6 @@ async function paintSvnDiff(panel, path) {
         // 插入点取折叠条自己的下一个兄弟：每行都插在同一个参照物之前，
         // 顺序天然从旧到新，不用自己算偏移。
         const refL = lrow.nextSibling, refR = rrow.nextSibling;
-        const tk = tkBox.v;
         for (let k = fd.from; k < fd.to; k++) {
           const row = rows[k];
           const ls = ljoin.spans[gBase + k], rs = rjoin.spans[gBase + k];
@@ -3553,10 +3697,6 @@ async function paintSvnDiff(panel, path) {
           const [lr2, rr2] = mkRow(left, right);
           lc.insertBefore(lr2, refL);
           rc.insertBefore(rr2, refR);
-          // 染色还在路上：把这批也登记进去，回来时一起补色
-          if (!tk && !fill.done) {
-            fill.rows.push({ ls: ls, rs: rs, ltx: left.lastChild, rtx: right.lastChild });
-          }
         }
         lrow.parentNode.removeChild(lrow);
         rrow.parentNode.removeChild(rrow);
@@ -3586,27 +3726,32 @@ async function paintSvnDiff(panel, path) {
         continue;
       }
 
-      // 先把整个文件的 hunk 摊成两列行数组，再把左右两侧**各自拼成整段**
-      // 去染一次色。必须跨 hunk 一起拼：token 是相对整段文本的字符偏移，
-      // 一个 hunk 发一次请求既慢又会让偏移算错（每段都从 0 重新开始）。
-      const hunks = f.hunks.map((h, i) => ({ h: h, hi: i, rows: svnPairHunk(h) }));
+      // 行配对整段搬到了后端：`diff_text` 直接返回 `h.rows`，染色也在同一趟
+      // 算完（见 svn_tools 的 `_pair_hunk` / `_hl_side`）。以前前端自己配
+      // （svnPairHunk）、再发两趟染色请求、回来逐行刷 innerHTML —— 那次
+      // 全量二次重排就是「点开先黑后彩」的来源。
+      const hunks = f.hunks.map((h, i) => ({ h: h, hi: i, rows: h.rows || [] }));
       const allRows = [];
       for (const it of hunks) {
         for (const r of it.rows) allRows.push(r);
       }
+      // 每行在整段里的字符区间还得自己切：后端给的是整段 token，界面按行画。
+      // 拼法必须与后端逐字节同构（一行一个元素、\n 相连、对边没有行也占位），
+      // 所以长度能当校验用 —— 不等说明两边拼法漂了，那时宁可整侧不染色，
+      // 也不能让颜色串到别的行上。
       const ljoin = svnJoinSide(allRows, "l");
       const rjoin = svnJoinSide(allRows, "r");
-
-      // 每行要往哪一格补什么颜色 —— 染色回来逐条应用，不用再翻 DOM 找
-      const fill = { rows: [], done: false };
-      // 染色结果（左右两份 token）。先把盒子建好：折叠条展开时要读它，
-      // 而那时染色可能还没回来（读到 undefined → 铺纯文本，随后一起补色）。
-      const tkBox = { v: null };
-      // 先铺纯文本：染色是两趟网络请求（整文件拼段送出去），以前先 await 再
-      // 建 DOM，900 行的文件点开就是一片空白。现在立刻出现内容，颜色稍后补。
+      const ltOk = ljoin.text.length === f.llen;
+      const rtOk = rjoin.text.length === f.rlen;
+      const tk = [ltOk ? f.ltokens : null, rtOk ? f.rtokens : null];
+      if (!ltOk || !rtOk) {
+        // 只在真的漂了才响：这是「配对或拼法被改动」的唯一线上信号
+        console.warn("[svn] 前后端 diff 文本长度不一致，已放弃染色", f.file,
+                     ljoin.text.length, f.llen, rjoin.text.length, f.rlen);
+      }
       let gi = 0;                    // 整段里的行序，和 allRows 严格对齐
 
-      /** 铺一行 + 登记它的染色区间（tk 为 null 就是纯文本）。 */
+      /** 铺一行；`tk` 是后端算好的 [左, 右] token 表（null 就铺纯文本）。 */
       const emitRow = (row, ls, rs, tk, blk) => {
         const left = svnDiffCell(row.ln, row.l, row.lt, "",
           tk && tk[0] ? svnLineHtml(ljoin.text, ls[0], ls[1], tk[0]) : null);
@@ -3619,9 +3764,6 @@ async function paintSvnDiff(panel, path) {
         // 块里夹在两段改动之间的那几行：染一层极淡的底，把红块和绿块连成
         // 一片。不上色的话中间隔着几行同样的内容，看着像两处互不相干的改动。
         if (row.blkCtx) { left.classList.add("diff-blkctx"); right.classList.add("diff-blkctx"); }
-        if (!tk && !fill.done) {
-          fill.rows.push({ ls: ls, rs: rs, ltx: left.lastChild, rtx: right.lastChild });
-        }
         const [lr] = pushRow(left, right);
         return { left: left, right: right, lrow: lr };
       };
@@ -3650,14 +3792,14 @@ async function paintSvnDiff(panel, path) {
           const to = fold ? n - CTX_KEEP : n;
           for (let k = 0; k < from; k++) {
             const idx = ctx[k];
-            emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null, -1);
+            emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], tk, -1);
           }
           if (fold) {
             pushFoldBar({ from: ctx[CTX_KEEP], to: ctx[n - CTX_KEEP], n: n - CTX_KEEP * 2 },
-              it.rows, gBase, ljoin, rjoin, fill, tkBox);
+              it.rows, gBase, ljoin, rjoin, tk);
             for (let k = to; k < n; k++) {
               const idx = ctx[k];
-              emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], null, -1);
+              emitRow(it.rows[idx], ljoin.spans[gBase + idx], rjoin.spans[gBase + idx], tk, -1);
             }
           }
           ctx.length = 0;
@@ -3679,7 +3821,7 @@ async function paintSvnDiff(panel, path) {
           // 上下文段中断了（碰到改动行）：先把这段该折的折掉
           flushCtx();
           // 块号一起传：右栏手改过某一行后，要把**这一块**的 ◀ 置灰
-          const m = emitRow(row, ls, rs, null, myBlock);
+          const m = emitRow(row, ls, rs, tk, myBlock);
           // 被截断的那个 hunk 不给箭头：后端按完整 diff 算块序号，
           // 截断后界面上看到的块可能只是它的一半，点下去会改错行。
           // 箭头先攥在手里，整篇画完再统一算 top（见循环之后那段）。
@@ -3708,22 +3850,10 @@ async function paintSvnDiff(panel, path) {
         flushCtx();
       }
 
-      // 文本已经铺完，再等染色。左右并行；任一失败（或没有对应语言的染色
-      // 插件）就是 null，那些格子保持纯文本 —— 颜色丢了不影响对比本身。
-      const pair = await Promise.all([
-        svnHighlight(path, ljoin.text),
-        svnHighlight(path, rjoin.text),
-      ]);
-      if (panel._svnGen !== gen) return true;    // 已经切走，这批结果作废
-      const ltk = pair[0], rtk = pair[1];
-      tkBox.v = [ltk, rtk];
-      fill.done = true;
-      if (ltk || rtk) {
-        for (const g of fill.rows) {
-          if (ltk && g.ltx) g.ltx.innerHTML = svnLineHtml(ljoin.text, g.ls[0], g.ls[1], ltk);
-          if (rtk && g.rtx) g.rtx.innerHTML = svnLineHtml(rjoin.text, g.rs[0], g.rs[1], rtk);
-        }
-      }
+      // 颜色是和 diff 数据一起回来的：每行建 DOM 的那一刻就已经带色，
+      // 没有「先纯文本、回来再刷一遍」的第二次全量重排 —— 那正是以前点开
+      // 对比时「先黑白后变彩色」的一跳。切走的作废照旧由 gen 兜（见下面
+      // ResizeObserver 的世代检查）。
     }
     // 中缝 ◀ 的落点：竖带不参与滚动，所以 top 必须按左栏行的**实测**位置算。
     // 不能用「行号 × 19px + 头行数」推算：文件头 / hunk 头和代码行虽然都是
@@ -3900,7 +4030,16 @@ viewRegister({
   setters: () => initSvnView(),
   // 每次打开都刷（不看「自动」开关）—— 以前这里走 maybeRefreshSvn()，
   // 它带 SVN_MIN_GAP 节流、且开关关着就直接返回，表现就是"点进来还是旧内容"。
-  onshow: () => refreshSvnOnShow(),
+  onshow: () => {
+    // 先把右边摆成空白（"这一格现在归 SVN"），再刷左栏列表。
+    // 点左栏文件会走 svnShowDiff 覆盖成真对比，这里不用额外处理。
+    svnBlankDiffPane();
+    refreshSvnOnShow();
+  },
+  // 左栏切走就把对比一起收掉：那块面板画的是左栏列表里那个文件，
+  // 左栏已经不是 SVN 了、右边还挂着一份 diff，看着像"没切走"。
+  // 只收本插件开的（svnDiffShown 比的是 paint 闭包），dirsync 的对比不归这里管。
+  onhide: () => svnHideDiffPane(),
 });
 
 // ---------------------------------------------------------------------------

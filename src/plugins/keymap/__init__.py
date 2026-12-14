@@ -12,7 +12,7 @@
     这个插件只负责"默认的那几个动作 + 配置界面 + 存盘"。
 
 **键位怎么存**
-    `<工作区>/.ai/keymap.json`，形如 `{"editor.save": "Ctrl+S", ...}`。
+    `<工作区数据目录>/keymap.json`，形如 `{"editor.save": "Ctrl+S", ...}`。
     按工作区存（不是全局）—— 理由和 save.json 一样：不同项目可以有不同
     习惯，而且跟着工作区走，换电脑拷目录就带走了。
     没有这个文件 = 用默认键位（DEFAULTS），所以"恢复默认"就是删掉文件。
@@ -66,10 +66,10 @@ CONFIG_NAME = "keymap.json"
 
 
 def _cfg_path(payload: dict) -> str:
-    """键位配置的路径：`<工作区>/.ai/keymap.json`。
+    """键位配置的路径：`<工作区数据目录>/keymap.json`。
 
     `ai_dir` 由 web_agent 的插件调用通道塞进来（见 `_handle_plugin_call`），
-    是当前**请求所属工作区**的 .ai 目录 —— 不是页面上高亮的那个。
+    是当前**请求所属工作区**的数据目录 —— 不是页面上高亮的那个。
     两个工作区并行时，从 B 的界面改键位必须落到 B。
     """
     ai_dir = str(payload.get("ai_dir") or "").strip()

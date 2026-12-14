@@ -30,43 +30,12 @@ import mcp_client
 NAME = "figma_tools"
 DESCRIPTION = "Figma 画布 / 设计稿操作（经 MCP server 转发，单参数 args）"
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "figma",
-#         "description": (
-#             "操作 Figma：读设计稿结构树、往画布写 / 改节点、导出图片。"
-#             "单个 `args` 参数写「子命令 + 参数」：`list` 看 server 有哪些工具、"
-#             "`show <工具名>` 看参数形状、`<工具名> key=value …` 调一次；"
-#             "配了多个 server 用 `<server>.<工具名> …`。"
-#             "工具名写错会回真实清单。速查见 md/figma速查.md。"
-#             "碰 Figma 界面按优先级选一条路，别每级都调：proxy > `device ui` > "
-#             "`device tap ref=N` > `image`；都别按坐标点击（会抢鼠标）。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "args": {
-#                     "type": "string",
-#                     "description": (
-#                         "**必传**。要执行的子命令，如 `list`、"
-#                         "`get_figma_data fileKey=abc nodeId=1:2`、"
-#                         "`create_frame {json}`。"
-#                     ),
-#                 },
-#             },
-#             "required": ["args"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "figma",
         "description": (
-            "Operate Figma: read the design tree, write / change nodes on the canvas, export images. The single `args` param carries \"subcommand + params\" — its shape lives in that parameter. When touching the Figma UI pick one route by priority instead of trying every level: proxy > `device ui` > `device tap ref=N` > `image`; never click by coordinates (it grabs the mouse)."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -74,8 +43,7 @@ SCHEMA = {
                 "args": {
                     "type": "string",
                     "description": (
-                        "The subcommand to run, e.g. `list`, "
-                        "`get_figma_data fileKey=abc nodeId=1:2`, `create_frame {json}`."
+                        ""
                     ),
                 },
             },

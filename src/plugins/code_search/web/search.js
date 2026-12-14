@@ -36,7 +36,7 @@ function initSearchView() {
   // 切模式顺带重搜一次：模式改了结果就该跟着变，省得再点一下「查」。
   // 关键词为空时 doSearch 自己会退化成空态提示，不会真发请求。
   $("findMode").addEventListener("change", () => { paintFindOpts(); doSearch(); });
-  // 三个开关：.* 正则 / cC 忽略大小写 / word 整词。
+  // 三个开关：A-Z 正则 / cC 忽略大小写 / word 整词。
   // 点了就重搜一次（和 VS Code 的开关一样，不用再按「查」）。
   for (const id of ["findRe", "findCi", "findWord"]) {
     const b = $(id);
@@ -67,6 +67,18 @@ function initSearchView() {
 
   WS_HANDLERS.search = ensureSearchWorkspace;
   SEARCH_WS = S.workspace || "";
+  // 先用内置那份种一版：后端还没回、或者永远回不来时，面板也得能直接搜。
+  // 等 loadChips 拿到工作区设置，再用设置里的默认项换一次（seedFindDefaults
+  // 自己判断框是不是用户填过的，重复进视图不会把值抢走）。
+  seedFindDefaults();
+  // 手打 / 手删 token 时 chips 跟着亮灭；不顺手重搜 —— 输入框本来就是回车才搜
+  for (const id of ["findInclude", "findExclude"]) {
+    const i = $(id);
+    if (i) i.addEventListener("input", paintFindChips);
+  }
+  buildFindChips();
+  loadChips();
+  paintFindChips();
   paintFindOpts();
   paintFindScope();
 }
@@ -86,6 +98,229 @@ function paintFindOpts() {
     inp.placeholder = mode === "text"
       ? "要搜索的文本，如 APK_INSTALL"
       : (mode === "folders" ? "符号名（结果按文件夹分组）" : "符号名，如 parse_status");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 常用「包含 / 排除」条件：一行 chips，点一下 = 把这个 token 加进 / 移出输入框
+// ---------------------------------------------------------------------------
+// 包含行是「只搜这些」的窄集合，排除行是「别搜这些」的目录 —— 两边没有共用项，
+// 各给一张表。目录 chip（device / vendor / frameworks / packages）和排除行的
+// 后缀表都删掉了：界面上只留用户要的那几个，多一个都是噪音。
+// 直接写 token 本身即可：后端按逗号解析，裸目录名 = 整棵子树、*.kt = 后缀。
+// 包含行最前面是「全部文件」总开关 `*.*`。它不写字面 glob —— 字面 `*.*` 在
+// rg 眼里只是"名字里含个点"，Makefile / NOTICE 这种没有扩展名的文件会被丢掉
+// （实测：`--glob *.*` 的结果里没有 Makefile）。真正的语义在
+// findIncludeParam()：框里有它 = include 不传给后端。
+const FIND_ALL_TOKEN = "*.*";
+const FIND_INC_CHIPS = [FIND_ALL_TOKEN, "*.kt", "*.java", "*.xml",
+  "*.c", "*.h", "*.cpp"];
+// `.*` 排掉零散的隐藏文件：后端 rg 带 --hidden（不然 .repo 里的东西搜不到），
+// 不给这条收窄的话，每个隐藏目录下的杂项文件都会进来。
+const FIND_EXC_CHIPS = ["out", "build", ".*"];
+
+// 首次进搜索视图时填进两个框的默认值。它们**不是**上面两张表的全集：`*.*` 在
+// 表里但不该当默认（全部文件搜索慢在磁盘 I/O 上，日常搜的九成是源码）。
+// 真正拿哪几个 token 当默认由 .ai/search_chips.json 的 default_* 决定 ——
+// 设置页里每个 token 旁边那颗 ★ 就是它；这两个常量只在后端读不到时兜底。
+const FIND_DEFAULT_INC = ["*.kt", "*.java", "*.xml", "*.c", "*.h", "*.cpp"];
+const FIND_DEFAULT_EXC = ["out", "build", ".*"];
+// 上次种进两个框的那串：用来判断框里现在是"默认值"还是"用户手填的"，只覆盖前者。
+// 记值而不是记一个"种过没有"的布尔 —— 设置里改完默认项，下次进面板得能跟着变。
+let FIND_SEED_APPLIED = { inc: "", exc: "" };
+
+// ---------------------------------------------------------------------------
+// chips 表可配置（入口：⚙ → 🧩 插件设置 → 搜索插件设置）
+// ---------------------------------------------------------------------------
+// 上面两个常量只是**默认值**。实际用哪张表由后端 .ai/search_chips.json 决定，
+// 跟着工作区走（AOSP 巨仓要排除的目录和普通工程不一样，全局一份没法用）。
+// 后端读不到就退回这两个常量 —— 搜索面板不能因为配置读不出来就打不开。
+const FIND_CHIPS = {
+  inc: FIND_INC_CHIPS.slice(), exc: FIND_EXC_CHIPS.slice(),
+  // 「默认勾选」（设置页里 ★ 亮着的那些）：首次进面板填进框的 token 子集
+  defInc: FIND_DEFAULT_INC.slice(), defExc: FIND_DEFAULT_EXC.slice(),
+};
+let FIND_CHIPS_LOADED = false;
+
+/**
+ * 后端返回的 token 数组 → 干净的字符串数组。
+ *
+ * 空数组是**合法结果**（用户把这一行删空了 / 把默认勾选全关了），不能拿兜底
+ * 表顶上：那样设置里清空、面板上又冒出来，两边永远对不上。只有形状不对
+ * （后端没起、老版本没这个字段）才回兜底。
+ */
+function chipsFrom(resp, fallback) {
+  if (!Array.isArray(resp)) return fallback.slice();
+  return resp.map((s) => String(s || "").trim()).filter((s) => s);
+}
+
+/**
+ * 把「默认勾选」种进两个框。
+ *
+ * 只有两种情况会写：框是空的，或者框里还是上次种下去的那串（= 用户没动过）。
+ * 手填过的框一律不碰 —— 每次进视图就把人家改的条件冲掉，比不联动更烦。
+ *
+ * 调用点三个：initSearchView（先用内置兜底表种一版，此时后端还没回）、
+ * loadChips（拿到工作区的表后换成设置里那份）、refreshChips（设置页刚改完）。
+ */
+function seedFindDefaults() {
+  const pairs = [["findInclude", FIND_CHIPS.defInc, "inc"],
+    ["findExclude", FIND_CHIPS.defExc, "exc"]];
+  for (const [id, toks, key] of pairs) {
+    const el = $(id);
+    if (!el) continue;
+    const cur = String(el.value || "").trim();
+    if (cur && cur !== FIND_SEED_APPLIED[key]) continue;
+    const want = (toks || []).join(",");
+    el.value = want;
+    FIND_SEED_APPLIED[key] = want;
+  }
+}
+
+/**
+ * 从后端拉 chips 表并重建两行按钮。首次进搜索视图时拉一次 ——
+ * 用户在「插件设置」里改完会自己调 refreshChips()，不用轮询、也不用每次
+ * 切视图都发请求。
+ *
+ * 失败不 toast：后端没起来时用兜底表照样能搜，弹个错只会更吵。
+ */
+async function loadChips() {
+  if (FIND_CHIPS_LOADED) return;
+  FIND_CHIPS_LOADED = true;
+  try {
+    const r = await api("/api/plugin/code_search/chips_get", {});
+    const got = (r && r.result) || r;
+    if (!got || typeof got !== "object") return;
+    FIND_CHIPS.inc = chipsFrom(got.include, FIND_INC_CHIPS);
+    FIND_CHIPS.exc = chipsFrom(got.exclude, FIND_EXC_CHIPS);
+    FIND_CHIPS.defInc = chipsFrom(got.default_include, FIND_DEFAULT_INC);
+    FIND_CHIPS.defExc = chipsFrom(got.default_exclude, FIND_DEFAULT_EXC);
+    buildFindChips(true);
+    seedFindDefaults();        // 刚才用常量种的那版，换成工作区设置里的
+    paintFindChips();
+  } catch (e) { /* 用兜底表继续 */ }
+}
+
+/** 「插件设置」改过表之后调：原地重建按钮 + 回刷开关态 + 重搜一次。 */
+function refreshChips() {
+  buildFindChips(true);
+  seedFindDefaults();          // 设置里刚改的默认项，切回面板就该是新的
+  paintFindChips();
+  // 设置弹窗可以在搜索面板从没打开过时改表 —— doSearch 里没有元素守卫，
+  // 所以这里先确认面板在，免得改配置改出一堆控制台报错。
+  if ($("findInput") && $("findGo")) doSearch();
+}
+
+// 这两个 token 不是后缀，光看字面会猜错语义，title 单独写。
+const FIND_CHIP_TIPS = {
+  [FIND_ALL_TOKEN]: "全部文件：不按后缀过滤（Makefile、NOTICE 这类也能搜到）",
+  ".*": "排除以点开头的隐藏文件 / 目录",
+};
+
+/** token 比较用：去空格、忽略大小写（Windows 路径本来就不区分大小写）。 */
+function findTokNorm(s) { return String(s || "").trim().toLowerCase(); }
+
+/** 输入框当前的 token 列表（保持用户原有顺序，空项丢掉）。 */
+function findTokList(input) {
+  return String((input || {}).value || "").split(",")
+    .map((s) => s.trim()).filter((s) => s);
+}
+
+/**
+ * 点一下开关：有就原位删掉，没有就末尾追加。
+ *
+ * 不去重建整串：那样会打乱用户手填 token 的顺序，也容易把带 * 和 / 的 glob
+ * 写法碰坏。只做增删，逗号由 join 自然收拾干净。
+ */
+function findTokToggle(input, token) {
+  if (!input) return;
+  const want = findTokNorm(token);
+  if (!want) return;
+  const list = findTokList(input);
+  const at = list.findIndex((t) => findTokNorm(t) === want);
+  if (at >= 0) list.splice(at, 1);
+  else list.push(String(token).trim());
+  input.value = list.join(",");
+}
+
+/**
+ * 拼给后端的 include。
+ *
+ * `*.*`（FIND_ALL_TOKEN）是「全部文件」总开关，走**覆盖语义**：框里只要有它，
+ * include 就整个不传 → 后端不过滤后缀，无扩展名的文件也在候选里。
+ *
+ * 为什么不把 `*.*` 原样传下去：rg 的 `--glob *.*` 匹配的是"名字里含个点"，
+ * Makefile、NOTICE 这类没有一点的文件直接丢掉 —— 看着像"全部"，实际比不传更窄
+ * （实测：不传 include 有 Makefile，传了 `*.*` 就没了）。
+ * 判断只看框里有没有这个 token，不看它是点进去的还是手打的 —— 手打 `*.*` 也
+ * 同样走覆盖语义。把框清成只剩它那一步在点击分支里（buildFindChips），不放在
+ * 这里：这个函数只负责"读"，改框是点击的副作用。
+ */
+function findIncludeParam() {
+  const inp = $("findInclude");
+  if (!inp) return "";
+  const toks = findTokList(inp);
+  if (toks.some((t) => findTokNorm(t) === FIND_ALL_TOKEN)) return "";
+  return toks.join(",");
+}
+
+/** 按输入框当前内容回刷 chips 的 .on —— 用户手删 token 时开关要跟着灭。 */
+function paintFindChips() {
+  const pairs = [["findIncChips", "findInclude"], ["findExcChips", "findExclude"]];
+  for (const [boxId, inpId] of pairs) {
+    const box = $(boxId), input = $(inpId);
+    if (!box || !input) continue;
+    const on = findTokList(input).map(findTokNorm);
+    for (const b of box.querySelectorAll("[data-token]")) {
+      b.classList.toggle("on", on.indexOf(findTokNorm(b.dataset.token)) >= 0);
+    }
+  }
+}
+
+/** 生成两行 chips。默认只建一次；`force` 重建（「插件设置」改过表之后调）。 */
+function buildFindChips(force) {
+  // 顺序就是数组顺序：包含行 `*.*` 打头（总开关的位置），排除行 out/build 打头
+  // （默认勾的放最前，一眼能看见）。
+  //
+  // 表本身取 FIND_CHIPS 这份运行期副本，不是常量 —— 后端 .ai/search_chips.json
+  // 有内容时它会被 loadChips() 换掉，见下面「chips 表可配置」那段。
+  const groups = [
+    ["findIncChips", "findInclude", "包含", FIND_CHIPS.inc],
+    ["findExcChips", "findExclude", "排除", FIND_CHIPS.exc],
+  ];
+  for (const [boxId, inpId, label, tokens] of groups) {
+    const box = $(boxId);
+    if (!box) continue;
+    if (box.dataset.built && !force) continue;
+    // 重建时连标签一起清掉再重画：只删按钮的话，每重建一次就多一个「包含」。
+    box.innerHTML = "";
+    box.dataset.built = "1";
+    const lab = document.createElement("span");
+    lab.className = "chiplab";
+    lab.textContent = label;
+    box.appendChild(lab);
+    for (const tok of tokens) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tbtn mini";
+      b.dataset.token = tok;
+      b.textContent = tok;
+      b.title = FIND_CHIP_TIPS[tok] || (label + " " + tok + "（点一下加进 / 移出输入框）");
+      b.addEventListener("click", () => {
+        const input = $(inpId);
+        if (tok === FIND_ALL_TOKEN) {
+          // 「全部文件」是总开关，不是普通 token：点亮 = 包含框只剩它（其余 token
+          // 一律丢弃 —— 「全部文件 + 只看 *.kt」本身自相矛盾）；再点一次 = 整框清空。
+          const on = findTokList(input).some((t) => findTokNorm(t) === FIND_ALL_TOKEN);
+          input.value = on ? "" : FIND_ALL_TOKEN;
+        } else {
+          findTokToggle(input, tok);
+        }
+        paintFindChips();
+        doSearch();
+      });
+      box.appendChild(b);
+    }
   }
 }
 
@@ -264,7 +499,7 @@ async function doSearch() {
         regex: flags.regex,
         whole_word: flags.wholeWord,
         case_sensitive: !flags.ignoreCase,
-        include: $("findInclude").value.trim(),
+        include: findIncludeParam(),
         // 排除：文件名通配符（*.c,*.h）。目录级的排除由后端默认黑名单兜着
         // （out / build / target …，见 code_search.SKIP_DIRS）。
         exclude: $("findExclude") ? $("findExclude").value.trim() : "",
@@ -283,7 +518,7 @@ async function doSearch() {
     // 文件夹模式也带上文件过滤（VS Code 的「包含的文件 / 排除的文件」）；
     // 定义/引用模式这两个框是隐藏的，不带 —— 免得把上一次填的值偷偷应用上去
     const fileOpts = mode === "folders" ? {
-      include: $("findInclude").value.trim(),
+      include: findIncludeParam(),
       exclude: $("findExclude").value.trim(),
     } : {};
     const r = await api("/api/plugin/code_search/search", Object.assign({
@@ -1016,6 +1251,189 @@ function searchInFolder(dir, name) {
 viewRegister({
   view: "search",
   setters: () => initSearchView(),
+});
+
+// ---------------------------------------------------------------------------
+// 「⚙ → 🧩 插件设置 → 搜索插件设置」这一页
+// ---------------------------------------------------------------------------
+// 内核只提供壳子（50-views.js 的 prefsRegister），这一页的张什么样全在这里。
+//
+// 交互上只有一个取舍：**没有「保存」按钮**。每次增删立刻落盘并重画面板那两行，
+// 用户改完切回 🔍 看到的就是刚才的结果 —— 有个"保存"按钮反而要担心忘了点。
+// 底部只留「恢复默认」，它走 chips_save 传空数组那条（后端删文件、回默认表）。
+//
+// 删除按钮上带个 ×：这两行在设置里是**列表**，跟搜索面板那种"点亮/熄灭"的
+// 开关不是一回事，用 × 更直白。
+//
+// 每个 token 后面那颗 ★ 是另一个维度：表里有它（按钮会出现）之外，还得决定
+// "搜索面板一打开要不要预填它"。存成 default_include / default_exclude。
+
+/**
+ * 一个 token 行：标题 + 可删可标默认的列表 + 添加输入框。
+ *
+ * defKey 指向 state 里那份「默认勾选」的 token 数组，★ 亮 = 在数组里。
+ */
+function chipsPrefRow(title, key, defKey, state, onChange) {
+  const sec = document.createElement("div");
+  sec.className = "chipsrow";
+  const h = document.createElement("div");
+  h.className = "chipsrowtitle";
+  h.textContent = title;
+  sec.appendChild(h);
+
+  const list = document.createElement("div");
+  list.className = "chipslist";
+  sec.appendChild(list);
+
+  const redraw = () => {
+    list.innerHTML = "";
+    for (const tok of state[key]) {
+      const grp = document.createElement("span");
+      grp.className = "chipstok";
+
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tbtn mini on";
+      b.dataset.token = tok;
+      b.textContent = tok + " ×";
+      b.title = FIND_CHIP_TIPS[tok] || ("删掉 " + tok);
+      b.addEventListener("click", () => {
+        state[key] = state[key].filter((t) => t !== tok);
+        // 表里都没了，默认勾选里也不能留着 —— 否则下次进面板会预填一个
+        // 设置页上看不到的 token（后端 chips_get 也会做一次交集兜底）
+        state[defKey] = state[defKey].filter(
+          (t) => findTokNorm(t) !== findTokNorm(tok));
+        redraw();
+        onChange();
+      });
+      grp.appendChild(b);
+
+      const on = state[defKey].some((t) => findTokNorm(t) === findTokNorm(tok));
+      const star = document.createElement("button");
+      star.type = "button";
+      star.className = "tbtn mini chipstar" + (on ? " on" : "");
+      star.textContent = on ? "★" : "☆";
+      star.title = on
+        ? "打开搜索面板时默认填进框里（点一下取消）"
+        : "设成默认：打开搜索面板时自动填进框里";
+      star.addEventListener("click", () => {
+        const at = state[defKey].findIndex(
+          (t) => findTokNorm(t) === findTokNorm(tok));
+        if (at >= 0) state[defKey].splice(at, 1);
+        else state[defKey].push(tok);
+        redraw();
+        onChange();
+      });
+      grp.appendChild(star);
+      list.appendChild(grp);
+    }
+    if (!state[key].length) {
+      const em = document.createElement("span");
+      em.className = "muted";
+      em.textContent = "（空）";
+      list.appendChild(em);
+    }
+  };
+
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.className = "chipsadd";
+  inp.placeholder = "加一个 token（如 *.gradle），回车确认";
+  inp.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const tok = inp.value.trim();
+    if (!tok) return;
+    if (state[key].some((t) => findTokNorm(t) === findTokNorm(tok))) {
+      toast("已经在列表里了");
+      return;
+    }
+    state[key].push(tok);
+    inp.value = "";
+    redraw();
+    onChange();
+  });
+  sec.appendChild(inp);
+  redraw();
+  return sec;
+}
+
+function renderChipsPrefs(box) {
+  const wrap = document.createElement("div");
+  wrap.className = "chipsprefs";
+
+  const hint = document.createElement("p");
+  hint.className = "muted";
+  hint.textContent = "这两行就是 🔍 搜索面板里的「包含 / 排除」按钮。"
+    + "增删后立即生效，保存在本工作区的 .ai/search_chips.json。"
+    + "token 后面的 ★ = 打开搜索面板时默认预填它，☆ = 只是个按钮、不预填。";
+  wrap.appendChild(hint);
+
+  const state = {
+    inc: FIND_CHIPS.inc.slice(), exc: FIND_CHIPS.exc.slice(),
+    defInc: FIND_CHIPS.defInc.slice(), defExc: FIND_CHIPS.defExc.slice(),
+  };
+
+  const save = async () => {
+    try {
+      const r = await api("/api/plugin/code_search/chips_save",
+        { include: state.inc, exclude: state.exc,
+          default_include: state.defInc, default_exclude: state.defExc });
+      const got = (r && r.result) || r;
+      if (got && got.ok === false) {
+        toast(got.error || "保存失败", true);
+        return;
+      }
+      // 以后端回写的为准：它做过去重 / 去空白，免得界面上留着一条其实没存进去的。
+      if (got && got.chips) {
+        FIND_CHIPS.inc = chipsFrom(got.chips.include, state.inc);
+        FIND_CHIPS.exc = chipsFrom(got.chips.exclude, state.exc);
+        FIND_CHIPS.defInc = chipsFrom(got.chips.default_include, state.defInc);
+        FIND_CHIPS.defExc = chipsFrom(got.chips.default_exclude, state.defExc);
+      } else {
+        FIND_CHIPS.inc = state.inc.slice();
+        FIND_CHIPS.exc = state.exc.slice();
+        FIND_CHIPS.defInc = state.defInc.slice();
+        FIND_CHIPS.defExc = state.defExc.slice();
+      }
+      refreshChips();
+    } catch (e) { toast("保存失败：" + (e.message || e), true); }
+  };
+
+  wrap.appendChild(chipsPrefRow("包含", "inc", "defInc", state, save));
+  wrap.appendChild(chipsPrefRow("排除", "exc", "defExc", state, save));
+
+  const foot = document.createElement("div");
+  foot.className = "chipsfoot";
+  const reset = document.createElement("button");
+  reset.type = "button";
+  reset.className = "tbtn";
+  reset.textContent = "恢复默认";
+  reset.title = "删掉 .ai/search_chips.json，回到插件自带的默认表";
+  reset.addEventListener("click", async () => {
+    // 传空数组 = 让后端删掉配置文件；之后 chips_get 读到的就是默认表。
+    try {
+      await api("/api/plugin/code_search/chips_save",
+        { include: [], exclude: [], default_include: [], default_exclude: [] });
+    } catch (e) { toast("恢复默认失败：" + (e.message || e), true); return; }
+    FIND_CHIPS.inc = FIND_INC_CHIPS.slice();
+    FIND_CHIPS.exc = FIND_EXC_CHIPS.slice();
+    FIND_CHIPS.defInc = FIND_DEFAULT_INC.slice();
+    FIND_CHIPS.defExc = FIND_DEFAULT_EXC.slice();
+    refreshChips();
+    box.innerHTML = "";               // 这一页重画，列表回到默认那几项
+    renderChipsPrefs(box);
+  });
+  foot.appendChild(reset);
+  wrap.appendChild(foot);
+
+  box.appendChild(wrap);
+}
+
+prefsRegister("code_search", {
+  id: "chips",
+  title: "搜索插件设置",
+  render: renderChipsPrefs,
 });
 
 // ---------------------------------------------------------------------------

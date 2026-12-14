@@ -782,7 +782,16 @@ async function gotoAtCursor(kind) {
       : { path: e.path, line: at.line, col: at.col, mode: kind, ref_stage: stage };
     if (level) body.def_level = level;
     if (first) body.first = 1;
-    return api("/api/plugin/code_search/at_cursor", body);
+    // timeout:0 = 不设前端超时，理由同 search.js 的 SLOW（:400-402）。
+    //
+    // 默认 15s（00-core.js）对全仓档不够：jv 上 `ref_stage=full` 实测 15.25s
+    // 才回来 39 条引用，浏览器在 15.0s 就 abort 了 —— 后端还在扫、结果被丢弃，
+    // 界面永远停在 near 档那一条 + 「正在重查全仓…」。慢一点可以等，等完没有
+    // 结果看不到才是真没法用。
+    //
+    // 代价：请求不再因超时被 abort，卡住只能靠 Esc / 关浮层 / 后端 /cancel
+    // 中断（后端返回体里有 cancelled 字段）。这条取舍 search.js 已经先接受了。
+    return api("/api/plugin/code_search/at_cursor", body, { timeout: 0 });
   };
   /** 统一校验返回；不合格就写好状态栏并返回 null。 */
   const pick = (r) => {
@@ -878,6 +887,11 @@ async function gotoAtCursor(kind) {
    *  grep（AOSP 量级 13~21 秒），中间那层（工作区根下第二段）压根没人问。
    *  在 BootReceiver.java 上看到的「本模块没有引用，正在搜全仓…」再等十几秒，
    *  就是这么来的。现在 1/2/3 三档都是单目录，几百毫秒一档。
+   *
+   *  和 `defDeepen` 的唯一差别：**第 1 档有结果也继续自动往下探**。定义停在第 1
+   *  档顶多是"别处的同名定义没看到"，引用停在那一档则是"真正的入口根本没出现"——
+   *  调用点常常就在隔壁模块（`aacp/…` 里的回调，实现落在 `carplay/connect/…`），
+   *  只在贴文件的那一层搜是查不到的。
    */
   const refDeepen = async (res1, dir) => {
     const acc = [];
@@ -893,18 +907,23 @@ async function gotoAtCursor(kind) {
     const items1 = res1.references || [];
     merge(items1);
     // 以前这里记 `jumpedOne`：第 1 档只有 1 条时 gotoShow 会直接跳走，于是跳过
-    // 第 3 档的全树 grep。现在单条也摆列表；而第 1 档**有结果就停**，全树那次
-    // 只有用户点 ⟳ 才跑 —— 不再有「点一下引用先傻等 50 秒」这回事。
+    // 第 3 档的全树 grep。现在单条也摆列表，而且**有结果也照样往下探** ——
+    // 第 1 档只搜贴文件的那一层目录，漏掉的是真调用点：在
+    // `jv/321_AACP/aacplib/…/ConnectManager.kt` 上查 `onCoordinatorFailed` 的引用，
+    // 第 1 档 1.5 秒回 0 处（唯一命中是 KDoc 注释行，后端注释掩码已滤掉），
+    // 真入口 `CpConnectSession.kt:200` 在第 3 档、8.4 秒才出来。以前停在第 1 档
+    // 就等于「一秒给出结论：没有引用」，把 ⟳ 当成了发现更多结果的唯一门。
     let shown = false;
 
     if (items1.length) {
+      // 先摆出来让用户有东西可以看，标题写清后台还在跑哪一档
       gotoShow(res1, dir,
-        "　（第 1 层 " + items1.length + " 处，⟳ 可搜更大范围）");
+        "　（第 1 层 " + items1.length + " 处，正在探第 2 层…）");
       shown = true;
-      armRetry();
-      return;
+      armRetry();      // ⟳ 立刻可用：用户等不及也可以自己触发全仓重查
+    } else {
+      setEdStatus("第 1 层没有 " + res1.word + " 的引用，正在探第 2 层…");
     }
-    setEdStatus("第 1 层没有 " + res1.word + " 的引用，正在探第 2 层…");
 
     const DEEP = [2, 3];
     for (const lv of DEEP) {
@@ -931,10 +950,15 @@ async function gotoAtCursor(kind) {
         PEEK.retry = retryFull;     // 原位替换不走 peekOpen，⟳ 得自己留着
         peekPaint();
         peekScroll();
-      } else {
+      } else if (!shown) {
+        // 第 1 档是空的 → 这是第一次摆列表
         gotoShow({ ...r, references: acc }, dir, tail);
         shown = true;
         armRetry();
+      } else {
+        // 用户已经看过上一份、中途按 Esc 关掉了。后台探到的结果**不再把浮层
+        // 顶开**（关了又被八秒后的全仓结果弹回来，比看不到更烦），只报一句。
+        setEdStatus("引用已扩到 " + acc.length + " 处（列表已关闭）");
       }
     }
     if (PEEK.open && PEEK.kind === "references") {

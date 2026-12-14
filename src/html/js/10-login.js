@@ -59,6 +59,11 @@ async function enterApp() {
     S.endpoints = cfg.endpoints || [];   // 自定义网关（不含 api_key，后端脱敏过）
     S.endpoint = cfg.endpoint || "";     // 当前选中的端点（"" = 默认网关）
     S.caps = cfg.caps || {};          // 服务端支持哪些本机操作（见 00-core 的 S.caps）
+    // 上下文档位（全局，存 .ai/ui.json）：和模型一样从 /api/config 取当前值。
+    S.compactMode = cfg.compact_mode || "auto";
+    // 思考强度（全局，存 agent_config.json）：空 = 不发 reasoning_effort，
+    // 模型完全不思考 —— 所以空值归到 off，别显示成 high 骗自己。
+    S.effort = String(cfg.reasoning_effort || "").trim().toLowerCase() || "off";
     // 界面记忆开关（全局 .ai/ui.json）。**先默认 true**，只有后端明确回 false
     // 才关掉：一次网络抖动不该让用户的布局凭空清空。
     S.rememberUi = cfg.remember_ui !== false;
@@ -115,6 +120,8 @@ async function enterApp() {
   if (typeof syncComposerEnabled === "function") syncComposerEnabled();
   // 按 save.json 里记的 openTabs 恢复标签栏（只恢复上次开着的，不是全部会话）。
   // 叉掉过的会话不会自己冒回来 —— 要看就去「会话管理」的「历史会话」表里点。
+  // 一个都没恢复出来（第一次用 / 上回关光了 / 会话被删光）→ 兜底开最近那个会话，
+  // 一个都没有就新建：标签栏不留空白（见 25-tabs.js 的 openSessionFallback）。
   openAllTabs();
   // 最后把当前会话的历史铺回消息区。
   // 刷新页面（F5）本来会把 DOM 清空 —— 而记录一直在 <工作区>/.ai/sessions.json 里，
@@ -171,6 +178,23 @@ async function enterApp() {
   if (typeof DETACHED_BOARD !== "undefined" && DETACHED_BOARD
       && typeof openDetachedBoard === "function") {
     try { openDetachedBoard(); } catch (e) { /* 起不来也不该卡住整个窗口 */ }
+  } else if (typeof dtEmbedInto === "function") {
+    // 主界面：会话区直接显示任务台界面（2026-12-10）。
+    // 用户要的是「主界面会话部分和任务台一模一样」—— 与其把 30-chat 那套
+    // 逐条改成跟任务台一致，不如把任务台搬进来：一套渲染、一套滚动逻辑。
+    try {
+      const panel = document.querySelector(".panel-chat");
+      const host = panel && panel.querySelector(".panel-body");
+      if (panel && host) {
+        // CSS 那五条隐藏规则挂的是 `.panel-chat.embedded`（见 style.css 的
+        // #sessTabs / #sessPanels / #thinkDock / #pendDock / .composer），
+        // 所以类必须加在 .panel 上。加在 .panel-body 上一条都匹配不到 ——
+        // 表现就是 #sessPanels 和 #board 同时留在 flex 里，而每个 .sess-panel
+        // 是 position:absolute; inset:0，于是旧会话面板和任务台完全叠在一起。
+        panel.classList.add("embedded");
+        dtEmbedInto(host);
+      }
+    } catch (e) { /* 内嵌失败就退回原来那套会话区 */ }
   }
 }
 
@@ -191,8 +215,9 @@ async function loadCurrentSession() {
     // 这里踩过一个坑：后端 sessions.json 里的 `active` 和标签栏是两回事 ——
     // 关闭标签只是"关视图"（会话本身不删，后端 active 还指着它）。以前这里
     // 对 `S.activeSid` 无条件 ensureTab，于是切走再切回来时又把关掉的标签
-    // 凭空建了出来，看起来就是"我关掉的会话自己回来了"。没有标签就留空，
-    // 标签栏会显示「＋ 新建会话」。
+    // 凭空建了出来，看起来就是"我关掉的会话自己回来了"。这里只铺不建 —— 打开
+    // 工作区时补标签是 openAllTabs / openSessionFallback 的活（补最近那一个），
+    // 手动关光后标签栏就留空 + 显示「＋ 新建会话」。
     // 切工作区时**不该重铺**：这个工作区的会话面板一直挂在内存里
     // （切走只是 display:none，见 25-tabs.js 的 hideTabsOfOtherWs），内容原样还在。
     // 以前这里无条件重拉 /api/session 再 paintTail()，而 paintTail → renderMessages
@@ -276,8 +301,9 @@ async function loadCurrentSession() {
     if (t) {
       const keep = t.key;
       S.activeSid = "";        // 清掉旧值，switchTab 才会真正执行切换
+      // switchTab 末尾会用 dtSelect 让 #bdChat 铺这个会话（会话区已内嵌任务台），
+      // 所以这里不用再 paintTail —— 那套 #sessPanels 已经藏了。
       switchTab(keep);
-      paintTail(t, r);         // 切完之后再铺，清的是这个标签自己的面板
     }
     renderTabBar();
   } catch (e) {

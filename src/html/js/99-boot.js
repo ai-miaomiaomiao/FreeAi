@@ -90,34 +90,11 @@ function openSettingsMenu() {
   });
   item("🤖 智能体工具", () => openTools());
   item("🧩 已加载的插件", () => openPlugins());
+  // 「插件」：每个插件的设置页 + 它注册的视图入口。hidden 的（脚本、快捷键）
+  // 和按工作区门控的（Gradle / Git 在不对的工程里）也都在这里，不再单列在
+  // 菜单底部 —— 配置项和面板入口混在同一串里，用户分不清哪个是设置哪个是开关。
+  item("🧩 插件", () => openPluginPrefs());
   item("⚠ 最近错误", () => openErrors());
-
-  // 声明了 `hidden: true` 的插件视图（脚本、快捷键）：不占活动栏，
-  // 从这里进。插件以后再加同类视图也不用改这段 —— 后端会把 hidden 透传下来。
-  //
-  // 另外把**按工作区类型藏起来**的视图（gradle / svn / git 在不对的工作区）
-  // 也挂在这里：图标不显示，但功能不该就此消失 —— 🐘 的「发现工程」能扫
-  // 子目录，工作区选在仓库更上层时可能仍然要用。文字后缀标一句原因，
-  // 免得用户以为它是坏掉的入口。
-  const hiddenViews = (typeof PLUGIN_VIEWS !== "undefined" ? PLUGIN_VIEWS : [])
-    .filter((v) => v && v.view && (v.hidden
-      || (typeof VIEW_GATE !== "undefined" && VIEW_GATE.has(v.view))));
-  if (hiddenViews.length) {
-    const sep = document.createElement("div");
-    sep.className = "sep";
-    menu.appendChild(sep);
-    for (const v of hiddenViews) {
-      const on = (typeof curView !== "undefined" && curView === v.view);
-      const gated = (typeof VIEW_GATE !== "undefined" && VIEW_GATE.has(v.view));
-      item((v.icon || "▪") + " " + (v.title || v.view)
-        + (gated ? "（本工作区未检测到）" : "") + (on ? "　✓" : ""),
-        () => {
-          switchView(v.view);
-          // 从菜单进来的也算"用户选了这个视图"，一样记进 save.json
-          if (typeof rememberView === "function") rememberView(v.view);
-        });
-    }
-  }
 
   menu.classList.remove("hidden");
   // 贴着 ⚙ 的左上方弹（活动栏在最左边，菜单往右展开）

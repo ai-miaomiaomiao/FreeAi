@@ -48,8 +48,14 @@ port_taken() {
 }
 
 # 只处理 web_agent.py，避免误杀其它 python（比如编辑器自带的解释器）
+#
+# 两个来源都收：macOS 上 `pgrep -f web_agent\.py` 实测返回空（进程明明在 ps 里），
+# 只有 pgrep 的话 stop_all 会以为"无旧实例"，新进程随后被单实例锁挡掉 —— 看起来
+# 像"重启成功"，实际什么都没变。ps 那条排除掉自己（awk 的命令行里也带这个模式）。
 find_pids() {
-    pgrep -f "$PATTERN" 2>/dev/null || true
+    { pgrep -f "$PATTERN" 2>/dev/null || true
+      ps -eo pid=,command= 2>/dev/null | awk -v p="$PATTERN" '$0 ~ p && $0 !~ /awk/ {print $1}'
+    } | sort -u
 }
 
 # 先温柔后强硬：SIGTERM 让会话落盘，5 秒不退就 kill -9

@@ -32,14 +32,11 @@ import time
 
 import ssh_search as _ssh          # 复用它的 paramiko 连接与命令执行
 import agent_rg                    # 只为了部署：读本机那份 Linux 版 rg 的架构
+import wshome                      # 工作区数据根：<应用根>/history/<工作区名>
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GLOBAL_DIR = os.path.join(ROOT_DIR, ".ai")
 TARGETS_FILE = os.path.join(GLOBAL_DIR, "ssh_targets.json")
-REMOTE_DIR = os.path.join(GLOBAL_DIR, "remote")     # 隐藏的会话 / 缓存（按 hash）
-#: 用户**看得见**的本地数据目录：`<应用根>/remote/<远程目录名>`。
-#: 存笔记、md 这类"跟这个工程有关但不想放进仓库"的东西。
-LOCAL_DIR = os.path.join(ROOT_DIR, "remote")
 
 _RE = re.compile(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?(/.*)?$")
 #: Windows 盘符路径：`/D:`、`/d:/work`。远端是 OpenSSH for Windows 时全走这套。
@@ -269,45 +266,18 @@ def register(host, port, user, password="", key="", root="/", rg="") -> str:
     # 凭据 / 地址可能刚改过：池里的旧连接和旧目录缓存都作废。
     # 放在 _LOCK 外面 —— reset_pool 内部要关 socket，别占着配置锁。
     reset_pool()
-    local_dir_for(ws)          # 顺手把本地数据目录建出来（笔记 / md 存这儿）
+    wshome.home(ws)            # 顺手把数据目录建出来（笔记 / md 存这儿）
     return ws
 
 
 def local_dir_for(ws) -> str:
-    """这个远程工作区对应的**本地**数据目录（`<应用根>/remote/<名字>`）。
+    """这个工作区在**本机**的数据目录：`<应用根>/history/<工作区名>`。
 
-    远程状态一律存在本地（见 ai_dir_for 的 `.ai/remote/<hash>`），但那个是
-    隐藏的、按 hash 命名，用户根本找不到。这里另给一个**人看得见**的目录：
-    名字取远程根目录的末级（`/home/dev/project` → `gp`），放在应用根的 `remote/`
-    下，文件树里挂在第一行 —— 想写笔记 / md 直接存这儿。
-
-    重名（两台机器上都有 gp）时自动变成 `gp@example.com`，靠目录里的
-    `.ws` 标记文件记住它属于哪个 ssh:// 工作区。
+    远程工作区的会话 / 记忆 / 笔记都存在本机（远程只跑命令、读写源码），
+    本地工作区也用同一棵树。重名规则（`gp@主机`）只有 `wshome.home` 那一处，
+    这里只是转发 —— 别在这儿再写一套。
     """
-    info = parse(ws)
-    if not info:
-        return ""
-    name = posixpath.basename(str(info["root"]).rstrip("/")) or info["host"]
-    name = re.sub(r'[\\/:*?"<>|\s]+', "_", name) or "remote"
-    d = os.path.join(LOCAL_DIR, name)
-    mark = os.path.join(d, ".ws")
-    try:
-        if os.path.isfile(mark):
-            with open(mark, "r", encoding="utf-8") as f:
-                owner = f.read().strip()
-            if owner and owner != str(ws):
-                d = os.path.join(LOCAL_DIR, "%s@%s" % (name, info["host"]))
-                mark = os.path.join(d, ".ws")
-    except OSError:
-        pass
-    try:
-        os.makedirs(d, exist_ok=True)
-        if not os.path.isfile(mark):
-            with open(mark, "w", encoding="utf-8") as f:
-                f.write(str(ws))
-    except OSError:
-        return d
-    return d
+    return wshome.home(ws)
 
 
 def local_base(ws) -> str:
@@ -397,12 +367,18 @@ def remove(ws) -> bool:
     return True
 
 
+def data_root(ws) -> str:
+    """这个工作区的数据根：`<应用根>/history/<工作区名>`（本地 / 远程同一个树）。
+
+    本地 `D:\\workspace\\demo` 与远程 `ssh://dev@h:9400/home/dev/project` 都落到
+    `history/gp`；两处同名时靠目录里的 `.ws` 标记改成 `gp@主机`。
+    """
+    return wshome.home(ws)
+
+
 def ai_dir_for(ws) -> str:
-    """本地状态目录：`<应用根>/.ai/remote/<hash>`，远程一个字节都不写。"""
-    key = hashlib.md5(str(ws).encode("utf-8")).hexdigest()[:12]
-    d = os.path.join(REMOTE_DIR, key)
-    os.makedirs(d, exist_ok=True)
-    return d
+    """工作区数据目录（会话、记忆、todo、工具输出都在这儿），远程一个字节都不写。"""
+    return data_root(ws)
 
 
 # ---------------------------------------------------------------------------
@@ -926,45 +902,107 @@ def _merge_dir_chain(cfg, path, name, show_hidden, ttl, budget=None) -> tuple:
     return cur, chain
 
 
+class _ListTimeout(OSError):
+    """列目录超时。
+
+    单独一个类型，是为了让 `ListSession` 分清「这条 channel 坏了」和
+    「只是这一个目录慢了」—— 后者重试只会再白等一个 `LIST_TIMEOUT`。
+    对调用方仍是 `OSError`（`_remote_fs_list` 就是按 OSError 兜的）。
+    """
+
+
+def _entries_from(s, path) -> list:
+    """在给定的 channel 上列一层目录，转成 `name / isDir / size / mtime` 四项。"""
+    try:
+        attrs = s.listdir_attr(str(path))
+    except (socket.timeout, TimeoutError) as e:
+        # 不接管的话这里会永久挂着（见 LIST_TIMEOUT 的注释）。
+        # 换成人能看懂的文案，前端直接拿去画红字。
+        # 文案不再重复"远程列目录"前缀：调用方 _remote_fs_list 已经加了
+        raise _ListTimeout(
+            "列目录超时（%ds 无响应）：%s" % (LIST_TIMEOUT, path)) from e
+    out = []
+    for a in attrs:
+        out.append({
+            "name": a.filename,
+            "isDir": bool(a.st_mode & 0o40000),
+            "size": int(a.st_size or 0),
+            "mtime": int(a.st_mtime or 0),
+        })
+    out.sort(key=lambda x: (not x["isDir"], x["name"].lower()))
+    return out
+
+
+class ListSession:
+    """在**一条** SFTP channel 上连着列很多层目录，用完 `close()`。
+
+    为什么需要它：`_list_raw` 每次都 `open_sftp()` 一条新 channel，实测
+    101ms/次，其中约 83ms 是 channel 建立（Windows OpenSSH 每条 channel 起
+    一个 sftp-server 进程），列目录本身只占 18ms。依赖表建表要问上千层目录，
+    差值就是 100 秒 vs 19 秒。
+
+    只给「一段时间内连续问很多目录」的调用方（依赖表建表）。文件树、agent
+    工具那种一次问一层的照旧走 `list_dir`，不必多这一层。
+
+    `LIST_TTL` 短缓存照旧生效：命中就不上远端，列到的也写回缓存 —— 与
+    `_list_raw` 的行为差别只在 channel 是谁开的。
+    """
+
+    def __init__(self, cfg, ttl=None):
+        self.cfg = cfg
+        self.ttl = LIST_TTL if ttl is None else max(0.0, float(ttl))
+        self._s = None
+
+    def open(self):
+        if self._s is None:
+            # pooled=True：复用连接池里的传输层。这里拿到的 cli 归池所有，
+            # 只能关自己的 s，**不能** cli.close()。
+            _cli, self._s = _sftp(cfg=self.cfg, timeout=LIST_TIMEOUT, pooled=True)
+        return self
+
+    def close(self) -> None:
+        s, self._s = self._s, None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:   # noqa: BLE001  —— 关 channel 失败不影响结果
+                pass
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def listdir(self, path) -> list:
+        path = str(path)
+        key = (_pool_key(self.cfg), path)
+        hit = _dir_cache_get(key, self.ttl)
+        if hit is not None:
+            return hit
+        try:
+            out = _entries_from(self.open()._s, path)
+        except _ListTimeout:
+            raise
+        except Exception:       # noqa: BLE001
+            # 建表要跑几分钟，中途 channel 被服务器掐断（空闲超时 / 句柄上限）
+            # 是常态：丢掉重开一条再试一次。还失败就照常往上抛，由调用方当成
+            # 「这一层列不出来」跳过 —— 与原来每次新建 channel 时的容错一致。
+            self.close()
+            out = _entries_from(self.open()._s, path)
+        _dir_cache_put(key, out)
+        return out
+
+
 def _list_raw(cfg, path, ttl=None) -> list:
     """列远程目录的**原始**条目：`name / isDir / size / mtime` 四项，不折叠。
 
     折叠要看子目录，那条路（`list_dir(compact=True)`）必须能拿到没折叠的
     条目，否则会拿合并后的路径去探下一层，越探越错。
     """
-    ttl = LIST_TTL if ttl is None else max(0.0, float(ttl))
-    key = (_pool_key(cfg), str(path))
-    hit = _dir_cache_get(key, ttl)
-    if hit is not None:
-        return hit
-
-    # pooled=True：复用连接池里的传输层。这里拿到的 cli 归池所有，
-    # 只能关自己的 s，**不能** cli.close()。
-    _cli, s = _sftp(cfg, timeout=LIST_TIMEOUT, pooled=True)
-    try:
-        out = []
-        try:
-            attrs = s.listdir_attr(str(path))
-        except (socket.timeout, TimeoutError) as e:
-            # 不接管的话这里会永久挂着（见 LIST_TIMEOUT 的注释）。
-            # 换成人能看懂的文案，前端直接拿去画红字。
-            # 文案不再重复"远程列目录"前缀：调用方 _remote_fs_list 已经加了
-            raise OSError("列目录超时（%ds 无响应）：%s" % (LIST_TIMEOUT, path)) from e
-        for a in attrs:
-            out.append({
-                "name": a.filename,
-                "isDir": bool(a.st_mode & 0o40000),
-                "size": int(a.st_size or 0),
-                "mtime": int(a.st_mtime or 0),
-            })
-        out.sort(key=lambda x: (not x["isDir"], x["name"].lower()))
-    finally:
-        try:
-            s.close()
-        except Exception:       # noqa: BLE001  —— 关 channel 失败不影响结果
-            pass
-    _dir_cache_put(key, out)
-    return out
+    with ListSession(cfg, ttl) as sess:
+        return sess.listdir(path)
 
 
 def list_dir(cfg, path, ttl=None, compact=False, show_hidden=False) -> list:
@@ -1154,9 +1192,14 @@ def upload(cfg, local, remote, overwrite=False) -> dict:
         if not overwrite:
             try:
                 s.stat(str(remote))
-                raise OSError("远程已存在，未覆盖：%s" % remote)
             except IOError:
+                # 读不到 = 不存在，可以继续。
+                # ★ 这里只能捕 IOError 的“不存在”，不能捕 OSError：paramiko 的
+                #   “已存在”也是 OSError 的子类，宽捕会把它自己下面的 raise 吞掉，
+                #   于是 overwrite=False 形同虚设。用 kind() 提前判更稳。
                 pass
+            else:
+                raise OSError("远程已存在，未覆盖：%s" % remote)
         parent = posixpath.dirname(str(remote))
         if parent:
             _mkdirs(cfg, s, parent)
@@ -1173,6 +1216,113 @@ def upload(cfg, local, remote, overwrite=False) -> dict:
 
 def exists(cfg, path) -> bool:
     return kind(cfg, path) != ""
+
+
+def make_dir(cfg, path) -> dict:
+    """远程新建目录（父目录自动创建）。已存在则报错 —— 和本地
+    `agent_tools.make_dir` 的语义保持一致，前端不用分两套错误处理。"""
+    p = str(path or "").strip()
+    if not p:
+        raise OSError("路径不能为空")
+    if exists(cfg, p):
+        raise OSError("已经存在同名文件或目录")
+    cli, s = _sftp(cfg)
+    try:
+        _mkdirs(cfg, s, p)
+    finally:
+        try:
+            s.close()
+        finally:
+            cli.close()
+        invalidate_dir(cfg, p)
+    return {"path": p}
+
+
+def rename(cfg, old, new) -> dict:
+    """远程重命名 / 移动。目录不能挪进自己里面（同本地 `rename_path` 的判据）。"""
+    src = str(old or "").strip()
+    dst = str(new or "").strip()
+    if not src or not dst:
+        raise OSError("路径不能为空")
+    if not exists(cfg, src):
+        raise OSError("源文件不存在")
+    if exists(cfg, dst):
+        raise OSError("目标已存在")
+    if src.rstrip("/") == dst.rstrip("/"):
+        raise OSError("源和目标一样")
+    if kind(cfg, src) == "dir":
+        a = src.rstrip("/")
+        b = dst.rstrip("/")
+        if b == a or b.startswith(a + "/"):
+            raise OSError("不能把目录移动到它自己里面")
+
+    cli, s = _sftp(cfg)
+    try:
+        parent = posixpath.dirname(dst)
+        if parent:
+            _mkdirs(cfg, s, parent)
+        try:
+            s.posix_rename(src, dst)
+        except (IOError, OSError):
+            # posix_rename 是 OpenSSH 的扩展，目标端不支持时要退回「改名 + 移动」。
+            # 只有纯改名能用 rename() 兜底；跨目录的移动在标准 SFTP 里没有原子
+            # 操作，这里给一条明确的报错，别让调用方以为成功了。
+            if posixpath.dirname(src) != posixpath.dirname(dst):
+                raise OSError("目标端不支持跨目录移动：%s → %s" % (src, dst))
+            s.rename(src, dst)
+    finally:
+        try:
+            s.close()
+        finally:
+            cli.close()
+        invalidate_dir(cfg, src)
+        invalidate_dir(cfg, dst)
+    return {"path": dst, "from": src}
+
+
+def remove_path(cfg, path) -> dict:
+    """远程删除文件或目录（目录递归）。
+
+    ★ 不可逆：SFTP 没有回收站。调用方（HTTP 接口）必须自己先挡掉工作区根目录
+    这类保护点，别指望这里兜底 —— 这里只负责“远端确实删掉了”这一件事。
+
+    为什么不用现成的 `walk()`：它只收**文件**、还会剪掉 `XFER_SKIP_DIRS`
+    （.git/node_modules 之类，那是给下载用的优化）。拿它做删除会漏掉被剪的
+    目录和空目录，`rmdir` 到一半失败，留下一个删不干净的半拉子树。
+    这里自己后序遍历，一个不落地删。
+    """
+    p = str(path or "").strip()
+    if not p:
+        raise OSError("路径不能为空")
+    what = kind(cfg, p)
+    if not what:
+        raise OSError("文件或目录不存在")
+
+    cli, s = _sftp(cfg)
+    try:
+        if what == "file":
+            s.remove(p)
+        else:
+            _rmtree(s, p)
+    finally:
+        try:
+            s.close()
+        finally:
+            cli.close()
+        invalidate_dir(cfg, p)
+    return {"path": p, "deleted": what}
+
+
+def _rmtree(s, root) -> None:
+    """在一个已打开的 SFTP channel 上递归删目录：先清子项，再删自己。"""
+    for a in s.listdir_attr(str(root)):
+        child = posixpath.join(str(root), a.filename)
+        if _is_dir(s, child):
+            _rmtree(s, child)
+        else:
+            s.remove(child)
+    s.rmdir(str(root))
+
 
 
 def kind(cfg, path) -> str:

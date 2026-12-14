@@ -30,13 +30,23 @@ rem
 rem Do NOT trust .ai\server.pid alone: before the single-instance guard existed,
 rem dozens of leftover processes could pile up (once 112 of them, each polling
 rem WeChat and answering the same message). Scan by command line instead.
-rem Only python.exe running web_agent.py is touched.
+rem Match on CommandLine only -- do NOT filter by name='python.exe': the service
+rem is often started as pythonw.exe (the fallback below / the tray watchdog), and
+rem a name filter then matches nothing. The old process keeps the port, the new
+rem one is bounced by the instance lock, and the restart looks fine while the old
+rem code still runs. Only processes whose command line mentions web_agent.py are
+rem touched.
 rem
 rem NOTE: keep this file ASCII in comments. cmd parses UTF-8 batch files byte by
 rem byte, and multi-byte Chinese inside rem lines can be cut apart into commands.
 rem ---------------------------------------------------------------------------
 echo [1/3] 停止旧实例...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"name='python.exe'\" | Where-Object { $_.CommandLine -like '*web_agent.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+rem Get-WmiObject on Win7 (PowerShell 2.0 has no Get-CimInstance); probe then use.
+rem Filter on $_.Name -like 'python*': that covers python.exe AND pythonw.exe,
+rem and it keeps the pattern away from this very cmd/powershell process, whose own
+rem command line also contains "web_agent.py" and would otherwise be stopped too
+rem (the script then dies mid-way and the new instance never starts).
+powershell -NoProfile -Command "$q='Get-WmiObject'; if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { $q='Get-CimInstance' }; & $q Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*web_agent.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
 rem Wait until the port is really released (not instant on Windows)
 set /a tries=0

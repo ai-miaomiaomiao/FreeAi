@@ -35,6 +35,16 @@ const S = {
   // 这里先默认 true —— 配置请求失败时宁可照旧恢复布局，也不能因为一次网络
   // 错误就把用户的树根、终端、标签全清空。
   rememberUi: true,
+  // 上下文档位（/api/config 的 compact_mode，全局存 .ai/ui.json，改它走
+  // /api/compact）：auto / user / none / lite / notes。和模型一样**跨工作区、跨会话**，
+  // 任务台那个下拉和它读的是同一个值（见 37-detached.js 的 dtRenderCompact）。
+  compactMode: "auto",
+  // 思考强度（/api/config 的 reasoning_effort，全局存 agent_config.json，改它走
+  // /api/config）：max / high / medium / low / minimal / off。off = 连这个参数都不发，
+  // 模型完全不思考（实测只有「不发」才是 0 字，发 off 上游会 400）。
+  // max 是最长一档（实测思考约 high 的两倍），默认仍是 high。
+  // 和档位一样**跨工作区、跨会话**，任务台那个下拉读的就是它（dtRenderEffort）。
+  effort: "high",
   workspace: "",         // **活动根**：会话 / 记忆 / 缓存都跟着它
   trees: [],             // 打开的文件树（可以多棵）
   // 工作区别名：path -> 用户起的显示名（为空/没有该键 = 用末级目录名）。
@@ -157,9 +167,117 @@ function rtStall(kind, msg, data) {
     if (keys.length > 200) RT_STALL_GAP.last = {};   // 防字典无限长
     RT_STALL_GAP.last[key] = now;
     RT_STALL_GAP.hits.push(now);
-    rtLog(kind, msg, data);
+    // 附一份当时的会话现场：只记 ms 数分不清「是流式重铺自己慢」还是
+    // 「别的标签在跑」，而这两件事的处理方式完全不同。
+    const d = data || {};
+    if (!d.s) d.s = rtSnap();
+    rtLog(kind, msg, d);
   } catch (e) { /* 埋点不能影响业务 */ }
 }
+
+/**
+ * 卡顿上报要带的现场快照。
+ *
+ * 取不到（会话还没建、某个文件没加载）就返回空对象 —— 埋点不能因为这里
+ * 抛错而整条丢掉，那等于白记。
+ */
+function rtSnap() {
+  try {
+    const t = (typeof curTab === "function") ? curTab() : null;
+    if (!t) return {};
+    const b = t.box;
+    return {
+      run: !!t.running,          // 这个会话正在出流
+      rows: b ? b.querySelectorAll(".row").length : 0,
+      hold: !!(b && b.classList && b.classList.contains("cv-hold")),
+      auto: t.autoScroll !== false,
+      gap: b ? Math.round(b.scrollHeight - b.scrollTop - b.clientHeight) : -1,
+    };
+  } catch (e) { return {}; }
+}
+
+// ---------------------------------------------------------------------------
+// 阶段标记：回答「卡的那一下主线程在跑什么」
+//
+// longtask 的 entry 是在任务**结束之后**才投递的，那一刻函数栈早没了、当前
+// 阶段也已经被 finally 清掉，所以「实时问在跑哪个阶段」拿不到数据。
+// 只能反过来记「刚跑完哪一段、用了多久、什么时候结束」，再让 longtask 拿
+// 自己的结束时刻去对：对得上（`hit: 1`）就是它，对不上就只是参考。
+// ---------------------------------------------------------------------------
+const rtLastStage = { name: "", ms: 0, at: 0 };
+
+function rtNow() {
+  return (typeof performance !== "undefined" && performance.now)
+    ? performance.now() : Date.now();
+}
+
+/**
+ * 把一段同步代码标成阶段，出来记一笔耗时。
+ *
+ * 只记 ≥16ms 的：更短的一帧跑好几个，记了只会把真正的元凶挤掉。
+ *
+ * @param {string} name 阶段名，就是 `ui.stall` 上报里的 `cur`
+ * @param {Function} fn 要跑的那段，返回值原样返回
+ */
+function rtCur(name, fn) {
+  const t0 = rtNow();
+  try {
+    return fn();
+  } finally {
+    const ms = rtNow() - t0;
+    if (ms >= 16) {
+      rtLastStage.name = String(name);
+      rtLastStage.ms = Math.round(ms);
+      rtLastStage.at = rtNow();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 滚动埋点
+//
+// 和 rtStall 各用一套配额：滚动事件比卡顿密得多（贴底每轮一次、人手每次滚动
+// 一次），挤进同一个「60 秒 8 条」的桶里，真正的 ui.stall 就再也记不下来。
+// 每个落点 30 秒一条，全局 60 秒 6 条 —— 复现一次足够看出规律。
+// ---------------------------------------------------------------------------
+const RT_SCROLL_GAP = { hits: [], last: {} };
+
+function rtScroll(kind, msg, data) {
+  try {
+    const now = Date.now();
+    RT_SCROLL_GAP.hits = RT_SCROLL_GAP.hits.filter(function (t) { return now - t < 60000; });
+    if (RT_SCROLL_GAP.hits.length >= 6) return;
+    const key = kind + "|" + String((data && data.path) || "");
+    if (now - (RT_SCROLL_GAP.last[key] || 0) < 30000) return;
+    RT_SCROLL_GAP.last[key] = now;
+    RT_SCROLL_GAP.hits.push(now);
+    const d = data || {};
+    if (!d.s) d.s = rtSnap();
+    rtLog(kind, msg, d);
+  } catch (e) { /* 埋点不能影响业务 */ }
+}
+
+// ---------------------------------------------------------------------------
+// 定时器漂移：用来认「标签页被遮挡节流」
+//
+// 窗口被别的窗口完全遮住时，Chrome **不改** `document.hidden`（那个只有最小化 /
+// 切标签才变），但会停 rAF、把定时器拉到 1s 以上。于是 `ui.frame` 的 gap 变成
+// 几十秒的样子，看着像主线程卡死，其实一行 JS 都没跑 —— 26s、153s 那些就是它。
+//
+// 这里量一个 1s 定时器的实测漂移：漂移小 = 主线程真被占住；漂移大 = 页面被节流，
+// 那段 gap 是假阳性，不能当卡顿算。
+// ---------------------------------------------------------------------------
+const RT_BEAT = { drift: 0, at: 0 };
+
+(function () {
+  let last = 0;
+  setInterval(function () {
+    const now = Date.now();
+    if (last) RT_BEAT.drift = now - last - 1000;
+    last = now;
+    RT_BEAT.at = now;
+  }, 1000);
+})();
 
 try {
   if (typeof PerformanceObserver === "function") {
@@ -168,11 +286,21 @@ try {
       for (let i = 0; i < es.length; i++) {
         const e = es[i];
         if (!(e.duration >= 300)) continue;
+        // 结束时刻和最近一个阶段的结束时刻对得上（120ms 容差），就是它撑爆的。
+        const end = (e.startTime || 0) + e.duration;
+        const hit = (rtLastStage.at && Math.abs(end - rtLastStage.at) <= 120) ? 1 : 0;
         rtStall("ui.stall", "主线程阻塞 " + Math.round(e.duration) + "ms", {
           ms: Math.round(e.duration),
           name: String(e.name || ""),
           ctype: String(e.containerType || ""),
           csrc: String(e.containerSrc || "").slice(0, 200),
+          cur: rtLastStage.name,
+          curMs: rtLastStage.ms,
+          hit: hit,
+          // 这三个一起看才知道这条 stall 算不算数：遮挡节流时会伪造出巨大的 duration。
+          focus: document.hasFocus() ? 1 : 0,
+          vis: document.visibilityState,
+          drift: RT_BEAT.drift,
         });
       }
     });
@@ -185,7 +313,11 @@ try {
   function tick(ts) {
     if (last && !document.hidden && ts - last >= 400) {
       rtStall("ui.frame", "掉帧 " + Math.round(ts - last) + "ms", {
-        gap: Math.round(ts - last), hidden: false,
+        gap: Math.round(ts - last),
+        hidden: !!document.hidden,
+        focus: document.hasFocus() ? 1 : 0,
+        vis: document.visibilityState,
+        drift: RT_BEAT.drift,
       });
     }
     last = ts;
@@ -496,11 +628,11 @@ const CLIENT_ID = "p" + Math.random().toString(36).slice(2, 8);
 // ---------------------------------------------------------------------------
 // 任务台的跨窗口附件通道
 //
-// 任务台开着时，主界面的会话栏会被藏起来（会话都在任务台窗口里），所以
-// 「加入对话」不能只往本窗口的 S.attachments 里塞 —— 那是个看不见的地方。
-// 这条路只在任务台开着时才走（判据在 boardRouteAttach）：先广播（窗口开着
-// 就立刻到），同时写一份 localStorage 队列（窗口还没加载完 /
-// BroadcastChannel 不可用时靠它兜底，启动时读）。任务台没开时附件留在本地。
+// 独立任务台窗口开着时，用户看的是那个窗口，所以「加入对话」不能只往本窗口
+// 的 S.attachments 里塞 —— 那是另一个窗口看不见的地方。这条路只在任务台窗口
+// 开着时才走（判据在 boardRouteAttach）：先广播（窗口开着就立刻到），同时写
+// 一份 localStorage 队列（窗口还没加载完 / BroadcastChannel 不可用时靠它兜底，
+// 启动时读）。任务台没开时附件留在本地。
 // ---------------------------------------------------------------------------
 const BOARD_CH = (typeof BroadcastChannel === "function")
   ? new BroadcastChannel("agent-board") : null;
@@ -530,6 +662,30 @@ function boardLastGet() {
   } catch (e) { return null; }
 }
 
+//: 任务台里被「关闭会话」关掉的会话，`ws|sid` → 关闭时刻。
+//: 只描述"这个窗口现在想看哪些"，所以存浏览器而不是存工作区；会话文件一动不动，
+//: 从「历史会话」里点回来就把这一条抹掉。
+const BOARD_CLOSED_KEY = "agent_board_closed";
+
+/** 已关闭的会话表（`ws|sid` → 毫秒）。没有或坏了都返回空表。 */
+function boardClosedGet() {
+  try {
+    const o = JSON.parse(localStorage.getItem(BOARD_CLOSED_KEY) || "null");
+    return (o && typeof o === "object") ? o : {};
+  } catch (e) { return {}; }
+}
+
+/** 关掉（closed=true）或重新打开一个会话。两个窗口共用同一份表。 */
+function boardClosedSet(ws, sid, closed) {
+  if (!sid) return;
+  try {
+    const m = boardClosedGet();
+    const k = (ws || "") + "|" + sid;
+    if (closed) m[k] = Date.now(); else delete m[k];
+    localStorage.setItem(BOARD_CLOSED_KEY, JSON.stringify(m));
+  } catch (e) { /* 隐私模式写不进去：只是刷新后会话又回到列表，不算错 */ }
+}
+
 /**
  * 广播"模型变了"（模型是全局的，主窗口和任务台两个下拉是同一个设置）。
  * 两个窗口都会收到并重画；发的一方自己改完状态再发。
@@ -541,6 +697,18 @@ function boardSendModelChanged(r) {
     BOARD_CH.postMessage({ type: "model-changed",
                            model: (r && r.model) || S.model || "",
                            endpoint: (r && r.endpoint) || "" });
+  } catch (e) { /* 忽略：没有通道时只是另一侧不跟着变，不影响本次切换 */ }
+}
+
+/**
+ * 广播"上下文档位变了"（它也是全局的，跟模型同一个道理）。
+ * 不传参数（BroadcastChannel 收不到自己发的）—— 调用方先改自己的 S 再调它。
+ */
+function boardSendCompactModeChanged(r) {
+  try {
+    if (!BOARD_CH) return;
+    BOARD_CH.postMessage({ type: "compact-changed",
+      compact_mode: (r && r.compact_mode) || S.compactMode || "auto" });
   } catch (e) { /* 忽略：没有通道时只是另一侧不跟着变，不影响本次切换 */ }
 }
 
@@ -737,4 +905,330 @@ async function termCompleteInBox(inp, cwd, ws, onMulti, onEmpty) {
   }
   inp.setSelectionRange(inp.value.length, inp.value.length);
   return inp.value;
+}
+
+// ---------------------------------------------------------------------------
+// 附件：主界面与任务台共用的一整套
+//
+// 两个窗口加载的是同一个 index.html，这些函数在两边都在。真正需要分叉的只有
+// 两处 ——「chip 画进哪个容器」「上传落到哪个工作区」，都由参数给出。
+// 以前主界面 `30-chat.js` 与任务台 `37-detached.js` 各写一份，任务台那份落后：
+// 上传是裸 fetch 到工作区根目录、没有进度条（主界面有 taskStart 进度条）。
+// ---------------------------------------------------------------------------
+
+/** 附件列表 → 请求体里的四个数组（`send` 与 `dtQueueSendNow` 共用）。 */
+function splitAttachments(files) {
+  const list = Array.isArray(files) ? files : [];
+  return {
+    paths: list.filter((f) => f.kind === "file").map((f) => f.path),
+    dirs: list.filter((f) => f.kind === "dir").map((f) => f.path),
+    snippets: list.filter((f) => f.kind === "snippet").map((f) => ({
+      path: f.path, start_line: f.startLine, end_line: f.endLine, text: f.text,
+    })),
+    images: list.filter((f) => f.kind === "image").map((f) => f.dataUrl),
+  };
+}
+
+/** chip 和消息气泡里显示的名字。 */
+function attachLabel(a) {
+  if (a.kind === "image") return "🖼 " + a.name;
+  if (a.kind === "dir") return "📁 " + (a.name || baseName(a.path)) + "/";
+  if (a.kind === "snippet") {
+    return `📄 ${a.name || baseName(a.path)}:${a.startLine}-${a.endLine}`;
+  }
+  return "📎 " + (a.name || baseName(a.path));
+}
+
+/**
+ * 画一行附件 chip。`box` 不在（另一个窗口的那个容器）就直接返回。
+ * `onRemove(i)` 交给调用方 —— 移除之后往哪个容器重画，两个窗口不同。
+ */
+function paintAttachChips(box, list, onRemove) {
+  if (!box) return;
+  const arr = Array.isArray(list) ? list : [];
+  box.innerHTML = "";
+  if (!arr.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  arr.forEach((a, i) => {
+    const d = document.createElement("div");
+    d.className = "chip";
+    if (a.kind === "image" && a.dataUrl) {
+      const im = document.createElement("img");
+      im.className = "chip-img";
+      im.src = a.dataUrl;
+      im.alt = a.name || "";
+      d.appendChild(im);
+    }
+    const s = document.createElement("span");
+    s.textContent = attachLabel(a);
+    s.title = a.kind === "snippet"
+      ? `${a.path}:${a.startLine}-${a.endLine}`
+      : (a.path || a.name || "");
+    const x = document.createElement("button");
+    x.textContent = "✕";
+    x.title = "移除";
+    x.addEventListener("click", () => { if (onRemove) onRemove(i); });
+    d.appendChild(s);
+    d.appendChild(x);
+    box.appendChild(d);
+  });
+}
+
+// ---- 粘贴截图 ----
+// 剪贴板里的截图是没有路径的位图，只能转 base64 内联。先 canvas 缩到 1600px
+// 再编码 —— 4K 全屏截图原样 base64 有十几 MB，上游必然拒。
+const PASTE_IMG_MAX_SIDE = 1600;
+const PASTE_IMG_QUALITY = 0.85;
+
+/** File -> 缩放后的 data URL（统一 JPEG，截图场景够用且体积小）。 */
+function fileToScaledDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, PASTE_IMG_MAX_SIDE / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        const ctx = c.getContext("2d");
+        // JPEG 没有透明通道，先铺白底，免得带透明的图压出来是黑块
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(c.toDataURL("image/jpeg", PASTE_IMG_QUALITY));
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("图片解码失败")); };
+    img.src = url;
+  });
+}
+
+/**
+ * 输入框 Ctrl+V：剪贴板带图片就吃掉（preventDefault），逐张缩好交给 `onEach`。
+ * 纯文本不带图片时返回 0、不拦，浏览器默认粘贴照常。
+ * 返回处理了几张，调用方据此决定要不要重画 chip。
+ */
+async function pasteImageFiles(e, onEach) {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  const files = [];
+  for (const it of items) {
+    if (it.kind === "file" && (it.type || "").startsWith("image/")) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (!files.length) return 0;
+  e.preventDefault();
+  const stamp = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const tag = `${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}`;
+  for (let i = 0; i < files.length; i++) {
+    const name = `截图-${tag}${files.length > 1 ? "-" + (i + 1) : ""}.jpg`;
+    try {
+      await onEach(await fileToScaledDataUrl(files[i]), name);
+    } catch (err) {
+      toast("图片处理失败：" + err.message, true);
+    }
+  }
+  return files.length;
+}
+
+/**
+ * 把一批 drop / 选择框拿到的 File 挂进对话：图片走缩放内联，其余上传到
+ * `<ws>/.ai/uploads/` 再按路径引用。
+ *
+ * 为什么落在 `.ai/uploads/`：这是"发给 AI 看的一次性附件"，不是用户主动要存进
+ * 项目的东西。放工作区根目录会污染工程（任务台以前的落点就是根目录）。
+ * 文件名前加毫秒时间戳，避免不同批次互相覆盖。
+ *
+ * `opts.ws` 缺省取 `S.workspace`；`opts.repaint` 缺省 `renderAttachments`
+ * （任务台传 `dtRenderAttn` —— 它画在 `#dtAttn` 里）。
+ */
+async function attachFilesToChat(files, opts) {
+  const o = opts || {};
+  const arr = Array.from(files || []);
+  if (!arr.length) return;
+  const ws = String(o.ws || (typeof S !== "undefined" ? S.workspace : "") || "")
+    .replace(/[\\/]+$/, "");
+  const repaint = (typeof o.repaint === "function") ? o.repaint : renderAttachments;
+  const stamp = Date.now();
+  let okCount = 0, badCount = 0;
+
+  for (let i = 0; i < arr.length; i++) {
+    const f = arr[i];
+
+    // 图片：走缩放内联，跟粘贴同一条路
+    if ((f.type || "").startsWith("image/")) {
+      try {
+        const dataUrl = await fileToScaledDataUrl(f);
+        addImageAttachment(dataUrl, f.name || `图片-${stamp}-${i + 1}.jpg`);
+        okCount++;
+      } catch (e) {
+        toast("图片处理失败：" + (f.name || "") + "：" + e.message, true);
+        badCount++;
+      }
+      continue;
+    }
+
+    if (!ws) {
+      toast("请先打开一个工作区，再拖文件进来", true);
+      return;
+    }
+    const safe = (f.name || ("file-" + (i + 1))).replace(/[\\/:*?"<>|]/g, "_");
+    const dst = joinPath(joinPath(ws, ".ai"), joinPath("uploads", stamp + "-" + safe));
+
+    const tid = taskStart("上传 " + safe, "upload");
+    const r = await uploadWithProgress(f, dst, tid);
+
+    if (r.status === 401) { taskFail(tid, "登录已失效"); logout("登录已失效，请重新输入密码"); return; }
+    if (!r.ok) {
+      const msg = (r.data && r.data.error) || ("HTTP " + r.status);
+      taskFail(tid, msg);
+      toast("上传失败：" + safe + "：" + msg, true);
+      badCount++;
+      continue;
+    }
+    taskDone(tid, humanBytes(f.size));
+    // 附件记的是副本路径 —— 后端按这个路径读文件
+    addAttachment(dst, safe);
+    okCount++;
+  }
+
+  repaint();
+  if (okCount + badCount > 1) {
+    toast(`已加入 ${okCount} 个${badCount ? "，失败 " + badCount + " 个" : ""}`);
+  }
+}
+
+// ---- 会话元信息 ----
+// 同一个会话会在三处被画出来：主界面标签栏（25-tabs.js renderTabBar）、主界面
+// 会话弹窗（20-workspace.js mkRow）、任务台左栏（37-detached.js dtPaintList）。
+// 以前每处各推一遍「显示什么」，同一个会话能显示成三种样子 —— 标签栏没有模式
+// 图标、也没有"在等我答题"的标记；弹窗和任务台的条数文案各拼一份括号。
+// 判据收在这里一份，外壳和点击仍各建各的（标签是横排页签、弹窗是树行、任务台
+// 是带分组的大行，本来就不该共用 DOM）。
+
+/**
+ * 工作区路径的比对键：`/` 与 `\` 等价、忽略大小写、去掉尾部分隔符。
+ *
+ * 后端回来的 ws 是 `_STORES` 的键（`os.path.normcase` 过：Windows 上转小写、
+ * `/` 转 `\`），而前端 `S.trees` / 会话索引里存的是原始写法（`D:\workspace\demo`）。
+ * 不归一化直接拼键就永远对不上，表现是"明明在跑，标签栏不转、任务台不显示
+ * 耗时"。这条规则原先在 30-chat.js（activeNorm）和 37-detached.js（dtWsKey）
+ * 各写一份，现在只有这里一份，它们都转调。
+ */
+function wsNorm(p) {
+  return String(p || "")
+    .replace(/[\\/]+/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * 会话的一个"待答/在跑"复合键：`<归一化 ws>|<sid>`。
+ * 主界面拿它查全局 ask 快照（30-chat.js syncActiveSessions 落下的 `S.asks`）。
+ */
+function sessAskKey(sid, ws) {
+  return wsNorm(ws || (typeof S !== "undefined" ? S.workspace : "")) + "|" + (sid || "");
+}
+
+/**
+ * 模式 id → `{id, name, icon}`。
+ *
+ * 只读 S.agents（/api/modes 的清单），**不写死任何模式名** —— 加一个模式就是往
+ * src/modes/ 丢一个 json，这里跟着变。
+ * id 空串 = 会话没存过模式，按后端的语义落到默认模式（S.agentDefault），所以老
+ * 会话显示的是 🧭 标准而不是空白。
+ * 清单还没拿到（/api/modes 失败）时退回写死的 💬，至少不空一格。
+ *
+ * 原先是任务台的 dtModeOf，主界面标签栏要显示模式图标后挪到这里。
+ */
+function modeOf(id) {
+  const list = (typeof S !== "undefined" && S.agents) || [];
+  if (!list.length) return { id: "", name: "", icon: "💬" };
+  const want = id
+    || (typeof modeDefault === "function" ? modeDefault() : "")
+    || (typeof S.agentDefault === "string" ? S.agentDefault : "");
+  const m = want ? list.find((x) => x.id === want) : null;
+  return m || list[0] || { id: "", name: "", icon: "💬" };
+}
+
+/**
+ * 一条会话在列表 / 标签上该显示什么。
+ *
+ * 入参是**规范字段**，调用方从自己那坨数据里挑出来，别把整条塞进来：
+ *   `{id, title, agent, running, ask, messages, tokens, cacheRatio}`
+ * 缺的按"没有"处理：标题空退回 id，tokens 没给就不显示 tk 那一截（任务的
+ * `/api/sessions` 只给条数，弹窗那份才有 tk / 命中率）。
+ *
+ * 返回：
+ *   `name`   显示名；`mode` `{id,name,icon}`（没存过模式 → 默认模式）；
+ *   `count`  统计文案（一个都没聊过时是空串）；`running` / `ask` 布尔。
+ */
+function sessMeta(s) {
+  const d = s || {};
+  const n = Number(d.messages || 0);
+  const tk = Number(d.tokens || 0);
+  let count = n > 0 ? n + " 条" : "";
+  if (tk > 0) count += (count ? " · " : "") + fmtNum(tk) + " tk";
+  const cr = Number(d.cacheRatio || 0);
+  if (cr > 0) count += (count ? " · " : "") + "命中 " + Math.round(cr * 100) + "%";
+  return {
+    name: String(d.title || d.id || ""),
+    mode: modeOf(d.agent),
+    count: count,
+    running: !!d.running,
+    ask: !!d.ask,
+  };
+}
+
+/**
+ * 下一帧再跑（一次 rAF，不用双帧）；`fn` 抛错只打日志，不打断别人的帧回调。
+ * 切会话时那些「跟在首屏后面重画」的面板用它 —— 见 25-tabs.js switchTab。
+ */
+function afterFrame(fn) {
+  if (typeof requestAnimationFrame !== "function") { try { fn(); } catch (e) { } return; }
+  requestAnimationFrame(() => { try { fn(); } catch (e) { console.warn("afterFrame", e); } });
+}
+
+/**
+ * 拉一个会话的历史：主界面 `paintHistoryInto`（30-chat.js）和任务台
+ * `dtLoadHistory`（37-detached.js）共用这一份请求与归属校验。
+ *
+ * 为什么要合：两边骨架逐行同构，只有两处口径真的不同 ——
+ *   1. `strict`：任务台要求后端**必须**报 ws（空 ws 也算对不上，见它原来的注释
+ *      "老写法把「后端没说是谁的」当成放行，于是别的会话的历史被铺进当前标签"）；
+ *      主界面一直是宽松的（`r.ws` 有值才比），历史数据兼容，这里保持不动。
+ *   2. `stale`：主界面比"标签还在不在"，任务台比"当前选中项还是不是它"。
+ * 其余（URL 拼法、not_found、wsNorm 比对、吞异常）只有一份。
+ *
+ * 返回 `{ok:true, r}` 或 `{ok:false, reason}`，reason 取值：
+ *   `nosid` / `fail`（请求抛错）/ `stale`（期间切走了）/ `notfound` / `nows` /
+ *   `ws`（后端报的归属和请求的不一致）。**文案与状态清理留给调用方** ——
+ *   两边的 toast 措辞、要清哪些字段本来就不一样。
+ */
+async function loadSessionHistory(o) {
+  const opt = o || {};
+  const sid = opt.sid || "";
+  const ws = opt.ws || "";
+  if (!sid) return { ok: false, reason: "nosid" };
+  let r = null;
+  try {
+    r = await api("/api/session?sid=" + encodeURIComponent(sid)
+      + "&tail=" + (opt.tail || 20), undefined, { ws: ws });
+  } catch (e) {
+    return { ok: false, reason: "fail", error: e };
+  }
+  if (typeof opt.stale === "function" && opt.stale()) return { ok: false, reason: "stale" };
+  if (r && r.not_found) return { ok: false, reason: "notfound", r: r };
+  // strict 才把"后端没报归属"当失败；宽松口径下没有归属可比，放行是原来的行为
+  if (opt.strict && ws && r && !r.ws) return { ok: false, reason: "nows", r: r };
+  if (r && r.ws && wsNorm(r.ws) !== wsNorm(ws)) return { ok: false, reason: "ws", r: r };
+  return { ok: true, r: r };
 }

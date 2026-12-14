@@ -1,4 +1,4 @@
-"""插件数据目录：**统一落在 `<工作区>/.ai/temp/<插件名>/`**。
+"""插件数据目录：**统一落在 `<应用根>/history/<工作区名>/temp/<插件名>/`**。
 
 以前每个插件各写各的，同一个工作区里散着三处：
 
@@ -9,15 +9,15 @@
 后果是：想清缓存得记三个位置；`.gitignore` 也得一处一处补；漏一个就把十几 MB
 的 tasks.json 提交上去。现在统一成一棵：
 
-    <工作区>/.ai/temp/gradle_tools/     tasks.json / recent.json / run.log / device.json
-    <工作区>/.ai/temp/logcat/           current.log / ps.txt / snapshot.json / state.json
-    <工作区>/.ai/temp/launcher/         scripts.json
+    history/gp/temp/gradle_tools/     tasks.json / recent.json / run.log / device.json
+    history/gp/temp/logcat/           current.log / ps.txt / snapshot.json / state.json
+    history/gp/temp/launcher/         scripts.json
 
 `temp` 这个名字是给用户看的：**里面全是可重建的东西** —— 任务列表能重列、
 日志能重抓、脚本记录没了只是少个历史。整个目录随时可以删。
 
-放在 `.ai/` 下面还顺带解决了一件事：`.ai/` 本来就在 `.gitignore` 里（"工作区私有
-数据"），不用再为每个插件补规则。
+数据根由 `wshome.home(工作区)` 定（本地 / 远程同一个树），插件这边不用再操心
+远程标识是不是协议串。
 
 `migrate` / `migrate_file` 负责把老位置的东西搬过来。**只搬一次、只在新位置还空着
 时搬**：用户已经在用的历史不该因为改个路径就丢。搬不动（占用 / 权限）也不报错 ——
@@ -32,8 +32,8 @@ try:                                  # 与 wspath 一样兜一下：单独跑�
 except Exception:                     # noqa: BLE001
     _ssh = None
 
-#: 所有插件数据目录的根（相对工作区）
-TEMP_DIR = os.path.join(".ai", "temp")
+#: 所有插件数据目录的根（相对 `wshome.home(工作区)`）
+TEMP_DIR = "temp"
 
 #: 已经搬过的目标目录 —— `migrate` 会被调用方高频调用（每次取路径都会调），
 #: 不能每次都去 listdir。进程内记着就够：迁移本来就是一锤子买卖。
@@ -41,24 +41,23 @@ _DONE = set()
 
 
 def local_base(workspace) -> str:
-    """工作区里本地可写数据的根：远程 → `<应用根>/remote/<名>`，本地 → 原样。
+    """工作区数据根：`<应用根>/history/<工作区名>`，本地 / 远程同一个树。
 
-    远程标识 `ssh://u@h/D:/workspace/jv` 拿去 os.path.join 会在本机造出
-    `<应用根>/ssh:/user@host:22/D:/workspace/jv/.ai/…` 的残骸目录
-    （macOS 上 `ssh://` 与 `ssh:/` 是同一棵树）。判定在
-    `ssh_workspace.local_base`，这里只做「拿不到就按原样」的兜底。
+    远程标识 `ssh://u@h/D:/workspace/jv` 是协议串不是路径，拿去 os.path.join 会在
+    本机造出 `ssh:/user@host:22/D:/workspace/jv/…` 的残骸目录。换名在 `wshome.home`，
+    这里只做「拿不到就按原样」的兜底。
     """
     ws = str(workspace or "").strip()
     if not ws or _ssh is None:
         return ws
     try:
-        return _ssh.local_base(ws)
+        return _ssh.data_root(ws)
     except Exception:                 # noqa: BLE001  判不出来就按原样拼，别让取路径失败
         return ws
 
 
 def data_dir(workspace, plugin) -> str:
-    """`<工作区>/.ai/temp/<插件名>/`。工作区为空 → 空串（调用方自己决定怎么办）。
+    """`<应用根>/history/<工作区名>/temp/<插件名>/`。工作区为空 → 空串（调用方自己决定怎么办）。
 
     只算路径，**不建目录**：读的时候路径不存在是正常情况（那就是"还没有数据"）。
     """

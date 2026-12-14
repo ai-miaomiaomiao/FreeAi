@@ -829,6 +829,46 @@ async function gitDoDiscardAll() {
 // 视图初始化 / 挂载
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 编辑区那块空白（进 git 视图时摆上、离开时收掉）
+// ---------------------------------------------------------------------------
+//
+// git 视图下右边该是空的：左栏是仓库 / 改动列表，编辑区跟它没有对应关系。
+// 以前这里什么都不做，于是从文件、或从 svn 对比切过来时右边还挂着上一屏的
+// 内容（旧对比 / 旧文件 / "点左侧文件…"提示），看着像视图没切干净。
+//
+// 借的是内核 openEditorDiff 那条「插件独占编辑区」的现成通道：空白由 paint 把
+// 上次的对比 DOM 清空得到，此时 ED_SHOW_DIFF 为真，内核的 diff-mode 顺手把编辑
+// 器顶栏和文件标签条一起藏掉，视觉上就是纯空白。不给内核加"空白态"。
+//
+// 只认自己摆的那一块：内核的 ED_DIFF 是各插件共用的槽位（svn / dirsync 也往里
+// 塞），判「有没有 ED_DIFF」会把别人的面板一起关掉，所以比的是 paint 引用。
+// 必须是**固定的**函数引用，每次现造闭包会让 === 永远为假。
+const GIT_BLANK_PAINT = (box) => { box.innerHTML = ""; };
+
+/** 编辑区那块空白是不是本插件摆的。 */
+function gitBlankShown() {
+  return !!(typeof ED_SHOW_DIFF !== "undefined" && ED_SHOW_DIFF &&
+    typeof ED_DIFF !== "undefined" && ED_DIFF && ED_DIFF.paint === GIT_BLANK_PAINT);
+}
+
+/** 收起本插件摆的空白（离开 git 视图 / 切工作区都走这里）。
+ *  和 closeEditorDiff 对称：内核负责把编辑区重画回普通文件或空态。 */
+function gitHideBlankPane() {
+  if (gitBlankShown() && typeof closeEditorDiff === "function") closeEditorDiff();
+}
+
+/** 进 git 视图时把编辑区摆成一块空白。幂等：已经是空白就不动。
+ *
+ *  别人开着的对比（svn 的 diff、dirsync）在这里会被顶掉 —— 和 svn 那边
+ *  svnBlankDiffPane 的取舍一致：进哪个视图，编辑区就归哪个视图。
+ *  正常也轮不到顶：离开对方视图时它的 onhide 已经收掉了。 */
+function gitBlankDiffPane() {
+  if (typeof openEditorDiff !== "function") return;
+  if (gitBlankShown()) return;
+  openEditorDiff("", GIT_BLANK_PAINT);
+}
+
 function initGitView() {
   gitEnsureView();
   const on = (id, fn) => {
@@ -906,6 +946,9 @@ function initGitView() {
   // 切工作区：折叠 / 勾选存的是绝对路径，跨工作区留着就是埋雷；树和快照
   // 按工作区各留一份（见 gitSwapWs），切回来先画缓存、后台再补。
   WS_HANDLERS.git = () => {
+    // 切工作区（含切到非 git 的工作区）时那块空白要收掉：它摆的是上一个
+    // 工作区的"空"，留着就是拿旧状态当新工作区的。
+    gitHideBlankPane();
     gitSwapWs();
     GIT_EPOCH += 1;
     if (GIT_STALE.timer) { clearTimeout(GIT_STALE.timer); GIT_STALE.timer = null; }
@@ -930,6 +973,10 @@ function initGitView() {
     // 结果，而 fresh 会强制同步重算（AOSP 20~30 秒），正好抵消掉"切过去秒开"。
     refreshGit(true, false);
   };
+
+  // 首屏如果直接落在 git 视图（上次退出就停在这儿），启动流程不一定走
+  // switchView 的 onshow，右边会留着内核的文件或空态。这里补一次，幂等。
+  gitBlankDiffPane();
 }
 
 /** ⚙：显示选项。 */
@@ -1073,9 +1120,15 @@ viewRegister({
   // 不带 fresh：后端有快照就直接给现成的（"打开即用"），没有就现算；
   // 有旧快照时它会先返回旧的再后台补，比对着"扫描中…"干等强。
   onshow: () => {
+    // 先把右边摆成空白（"这一格现在归 git"），再刷左栏。
+    gitBlankDiffPane();
     gitWarm();
     refreshGit(true);
   },
+  // 左栏切走就把那块空白一起收掉：编辑区不是 git 的领地了，
+  // 留着空白等于把上一个视图的状态挂在这儿。只收本插件摆的那一块
+  // （gitBlankShown 比的是 paint 引用），svn / dirsync 的对比不归这里管。
+  onhide: () => gitHideBlankPane(),
 });
 
 // 文件树右键：`Git ▸`

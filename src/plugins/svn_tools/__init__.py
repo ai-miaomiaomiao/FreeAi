@@ -51,76 +51,12 @@ VIEWS = [
 # 前端资源（放 svn_tools/web/ 下）
 WEB = {"js": ["svn.js"]}
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "svn",
-#         "description": (
-#             "执行 SVN 操作。"
-#             "status 看本地改动（含未纳入版本的、属性变更）；diff 看具体差异；"
-#             "info 看工作副本对应的远程地址；log 看提交历史；cat 看某版本的原始内容；"
-#             "add 纳入新文件；revert 撤销本地改动；commit 提交；"
-#             "update 更新；ignore 写 svn:ignore；cleanup 清理（解锁/断事务）；"
-#             "delete 从版本控制删除（可保留本地文件）。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "action": {
-#                     "type": "string",
-#                     "enum": ["status", "diff", "info", "log", "cat", "add",
-#                              "revert", "commit", "update", "switch", "ignore",
-#                              "cleanup", "delete", "expand",
-#                              "clean_scan", "clean_remove", "revert_all"],
-#                     "description": "要做的操作",
-#                 },
-#                 "to": {
-#                     "type": "string",
-#                     "description": "switch 的目标 URL（支持 ^/branches/xxx 这种"
-#                                    "仓库内相对写法）；其它 action 忽略",
-#                 },
-#                 "path": {"type": "string",
-#                          "description": "目标路径，默认当前工作区"},
-#                 "targets": {
-#                     "type": "array", "items": {"type": "string"},
-#                     "description": "add/revert/commit/update/delete 针对的具体路径，"
-#                                    "不填则整个 path",
-#                 },
-#                 "message": {"type": "string", "description": "commit 的提交说明"},
-#                 "allow_empty_message": {
-#                     "type": "boolean",
-#                     "description": "commit 允许空提交说明（默认不允许；开了会加 --force-log）",
-#                 },
-#                 "name": {"type": "string",
-#                          "description": "ignore 要忽略的名字（不是完整路径）"},
-#                 "detach": {"type": "boolean",
-#                            "description": "ignore 时顺便把它从版本控制里摘掉"
-#                                           "（已经纳入版本的光加忽略没用）"},
-#                 "keep_local": {"type": "boolean",
-#                                "description": "delete 时保留本地文件，只摘除版本控制"},
-#                 "limit": {"type": "integer", "description": "log 取几条，默认 10"},
-#                 "include_ignored": {"type": "boolean",
-#                                     "description": "status 是否包含被忽略的文件"},
-#                 "hide_unversioned": {"type": "boolean",
-#                                      "description": "status 不显示未纳入版本的文件"},
-#                 "exclude_dirs": {
-#                     "type": "array", "items": {"type": "string"},
-#                     "description": "探测工作副本 / 展开目录时跳过这些目录名"
-#                                    "（如 build、node_modules）",
-#                 },
-#             },
-#             "required": ["action"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "svn",
         "description": (
-            "Run SVN operations. The action param says what each one does — status includes unversioned files and property changes."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -131,41 +67,37 @@ SCHEMA = {
                              "revert", "commit", "update", "switch", "ignore",
                              "cleanup", "delete", "expand",
                              "clean_scan", "clean_remove", "revert_all"],
-                    "description": "status = status incl. unversioned; diff = uncommitted diff; info / log / cat = read; add = schedule for add; revert = undo local changes; revert_all = undo everything; commit / update / switch = server ops; ignore = set svn:ignore; cleanup = clear the lock; delete = remove a path; expand = expand external keywords; clean_scan / clean_remove = list / delete unversioned files.",
+                    "description": "",
                 },
                 "to": {
                     "type": "string",
-                    "description": "switch target URL (supports repo-relative forms like ^/branches/xxx); "
-                                   "ignored by other actions",
+                    "description": "",
                 },
                 "path": {"type": "string",
-                         "description": "Target path, default the current workspace"},
+                         "description": ""},
                 "targets": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Specific paths for add/revert/commit/update/delete; **pass an empty array** = the whole path",
+                    "description": "",
                 },
-                "message": {"type": "string", "description": "Commit message for commit"},
+                "message": {"type": "string", "description": ""},
                 "allow_empty_message": {
                     "type": "boolean",
-                    "description": "commit: allow an empty message (not allowed by default; enabling adds "
-                                   "--force-log)",
+                    "description": "",
                 },
                 "name": {"type": "string",
-                         "description": "ignore: the name to ignore (not a full path)"},
+                         "description": ""},
                 "detach": {"type": "boolean",
-                           "description": "ignore also removes it from version control (ignoring an "
-                                          "already versioned file does nothing)"},
+                           "description": ""},
                 "keep_local": {"type": "boolean",
-                               "description": "delete: keep the local file, only drop version control"},
-                "limit": {"type": "integer", "description": "log: how many entries, default 10"},
+                               "description": ""},
+                "limit": {"type": "integer", "description": ""},
                 "include_ignored": {"type": "string",
-                                    "description": "status/clean: \"\" = the action's default (status off, clean on), \"true\" / \"false\" override it"},
+                                    "description": ""},
                 "hide_unversioned": {"type": "boolean",
-                                     "description": "status: hide unversioned files"},
+                                     "description": ""},
                 "exclude_dirs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Directory names to skip when probing working copies / expanding "
-                                   "directories (e.g. build, node_modules)",
+                    "description": "",
                 },
             },
             "required": ["action", "to", "path", "targets", "message", "allow_empty_message", "name", "detach", "keep_local", "limit", "include_ignored", "hide_unversioned", "exclude_dirs"],
@@ -696,6 +628,7 @@ def _status_compute(args: dict, ctx: dict) -> dict:
                 "data": {"entries": [], "tree": [], "counts": {},
                          "partial": bool(failed), "failed_roots": failed,
                          "wc_age": age,
+                         "remote": _svn.is_remote(target),
                          "wcs": [r0["root"] for r0 in roots]}}
 
     tree = _svn.build_tree(ents, tree_roots)
@@ -727,6 +660,7 @@ def _status_compute(args: dict, ctx: dict) -> dict:
         "data": {"entries": brief, "tree": tree, "counts": counts,
                  "partial": bool(failed), "failed_roots": failed,
                  "wc_age": age,
+                 "remote": _svn.is_remote(target),
                  "wcs": [r0["root"] for r0 in roots]},
     }
 
@@ -1438,23 +1372,21 @@ def _parse_unified(out: str, fallback_file: str = "") -> list:
 #
 # svn diff 的顺序是「先 - 后 +」，一段注释替换定时器这种改动中间夹一行 ctx
 # 就会被切成两块：界面上绿块在上、红块在下，看着像两处互不相干的改动。
-# 这个值必须和前端 svn.js 的 `SVN_BLOCK_CTX` 一致 —— 两边用同一套顺序给块
-# 编号，规矩一变，界面第几块的箭头就对不上后端还原的第几块，点 ◀ 会还错行。
+# 这个值曾经要和前端 `svn.js` 的 `SVN_BLOCK_CTX` 对齐（配对是前端自己算的）。
+# 现在配对搬到后端 `_pair_hunk`，切段与编号只剩 `_hunk_segs` 一份 —— 但
+# `revert_hunk` 的块序号仍由它决定，动这里等于动「界面上第几块的 ◀」。
 BLOCK_MERGE_CTX = 3
 
 
-def _hunk_blocks(hunk: dict) -> list:
-    """把一个 hunk 切成一块块改动（「改动簇」），并算出它们在本地的位置。
+def _hunk_segs(hunk: dict) -> list:
+    """把一个 hunk 切成「上下文段 / 改动段」，行号在切的时候就推进完。
 
-    返回 `[{newStart, del, add, segs:[{newStart, del, add}]}]`：
+    返回 `[{"ctx":[{txt, old, cur}]} | {"del": [...], "add": [...],
+    "oldAt": ..., "newAt": ...}]`，段内行号 1-based。
 
-    - `segs` 是这块里的每一段改动（连续的 `-` 紧跟连续的 `+`），按文件顺序；
-      两段之间隔着不超过 `BLOCK_MERGE_CTX` 行未改动内容，所以**块内各段在
-      本地文件里不连续**，还原必须逐段替换（见 `do_revert_hunk`）。
-    - 顶层 `newStart` / `del` / `add` 是第一段的位置和整块的合计内容，
-      1-based；纯删除时 `newStart` 是插入点。
-
-    前端 `svnPairHunk` 用同一套规则、同一个顺序编号。
+    **`_hunk_blocks`（还原哪一块）和 `_pair_hunk`（并排渲染）必须共用这一份**：
+    两者都靠这里的顺序数行号、给块编号，界面上第几块的 ◀ 才会落在后端还原的
+    第几块上。各写一遍，等于把「点一下改错行」埋进两次独立改动之间。
     """
     m = re.match(r"^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@",
                  hunk.get("header") or "")
@@ -1462,8 +1394,6 @@ def _hunk_blocks(hunk: dict) -> list:
     new_no = int(m.group(2)) if m else 0
 
     lines = hunk.get("lines") or []
-
-    # 先切成段：上下文段 / 改动段。行号在这里一次推进完，后面只是搬运。
     segs = []
     i = 0
     while i < len(lines):
@@ -1471,7 +1401,7 @@ def _hunk_blocks(hunk: dict) -> list:
         if t == " ":
             items = []
             while i < len(lines) and lines[i]["t"] == " ":
-                items.append(lines[i]["s"])
+                items.append({"txt": lines[i]["s"], "old": old_no, "cur": new_no})
                 old_no += 1
                 new_no += 1
                 i += 1
@@ -1492,6 +1422,23 @@ def _hunk_blocks(hunk: dict) -> list:
             new_no += 1
             i += 1
         segs.append({"del": dels, "add": adds, "oldAt": old_at, "newAt": new_at})
+    return segs
+
+
+def _hunk_blocks(hunk: dict) -> list:
+    """把一个 hunk 切成一块块改动（「改动簇」），并算出它们在本地的位置。
+
+    返回 `[{newStart, del, add, segs:[{newStart, del, add}]}]`：
+
+    - `segs` 是这块里的每一段改动（连续的 `-` 紧跟连续的 `+`），按文件顺序；
+      两段之间隔着不超过 `BLOCK_MERGE_CTX` 行未改动内容，所以**块内各段在
+      本地文件里不连续**，还原必须逐段替换（见 `do_revert_hunk`）。
+    - 顶层 `newStart` / `del` / `add` 是第一段的位置和整块的合计内容，
+      1-based；纯删除时 `newStart` 是插入点。
+
+    切段与行号推进在 `_hunk_segs` 里，和 `_pair_hunk` 共用同一份。
+    """
+    segs = _hunk_segs(hunk)
 
     # 再合成块：夹在两段改动之间、且不超过 BLOCK_MERGE_CTX 行的那几行 ctx
     # 留在同一块里，红绿两半因此紧挨着。
@@ -1639,6 +1586,106 @@ def do_revert_hunk(args: dict, ctx: dict) -> dict:
             "data": {"path": path, "hunk": hi, "block": bi}}
 
 
+def _pair_hunk(hunk: dict) -> list:
+    """把一个 hunk 摊成并排视图的**一行一对**。
+
+    返回 `[{l, ln, r, rn, lt, rt, blkCtx?, start?, span?}]`：`l` / `r` 是两侧
+    文本（对边没有这一行时是 None），`ln` / `rn` 是两侧行号（没有则 0），
+    `lt` / `rt` ∈ `ctx` / `del` / `add` / `empty`。`start` 标出改动块首行、
+    `span` 是该块行数（界面按块挂「◀ 还原这一处」），`blkCtx` 是块内夹着的
+    上下文行，给它们上浅底把红绿连成一片。
+
+    这段逻辑原先在前端（`svn.js` 的 `svnPairHunk`）。搬到后端是因为染色也得
+    在这一趟做完：染色插件吃的是**整段文本**，而整段只有按配好对的行拼出来，
+    才和界面逐行严格对齐。前端先铺纯文本、等 token 回来再逐行刷 innerHTML，
+    就是那次「点开先黑后彩」的全量二次重排 —— 长文件上肉眼可见。
+    """
+    segs = _hunk_segs(hunk)
+    rows = []
+    blocks = []
+    cur = None                          # 当前块的行（引用同一批 row 对象）
+    for k, s in enumerate(segs):
+        if "ctx" in s:
+            # 夹在两段改动之间、且不超过 BLOCK_MERGE_CTX 行的 ctx 留在同一块里，
+            # 红绿两半才紧挨着 —— 判据与 `_hunk_blocks` 完全一致。
+            between = (0 < k < len(segs) - 1
+                       and "ctx" not in segs[k - 1] and "ctx" not in segs[k + 1])
+            join = cur is not None and between and len(s["ctx"]) <= BLOCK_MERGE_CTX
+            if not join:
+                cur = None
+            for c in s["ctx"]:
+                r = {"l": c["txt"], "ln": c["old"], "r": c["txt"], "rn": c["cur"],
+                     "lt": "ctx", "rt": "ctx"}
+                if join:
+                    r["blkCtx"] = True
+                    cur.append(r)
+                rows.append(r)
+            continue
+        if cur is None:
+            cur = []
+            blocks.append(cur)
+        dels, adds = s["del"], s["add"]
+        for j in range(max(len(dels), len(adds))):
+            has_l, has_r = j < len(dels), j < len(adds)
+            r = {"l": dels[j] if has_l else None,
+                 "ln": (s["oldAt"] + j) if has_l else 0,
+                 "r": adds[j] if has_r else None,
+                 "rn": (s["newAt"] + j) if has_r else 0,
+                 "lt": "del" if has_l else "empty",
+                 "rt": "add" if has_r else "empty"}
+            rows.append(r)
+            cur.append(r)
+
+    # 块首行打标：界面在块的中缝放「◀ 还原这一处」。`span` 记整块行数（含并进来
+    # 的 ctx），箭头要落在**整块正中**而不是首行居中 —— 删 13 行增 3 行这种大块，
+    # 贴首行看着就是「偏上去没对齐」。
+    for blk in blocks:
+        blk[0]["start"] = True
+        blk[0]["span"] = len(blk)
+    return rows
+
+
+# 和编辑器（80-editor.js 的 HL_LIMIT / HL_TOKEN_LIMIT）保持同一组上限：
+# 同一个文件在编辑器里不染、在对比里染了，反而显得两边不一致。
+# 超限就不染，退纯文本 —— 颜色是装饰，丢了不影响 diff 本身。
+SVN_HL_TEXT_LIMIT = 120000
+SVN_HL_TOKEN_LIMIT = 20000
+
+
+def _hl_side(path: str, text: str):
+    """一侧整段文本的 token 表；不适用或失败一律返回 None。
+
+    染色不是 svn 的事：它由独立插件（cfamily_colorize 之类）通过 `EXPOSE`
+    声明 `highlight`，由内核汇总成 `agent_plugins.editor()["highlight"]` 那张
+    `{扩展名: {plugin, func}}` 表。这里只做「查表 → call_exposed」，不自己分词、
+    也不认识任何语言的语法 —— svn 插件因此不必知道是谁在给它上色。
+
+    一次给整段：并排视图动辄几百行，按行调用就是几百次跨插件调用。
+    """
+    if not text or len(text) > SVN_HL_TEXT_LIMIT:
+        return None
+    m = re.search(r"\.([A-Za-z0-9+]+)$", path or "")
+    if not m:
+        return None
+    try:
+        import agent_plugins as _ap     # 延迟导入：内核初始化的时机不由这边决定
+        hit = (_ap.editor().get("highlight") or {}).get(m.group(1).lower())
+        if not (hit and hit.get("plugin") and hit.get("func")):
+            return None
+        ok, res = _ap.call_exposed(hit["plugin"], hit["func"],
+                                   {"code": text, "path": path})
+        if not ok or not isinstance(res, dict):
+            return None
+        tokens = res.get("tokens") or []
+        # token 太多时拼出来的 DOM 比纯文本更卡（编辑器那边同样的取舍）
+        if not tokens or len(tokens) > SVN_HL_TOKEN_LIMIT:
+            return None
+        return tokens
+    except BaseException:
+        # 装饰性能力，任何异常都当「这个文件不染色」，不许把 diff 一起带崩
+        return None
+
+
 def do_diff_text(args: dict, ctx: dict) -> dict:
     r"""结构化 diff：给界面渲染用（`do_diff` 返回的是给人读的文本）。
 
@@ -1682,6 +1729,27 @@ def do_diff_text(args: dict, ctx: dict) -> dict:
                 kept.append(h)
                 left -= len(h["lines"])
             f["hunks"] = kept
+
+    # 并排视图要的两样东西在这里一起算出来：配好对的行 + 两侧的 token。
+    # 二者必须同源 —— token 的偏移是相对**整段文本**的，而整段只有按配好的行
+    # 拼才和界面逐行对齐；拆成两次请求的话，前端得自己再拼一遍文本、回来后
+    # 逐行刷 innerHTML，那次全量二次重排就是「点开先黑后彩」的来源。
+    for f in files:
+        for h in f["hunks"]:
+            h["rows"] = _pair_hunk(h)
+        rows_all = [r for h in f["hunks"] for r in h["rows"]]
+        # 拼法要和界面上一行一格严格对应：每行一个元素、以 \n 相连；对边没有
+        # 行（纯增 / 纯删的短侧）也占一个空行 —— 少一行，后面所有人的字符偏移
+        # 都整体错位，颜色会串到别的行上。
+        ltext = "\n".join("" if r["l"] is None else str(r["l"]) for r in rows_all)
+        rtext = "\n".join("" if r["r"] is None else str(r["r"]) for r in rows_all)
+        # 长度回给前端自检：它要按同样规则再拼一遍来拿每行的字符区间，
+        # 两边一旦拼法漂了，宁可整侧不染色也不能串色。
+        f["llen"] = len(ltext)
+        f["rlen"] = len(rtext)
+        side = f.get("file") or target
+        f["ltokens"] = _hl_side(side, ltext)
+        f["rtokens"] = _hl_side(side, rtext)
 
     binary = [os.path.basename(f["file"]) for f in files if f.get("binary")]
 
@@ -2622,6 +2690,39 @@ def _plan_cmd(exe: str, params: list) -> str:
     return " ".join([_plan_quote(exe)] + [_plan_quote(p) for p in params])
 
 
+def _plan_env(target: str) -> dict:
+    """拼 plan 命令时的「在哪台机器上跑」环境：本机 / 远程。
+
+    换三样东西，缺一样命令就废：
+      · `exe` —— 本地用 `_svn_exe()` 的绝对路径（TortoiseSVN 装完不写 PATH）；
+        远程只能用服务器 PATH 里的 `svn`，本机那个路径在那台机器上不存在。
+      · `arg` —— `ssh://…` 是**本机**的标识，svn 不认（远程实测报
+        `svn: warning: W170000: Unrecognized URL scheme`），必须翻成服务器
+        本机路径（`D:/workspace/gu` / `/work/bsp/demo_p_v`）。
+      · `sep` —— `_plat.cmd_sep()` 给的是**本机**的（macOS 上是 `;`），
+        远程 Windows 的 cmd.exe 只认 `&`；拿错一个，几十个副本的批次全废。
+
+    `name` 也必须拿转换后的路径取：对 `ssh://host:22/D:/workspace/gu` 直接
+    normpath 再 basename 得到的是 `D:`，echo 出来分不清是哪一批。
+    """
+    rc = _svn.remote_ctx(target)
+    if not rc:
+        return {"remote": False, "exe": _svn_exe(), "sep": _plat.cmd_sep(),
+                "arg": lambda p: p,
+                "name": lambda p: os.path.basename(os.path.normpath(p)) or p}
+
+    def plain(p):
+        return _svn.to_plain(p)
+
+    def name(p):
+        s = plain(p)
+        return os.path.basename(os.path.normpath(s)) or s
+
+    win = bool(_svn._shell_of(rc["cfg"]).get("win"))
+    return {"remote": True, "exe": "svn", "sep": "&" if win else ";",
+            "arg": plain, "name": name}
+
+
 def _plan_sep() -> str:
     """多条命令串成一行时的分隔符。
 
@@ -2632,9 +2733,13 @@ def _plan_sep() -> str:
     return _plat.cmd_sep()
 
 
-def _plan_join(cmds: list) -> list:
-    """把若干条命令按长度切成几批，每批内部用分隔符串成一条。"""
-    sep = _plan_sep()
+def _plan_join(cmds: list, sep: str = "") -> list:
+    """把若干条命令按长度切成几批，每批内部用分隔符串成一条。
+
+    `sep` 由调用方从 `_plan_env()` 取 —— 远程可能是另一台机器，本机的分隔符
+    在那边未必认。
+    """
+    sep = sep or _plan_sep()
     out, cur = [], ""
     for c in cmds:
         cand = c if not cur else cur + sep + c
@@ -2655,8 +2760,9 @@ def _svn_plan(args: dict, ctx: dict, action: str) -> dict:
     全是绝对路径，cwd 只用来给终端定个落点，所以没必要一批一个。
     """
     target = _target(args, ctx)
-    exe = _svn_exe()
-    cwd = _cwd_of(target)
+    env = _plan_env(target)          # 本机 / 远程：svn 名字、路径翻译、分隔符
+    exe = env["exe"]
+    cwd = _cwd_of(target)            # 远程保持 ssh:// 原串：终端靠它落到那台机器
     if action == "update":
         # `--accept postpone`：冲突不自动解决（跟 do_update 保持一致）。
         # 不写的话行为取决于用户的 ~/.subversion/config，配成 theirs-full
@@ -2669,9 +2775,10 @@ def _svn_plan(args: dict, ctx: dict, action: str) -> dict:
 
     # ---- 显式范围：只动那一处（右键菜单那条） --------------------------
     if not _multi_wc_allowed(args):
-        items = _targets(args, ctx)
-        name = os.path.basename(os.path.normpath(cwd)) or cwd
+        items = [env["arg"](p) for p in _targets(args, ctx)]
+        name = env["name"](cwd)
         return {"ok": True, "action": action, "cwd": cwd, "total": 1,
+                "remote": env["remote"],
                 "steps": [{"label": name,
                            "cmd": _plan_cmd(exe, [*params, *items])}],
                 "summary": "%s 1 处" % verb}
@@ -2687,13 +2794,16 @@ def _svn_plan(args: dict, ctx: dict, action: str) -> dict:
 
     singles = []
     for wc in wcs:
-        name = os.path.basename(os.path.normpath(wc)) or wc
+        name = env["name"](wc)
         # 每个副本前一行 echo 分隔：几十个仓库的输出连在一起，
         # 没有这行就分不清哪几行属于哪个模块。
-        singles.append("echo ==== %s ====" % name + _plan_sep()
-                       + _plan_cmd(exe, [*params, wc]))
+        # 分隔标记刻意不用 `echo ==== x ====`：zsh 会把 `====` 当 `=cmd`
+        # 展开成路径，直接报 `zsh:1: === not found`（用户实测）。`----` 在
+        # sh / zsh / cmd.exe 三边都是普通词，不会被任何一边特殊处理。
+        singles.append("echo ---- %s ----" % name + env["sep"]
+                       + _plan_cmd(exe, [*params, env["arg"](wc)]))
 
-    batches = _plan_join(singles)
+    batches = _plan_join(singles, env["sep"])
     steps = []
     for i, line in enumerate(batches, 1):
         steps.append({
@@ -2701,6 +2811,7 @@ def _svn_plan(args: dict, ctx: dict, action: str) -> dict:
                       else "全部 %d 个仓库" % len(wcs)),
             "cmd": line})
     res = {"ok": True, "action": action, "cwd": cwd, "total": len(wcs),
+           "remote": env["remote"],
            "steps": steps,
            "summary": "%s %d %s（%d 条命令）" % (verb, len(wcs), unit,
                                                len(steps))}

@@ -326,6 +326,131 @@ async function openPlugins() {
   openModal("插件", body);
 }
 
+/**
+ * 「插件」：左侧按插件列（显示文件夹名），右侧上半是这个插件登记的全部设置页、
+ * 下半是它注册的视图入口（活动栏上原有的、按 hidden 藏起来的、按工作区门控的
+ * 都列在这儿）。
+ *
+ * 左栏为什么是并集（PREFS_PAGES ∪ PLUGIN_VIEWS）而不是只列设置页：keymap /
+ * launcher 这类插件一个设置页都没有，它们的「快捷键」「脚本」本来只能从 ⚙
+ * 菜单底部进 —— 只按设置页列插件的话，那段菜单一删入口就彻底没了。
+ *
+ * 视图行不做取舍：`hidden`（脚本、快捷键）和 VIEW_GATE（本工作区不是那种
+ * 工程）的都照列，后者加一句原因后缀。这个弹窗是"这个插件能干什么"的全量
+ * 索引，不是活动栏的镜像。
+ *
+ * 内核不认识任何具体设置项（见 50-views.js 的 prefsRegister）—— 插件要加页
+ * 在自己 js 里调 prefsRegister 即可，这个函数一行都不用改。
+ *
+ * 页面的 render 每次切换都重新调用（清空右侧再渲染），所以配置在别处改过
+ * 也能看到最新值；render 抛异常只影响那一页，不至于让整个弹窗打不开。
+ */
+function openPluginPrefs() {
+  const off = (n) => (typeof PLUGIN_DISABLED !== "undefined"
+    && PLUGIN_DISABLED.has(String(n || "")));
+  const pages = (typeof PREFS_PAGES !== "undefined" ? PREFS_PAGES : [])
+    .filter((p) => p && !off(p.plugin));
+  const views = (typeof PLUGIN_VIEWS !== "undefined" ? PLUGIN_VIEWS : [])
+    .filter((v) => v && v.view && !off(v.plugin));
+
+  // 左栏顺序：先按视图（后端已按 `after` 排好，和活动栏一致，好找），
+  // 再补只有设置页、没有任何视图的插件。
+  const names = [];
+  for (const v of views) {
+    const n = String(v.plugin || "");
+    if (n && names.indexOf(n) < 0) names.push(n);
+  }
+  for (const p of pages) {
+    const n = String(p.plugin || "");
+    if (n && names.indexOf(n) < 0) names.push(n);
+  }
+
+  const body = document.createElement("div");
+  body.className = "prefsbox";
+  const nav = document.createElement("div");
+  nav.className = "prefsnav";
+  const pane = document.createElement("div");
+  pane.className = "prefspane";
+  body.appendChild(nav);
+  body.appendChild(pane);
+
+  if (!names.length) {
+    const tip = document.createElement("p");
+    tip.className = "muted";
+    tip.textContent = "还没有插件登记设置页或视图。插件加载时会自己登记，"
+      + "若刚启用插件，刷新页面后再看。";
+    pane.appendChild(tip);
+    openModal("插件", body);
+    return;
+  }
+
+  const show = (name, btn) => {
+    for (const b of nav.querySelectorAll("button")) b.classList.toggle("on", b === btn);
+    pane.innerHTML = "";
+
+    const mine = pages.filter((p) => String(p.plugin || "") === name);
+    for (const p of mine) {
+      // 多页才需要小标题：只有一页时标题和左栏插件名重复，白占一行。
+      if (mine.length > 1) {
+        const h = document.createElement("div");
+        h.className = "prefsviewtitle";
+        h.textContent = p.title;
+        pane.appendChild(h);
+      }
+      const box = document.createElement("div");
+      pane.appendChild(box);
+      try {
+        p.render(box);
+      } catch (e) {
+        const tip = document.createElement("p");
+        tip.textContent = "这一页渲染失败：" + (e.message || e);
+        box.appendChild(tip);
+      }
+    }
+
+    const mineViews = views.filter((v) => String(v.plugin || "") === name);
+    if (mineViews.length) {
+      const h = document.createElement("div");
+      h.className = "prefsviewtitle";
+      h.textContent = "面板入口";
+      pane.appendChild(h);
+      for (const v of mineViews) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "prefsviewrow";
+        if (typeof curView !== "undefined" && curView === v.view) {
+          b.classList.add("on");
+        }
+        const gated = (typeof VIEW_GATE !== "undefined" && VIEW_GATE.has(v.view));
+        b.textContent = (v.icon || "▪") + " " + (v.title || v.view)
+          + (gated ? "（本工作区未检测到）" : "");
+        // 先关弹窗再切视图：反过来的话新面板会被这层弹窗盖住。
+        b.addEventListener("click", () => {
+          closeModal();
+          switchView(v.view);
+          // 从菜单进来的也算"用户选了这个视图"，一样记进 save.json
+          if (typeof rememberView === "function") rememberView(v.view);
+        });
+        pane.appendChild(b);
+      }
+    }
+  };
+
+  names.forEach((n, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "prefnavitem";
+    // 显示文件夹名而不是插件 NAME：NAME 和目录名并不一致（auto_code 的 NAME
+    // 是 autoCode），显示 NAME 会让人去 src/plugins/autoCode 找不到目录。
+    b.textContent = n;
+    b.addEventListener("click", () => show(n, b));
+    nav.appendChild(b);
+    if (i === 0) show(n, b);
+  });
+
+  openModal("插件", body, null, "prefscard");
+}
+
 // ---------------------------------------------------------------------------
 // 最近错误（异常日志）
 // ---------------------------------------------------------------------------

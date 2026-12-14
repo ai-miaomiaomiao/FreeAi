@@ -24,58 +24,6 @@ from . import _index
 NAME = "autoCode"
 DESCRIPTION = "代码补全：按工程关键词索引给候选（编辑器里 Ctrl+Space，输入时自动弹）"
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "code_complete",
-#         "description": (
-#             "按工程关键词索引补全标识符：给一个前缀，返回工作区里以它开头"
-#             "（或驼峰匹配）的词，带类型和定义位置。适合确认"
-#             "「这个工程里那个类/方法/字段到底叫什么」。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "prefix": {"type": "string",
-#                            "description": "要补全的前缀，比如 UserRepo"},
-#                 "limit": {"type": "integer", "description": "最多返回多少条，默认 30"},
-#                 "rebuild": {
-#                     "type": "boolean",
-#                     "description": "强制重建索引（刚改过代码、想立刻看到新词时用）",
-#                 },
-#             },
-#             "required": ["prefix"],
-#         },
-#     },
-# }
-
-SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "code_complete",
-        "description": (
-            "Complete identifiers from the project's keyword index: given a prefix, return the words in "
-            "the workspace that start with it (or camel-case match), with kind and definition site. Good "
-            "for confirming \"what is that class/method/field in this project actually called\"."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "prefix": {"type": "string",
-                           "description": "The prefix to complete, e.g. UserRepo"},
-                "limit": {"type": "integer", "description": "Max results, default 30"},
-                "rebuild": {
-                    "type": "boolean",
-                    "description": "Force a rebuild of the index (when you just changed code and want "
-                                   "the new words immediately)",
-                },
-            },
-            "required": ["prefix", "limit", "rebuild"],
-        },
-    },
-}
-
 EXPOSE = {
     "complete": "给界面用（编辑器补全）：入参 {prefix, limit, path}，"
                 "path = 编辑器里正打开的文件（决定关键字语言 + 同文件词优先），"

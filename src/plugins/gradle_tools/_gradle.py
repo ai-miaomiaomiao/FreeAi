@@ -69,9 +69,9 @@ except Exception:          # noqa: BLE001 —— 单测 / 脱离服务跑时没�
 # 常量（与 package.json / 原版一致）
 # ---------------------------------------------------------------------------
 
-# 数据落在 `<工作区>/.ai/temp/gradle_tools/`
+# 数据落在 `history/<工作区名>/temp/gradle_tools/`
 # （统一的插件数据目录，见 _shared/wsdata.py）
-DATA_DIR = os.path.join(".ai", "temp", "gradle_tools")
+DATA_DIR = os.path.join("temp", "gradle_tools")
 
 #: 这份数据历史上待过的地方 —— 迁移时按顺序找（见 migrate_data_dir）
 OLD_DATA_DIRS = [os.path.join("vscode", ".gradle_task"), ".gradle_task"]

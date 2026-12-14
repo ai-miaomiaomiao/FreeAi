@@ -217,8 +217,18 @@ async function restoreEditorState(snap) {
     const sorted = EDITORS.slice().sort(
       (a, b) => (rank.has(a.path) ? rank.get(a.path) : 1e9)
         - (rank.has(b.path) ? rank.get(b.path) : 1e9));
+    // 重排前先记住「当前活动的是哪个**对象**」。
+    //
+    // 下面两行把同一批标签按快照顺序重排了一遍，下标语义整个变了：activeEd
+    // 还留着旧下标的话，紧接着 switchEditor() 里的 `const cur = ed()` 取到的
+    // 是"同下标的另一个标签"，再按 `cur.text = $("edArea").value` 把此刻正
+    // 显示在文本域里的正文收给了它 —— 于是一个从没被打开的文件显示出别人的
+    // 内容，而且切走再回来都不变（正文已经躺在内存里），只有刷新页面从磁盘
+    // 重新读才恢复。这就是"第一次打开文件看到的是别的文件、刷新就好"。
+    const actObj = EDITORS[activeEd] || null;
     EDITORS.length = 0;
     for (const e of sorted) EDITORS.push(e);
+    activeEd = actObj ? EDITORS.indexOf(actObj) : -1;
     // 光标只对**最后会成为活动标签**的那个摆：别的标签此刻并没有显示在
     // #edArea 里，摆也没用，还会跟末尾那次 switchEditor 打架。
     // 所以这里不摆 —— 统一留到函数末尾（原逻辑就在那儿）。

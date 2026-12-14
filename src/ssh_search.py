@@ -38,9 +38,9 @@ CONFIG_FILE = os.path.join(ROOT_DIR, ".ai", "ssh_remotes.json")
 _UNC_RE = re.compile(r"^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)(.*)$")
 
 #: 和 code_search 插件保持同一份黑名单（不 import 它，避免插件→内核的反向依赖）。
-#: **不含 `.ai`**：那是工作区记忆 / 设计文档 / 日志落盘区，搜索必须能进去
-#: （本地 `ALLOW_HIDDEN` 同样放行它）。放行之后 rg 还得带 `--hidden` 才真进得去，
-#: 见下面两处 rg_args。
+#: **不含 `.ai`**：那是工作区记忆 / 设计文档 / 日志落盘区，搜索必须能进去。
+#: 点目录不按"以点开头"一刀切，要剪的只认这张表；rg 还得带 `--hidden` 才真
+#: 进得去，见下面两处 rg_args。
 SKIP_DIRS = (
     ".git", ".svn", ".hg", "node_modules", "__pycache__",
     ".idea", ".vscode", ".gradle", "build", "dist", "out", "out_sys",
@@ -358,21 +358,46 @@ def run_cancellable(cfg, command, timeout=60, should_cancel=None) -> tuple:
 
 
 def test(cfg) -> dict:
-    """点「测试连接」：跑一条最简单的命令确认能通。"""
+    """点「测试连接」：跑一条最简单的命令确认能通。
+
+    远端可能是 Linux（bash），也可能是 Windows（OpenSSH for Windows，默认
+    shell 是 cmd.exe）。两种 shell 的语法不通用，所以先单独问一句系统、再决定
+    跑哪一条 —— 不能像原来那样在一条命令里塞 POSIX 的 `2>/dev/null`：cmd 会把
+    它当成重定向到 `\\dev\\null` 这个路径，回一句 GBK 的「系统找不到指定的
+    路径。」，于是 Windows 远端永远测不通、工作区永远加不进来。
+    """
     t0 = time.time()
     try:
-        rc, out, err = run(cfg, "echo __ok__; uname -s 2>/dev/null || ver; "
-                                "uname -m 2>/dev/null", timeout=15)
+        # `ver` 是 cmd 的内置命令：Windows 上 rc=0，Linux 上没有这个命令
+        # （rc=127），一句就能分开两种 shell。
+        # 别写成 `cmd /c ver` —— 实测这台机的 sshd 会给命令多加一层引号，
+        # 变成 `cmd /c ver"`，cmd 报「'ver"' 不是内部或外部命令」。裸命令
+        # 本来就已经在默认 shell 里跑了，不需要再套一个 cmd。
+        rc0, _, _ = run(cfg, "ver", timeout=10)
     except Exception as e:                   # noqa: BLE001
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-    text = (out or "").strip().splitlines()
+    try:
+        if rc0 == 0:
+            # cmd：`ver` 顶行是空行（下面过滤掉），`%PROCESSOR_ARCHITECTURE%`
+            # 代替 uname -m
+            rc, out, err = run(cfg, "echo __ok__ & ver & "
+                                    "echo %PROCESSOR_ARCHITECTURE%", timeout=15)
+        else:
+            rc, out, err = run(cfg, "echo __ok__; uname -s; uname -m", timeout=15)
+    except Exception as e:                   # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    # cmd 的 `ver` 顶行是空行，不过滤掉会把空串当成系统名
+    text = [ln.strip() for ln in (out or "").strip().splitlines() if ln.strip()]
     ok = rc == 0 and text and text[0] == "__ok__"
     return {"ok": bool(ok), "rc": rc,
-            "system": (text[1] if len(text) > 1 else "").strip(),
+            # Windows 这边取固定串，不把 `Microsoft Windows [版本 …]` 原样抛给
+            # 前端（它随语言 / 版本变，前端只拿它提示"连上了"）。
+            "system": ("Windows" if rc0 == 0 else
+                       (text[1] if len(text) > 1 else "").strip()),
             # 远端架构：登记工作区时用它决定「本机这份 Linux 版 ripgrep 能不能
-            # 传上去」（架构不对传了就是 exec format error）。搭 `uname -s` 的
-            # 顺风车，同一次往返带回，不另开连接 —— Windows 上没有 `uname`，
-            # 这一行就缺失，得到空串 = 不知道架构 = 不上传。
+            # 传上去」（架构不对传了就是 exec format error）。搭同一次往返的
+            # 顺风车带回，不另开连接：Windows 上是 `%PROCESSOR_ARCHITECTURE%`
+            # （AMD64 / ARM64），Linux 上是 `uname -m`。
             "arch": (text[2] if len(text) > 2 else "").strip(),
             "ms": int((time.time() - t0) * 1000),
             "error": "" if ok else (err or out or "连接失败")[:300]}

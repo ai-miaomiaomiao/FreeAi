@@ -68,6 +68,35 @@ function viewRegister(meta) {
   if (meta.onhide) VIEW_ONHIDE[name] = meta.onhide;
 }
 
+// ---------------------------------------------------------------------------
+// 插件设置页注册表
+// ---------------------------------------------------------------------------
+// 「⚙ → 🧩 插件设置」里左侧那一列，同样是插件自己登记，内核只提供壳子
+// （左列表 + 右容器）。理由和上面的视图注册表一样：前端一旦写死"搜索插件设置 /
+// 快捷键设置"，插件被禁用后那一项就成了点开报错的死链。
+//
+//   prefsRegister("code_search", { id: "chips", title: "搜索插件设置",
+//                                  render: box => { ... } })
+//
+// `pluginId` 就是插件文件夹名，`PLUGIN_DISABLED` 里有它时 openPluginPrefs()
+// 直接跳过 —— 插件侧不用操心"我被禁用了要记得撤销登记"。
+// `render` 拿到一个空 DIV，自己往里铺界面；每次打开都重新调，别缓存 DOM
+// （缓存了就看不到别处改过的配置）。
+const PREFS_PAGES = [];
+function prefsRegister(pluginId, meta) {
+  if (!pluginId || !meta || typeof meta.render !== "function") return;
+  const id = String(meta.id || pluginId);
+  const page = {
+    id,
+    plugin: pluginId,
+    title: meta.title || id,
+    render: meta.render,
+  };
+  const at = PREFS_PAGES.findIndex((p) => p.id === id);
+  if (at >= 0) PREFS_PAGES[at] = page;   // 后到的覆盖先到的，同 viewRegister
+  else PREFS_PAGES.push(page);
+}
+
 /** 内核自带那几个视图的钩子。必须在 applyPluginViews() 之前跑 ——
  *  它是按名字查 setter 的，晚注册就来不及第一次绑事件了。 */
 function registerCoreViews() {

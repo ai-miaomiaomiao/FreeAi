@@ -60,18 +60,85 @@ def low(p) -> str:
     return norm(p).lower()
 
 
+class _LocalFs:
+    """`scan_graph` 问文件系统的全部动作，默认实现就是本机 `os.*`。
+
+    抽这一层只为一件事：远程工作区（`ssh://`）的树在服务器上，读文件得走
+    SSH，但**建表的逻辑不该有第二份**。远程实现见 `_depsremote.RemoteFs`。
+
+    路径在这里都已归一到 `/` 分隔，所以 posixpath 对两边都成立。
+    """
+
+    remote = False
+
+    def join(self, *a):
+        return os.path.join(*[str(x) for x in a])
+
+    def dirname(self, p):
+        return os.path.dirname(str(p))
+
+    def basename(self, p):
+        s = str(p).rstrip("/")
+        return os.path.basename(s) or s
+
+    def abspath(self, p):
+        return os.path.abspath(str(p or "."))
+
+    def relpath(self, p, start):
+        try:
+            return os.path.relpath(p, start)
+        except ValueError:              # 跨盘符，算不出相对路径
+            return ""
+
+    def exists(self, p):
+        try:
+            return os.path.exists(p)
+        except OSError:
+            return False
+
+    def isdir(self, p):
+        try:
+            return os.path.isdir(p)
+        except OSError:
+            return False
+
+    def listdir(self, d):
+        """`[(name, is_dir)]`；读不了给空 list（调用方一律按"没有"处理）。"""
+        out = []
+        try:
+            for e in os.scandir(d):
+                try:
+                    out.append((e.name, e.is_dir()))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return out
+
+    def read_text(self, f):
+        try:
+            with open(f, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return ""
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("gbk", "replace")
+
+    def preload(self, files):           # 本机一次 open 就是一次系统调用，无需批量
+        return
+
+
+LOCAL = _LocalFs()
+
+
 def exists(p) -> bool:
-    try:
-        return os.path.exists(p)
-    except OSError:
-        return False
+    return LOCAL.exists(p)
 
 
 def is_dir(p) -> bool:
-    try:
-        return os.path.isdir(p)
-    except OSError:
-        return False
+    return LOCAL.isdir(p)
 
 
 def dir_inside(child, parent_low) -> bool:
@@ -82,51 +149,55 @@ def dir_inside(child, parent_low) -> bool:
     return d == p or d.startswith(p + "/")
 
 
-def find_wc_dir(start_dir: str, max_up: int = 32) -> str:
+def find_wc_dir(start_dir: str, max_up: int = 32, fs=None) -> str:
     """从某个目录向上找最近的「工作副本根」（含 .svn / .git 的目录）。"""
-    d = os.path.abspath(start_dir or ".")
+    fs = fs or LOCAL
+    d = fs.abspath(start_dir or ".")
     for _ in range(max_up):
         if not d:
             break
-        if exists(os.path.join(d, ".svn")) or exists(os.path.join(d, ".git")):
+        if fs.exists(fs.join(d, ".svn")) or fs.exists(fs.join(d, ".git")):
             return norm(d)
-        parent = os.path.dirname(d)
+        parent = fs.dirname(d)
         if not parent or parent == d:
             break
         d = parent
     return ""
 
 
-def find_wc_root(fs_path: str, max_up: int = 32) -> str:
+def find_wc_root(fs_path: str, max_up: int = 32, fs=None) -> str:
     """文件所在工作副本根（含 .svn / .git 的目录）。找不到返回空串。"""
-    return find_wc_dir(os.path.dirname(os.path.abspath(fs_path)), max_up)
+    fs = fs or LOCAL
+    return find_wc_dir(fs.dirname(fs.abspath(fs_path)), max_up, fs)
 
 
-def _wc_of(p: str, root: str) -> str:
+def _wc_of(p: str, root: str, fs=None) -> str:
     """某个目录归属的工作副本：优先最近的 .svn/.git，没有就按扫描根的第一段兜底。"""
-    wc = find_wc_dir(p)
+    fs = fs or LOCAL
+    # 远程不向上找 .svn / .git：那是逐层问远端目录，几百个模块乘上去能把一次
+    # 建表拖到十几分钟（实测超时）。直接按「扫描根下第一段」兜底 —— 归属粒度
+    # 从"最近的版本库根"退化成"顶层目录"，对依赖表本身没有影响。
+    wc = "" if getattr(fs, "remote", False) else find_wc_dir(p, fs=fs)
     if wc:
         return wc
-    try:
-        rel = os.path.relpath(p, root)
-    except ValueError:
+    rel = fs.relpath(p, root)
+    if not rel or rel == "." or rel.startswith(".."):
         return ""
-    if not rel or rel.startswith(".."):
-        return ""
-    first = rel.replace("\\", "/").split("/")[0]
-    return norm(os.path.join(root, first)) if first else ""
+    first = norm(rel).split("/")[0]
+    return norm(fs.join(root, first)) if first else ""
 
 
 # ---------------------------------------------------------------------------
 # 模块 → 源码目录
 # ---------------------------------------------------------------------------
 
-def parse_src_dirs(text, mod_dir: str) -> list:
+def parse_src_dirs(text, mod_dir: str, fs=None) -> list:
     r"""`build.gradle(.kts)` 里自定义的 java/kotlin srcDirs。
 
     平台源码移植常有 `java.srcDirs = ['main/java', 'partnerconfig/java']`，
     只认模块根下的 `src` 会把这类模块整块漏掉。
     """
+    fs = fs or LOCAL
     out = []
     src = str(text or "")
     if not src:
@@ -137,9 +208,9 @@ def parse_src_dirs(text, mod_dir: str) -> list:
             rel = (m.group(1) or m.group(2) or "").strip()
             if not rel or "$" in rel:          # 带变量插值的猜不出来
                 continue
-            abs_p = rel if os.path.isabs(rel) else os.path.join(mod_dir, rel)
+            abs_p = rel if rel.startswith("/") else fs.join(mod_dir, rel)
             n = norm(abs_p)
-            if n not in out and exists(abs_p):
+            if n not in out and fs.exists(abs_p):
                 out.append(n)
 
     for m in re.finditer(r"\b(?:java|kotlin)\s*\.\s*srcDirs\b([^\n]*)", src):
@@ -149,36 +220,28 @@ def parse_src_dirs(text, mod_dir: str) -> list:
     return out
 
 
-def variant_src_dirs(mod_dir: str, max_depth: int = 3) -> list:
+def variant_src_dirs(mod_dir: str, max_depth: int = 3, fs=None) -> list:
     r"""模块下 2~3 层的「变体 src」（`diff_ui/24/src`、`jar_diff/gp/src`）。
 
     这类目录没有 build.gradle，脚本里也没有 srcDirs 字面量（靠 buildSrc 动态
     挂上去），纯文本拿不全，只能近似：往下扫几层，见到名为 src 的目录就收。
     """
+    fs = fs or LOCAL
     out = []
 
     def walk(d, depth):
         if depth <= 0:
             return
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            return
-        for e in entries:
-            try:
-                if not e.is_dir():
-                    continue
-            except OSError:
+        for name, is_dir in fs.listdir(d):
+            if not is_dir or name in DEFAULT_EXCLUDE_DIRS:
                 continue
-            if e.name in DEFAULT_EXCLUDE_DIRS:
-                continue
-            p = os.path.join(d, e.name)
-            if e.name == "src":
+            p = fs.join(d, name)
+            if name == "src":
                 out.append(norm(p))
                 continue
             # 子目录自己是个模块 → 它的 src 由它自己负责，别抄进父模块
-            if exists(os.path.join(p, "build.gradle")) or \
-                    exists(os.path.join(p, "build.gradle.kts")):
+            if fs.exists(fs.join(p, "build.gradle")) or \
+                    fs.exists(fs.join(p, "build.gradle.kts")):
                 continue
             walk(p, depth - 1)
 
@@ -186,71 +249,71 @@ def variant_src_dirs(mod_dir: str, max_depth: int = 3) -> list:
     return out
 
 
-def has_package_dir(mod_dir: str) -> bool:
+def has_package_dir(mod_dir: str, fs=None) -> bool:
     """模块根下直接就是包目录（源码既不在 src 里、也没写 srcDirs）。"""
-    try:
-        for e in os.scandir(mod_dir):
-            if e.is_dir() and _PACKAGE_DIRS_RE.match(e.name):
-                return True
-    except OSError:
-        pass
+    fs = fs or LOCAL
+    for name, is_dir in fs.listdir(mod_dir):
+        if is_dir and _PACKAGE_DIRS_RE.match(name):
+            return True
     return False
 
 
-def module_src_groups(mod_dir: str, gradle_text: str = "") -> dict:
+def module_src_groups(mod_dir: str, gradle_text: str = "", fs=None) -> dict:
     """归出模块的**主 src** 与**次 src**（搜索时按它们分级）。
 
         主 src —— 与 build.gradle 同级的 `src` 目录（`src`、`src/main/java`…）
         次 src —— 脚本里的 java/kotlin.srcDirs + 变体目录（`diff_ui/24/src`）
     """
+    fs = fs or LOCAL
     main, extra = [], []
 
     def push(arr, p):
         if not p:
             return
         n = norm(p)
-        if not n or n in main or n in extra or not exists(p):
+        if not n or n in main or n in extra or not fs.exists(p):
             return
         arr.append(n)
 
-    src_dir = os.path.join(mod_dir, "src")
-    if is_dir(src_dir):
+    src_dir = fs.join(mod_dir, "src")
+    if fs.isdir(src_dir):
         found = 0
-        try:
-            subs = [e for e in os.scandir(src_dir) if e.is_dir()]
-        except OSError:
-            subs = []
-        for e in subs:
-            p = os.path.join(src_dir, e.name)
-            if e.name.lower() in _LANG_SETS:
+        subs = [(n, d) for n, d in fs.listdir(src_dir) if d]
+        for name, _ in subs:
+            p = fs.join(src_dir, name)
+            if name.lower() in _LANG_SETS:
                 push(main, p)
                 found += 1
                 continue
-            try:
-                inner = [i for i in os.scandir(p) if i.is_dir()]
-            except OSError:
-                continue
-            for i in inner:
-                if i.name.lower() in _LANG_SETS:
-                    push(main, os.path.join(p, i.name))
+            for inner, is_dir in fs.listdir(p):
+                if is_dir and inner.lower() in _LANG_SETS:
+                    push(main, fs.join(p, inner))
                     found += 1
         if not found:
             push(main, src_dir)          # src 下没有 java/kotlin 层（src/com/... 或只有 res）
 
-    for d in parse_src_dirs(gradle_text, mod_dir):
+    for d in parse_src_dirs(gradle_text, mod_dir, fs):
         push(extra, d)
-    for d in variant_src_dirs(mod_dir, 3):
-        push(extra, d)
+    if getattr(fs, "remote", False):
+        # 远程只对「没有主 src」的模块探一层变体目录。完整扫法要对每个模块
+        # 下钻三层 —— 几百个模块就是几千次 SSH 往返，实测一次建表跑不完。
+        # 没有主 src 的模块才是真正需要变体兜底的，其余靠 rg 跳转也够。
+        if not main:
+            for d in variant_src_dirs(mod_dir, 1, fs):
+                push(extra, d)
+    else:
+        for d in variant_src_dirs(mod_dir, 3, fs):
+            push(extra, d)
 
     if main or extra:
         return {"main": main, "extra": extra}
-    if has_package_dir(mod_dir):
+    if has_package_dir(mod_dir, fs):
         return {"main": [norm(mod_dir)], "extra": []}
     return {"main": [], "extra": []}
 
 
-def module_source_dirs(mod_dir: str, gradle_text: str = "") -> list:
-    g = module_src_groups(mod_dir, gradle_text)
+def module_source_dirs(mod_dir: str, gradle_text: str = "", fs=None) -> list:
+    g = module_src_groups(mod_dir, gradle_text, fs)
     return g["main"] + g["extra"]
 
 
@@ -258,55 +321,50 @@ def module_source_dirs(mod_dir: str, gradle_text: str = "") -> list:
 # 扫描依赖图
 # ---------------------------------------------------------------------------
 
-def scan_graph(root: str) -> dict:
+def scan_graph(root: str, fs=None, gradle_files=None) -> dict:
     """扫 `root` 下所有 gradle 脚本，建「模块 ↔ 模块」依赖图。
 
     返回的 dict 是纯 JSON 可序列化的（依赖边用 list，不是 set），
     这样落盘/加载不用额外的转换层。
+
+    后两个参数只为远程工作区（`ssh://`）存在，本机调用不传、行为与以前一致：
+    · `fs` —— 问文件系统的那几步（walk / 读文本 / exists / is_dir）。默认本机
+      `os.*`；远程传 `_depsremote.RemoteFs`，建表逻辑一行不改。
+    · `gradle_files` —— 事先拿到的 gradle 文件清单。远程那份是**一条**
+      `dir /s /b` 换来的（jv 上 13.97 秒），不能为了走 walk 再逐层 scandir。
     """
+    fs = fs or LOCAL
     t0 = time.time()
-    root = os.path.abspath(root)
+    root = fs.abspath(root)
     files = []
 
     def walk(d, depth):
         if depth < 0 or len(files) >= MAX_GRADLE_FILES:
             return
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            return
-        for e in entries:
-            try:
-                is_dir = e.is_dir()
-            except OSError:
-                continue
-            p = os.path.join(d, e.name)
+        for name, is_dir in fs.listdir(d):
+            p = fs.join(d, name)
             if not is_dir:
-                if re.search(r"\.gradle(\.kts)?$", e.name, re.I):
+                if re.search(r"\.gradle(\.kts)?$", name, re.I):
                     files.append(norm(p))
                     if len(files) >= MAX_GRADLE_FILES:
                         return
                 continue
-            if e.name in DEFAULT_EXCLUDE_DIRS:
+            if name in DEFAULT_EXCLUDE_DIRS:
                 continue
             walk(p, depth - 1)
 
-    walk(root, SCAN_DEPTH)
+    if gradle_files is not None:
+        files = [norm(f) for f in gradle_files][:MAX_GRADLE_FILES]
+    else:
+        walk(root, SCAN_DEPTH)
+    fs.preload(files)          # 批量读：远程一次 SFTP 连接读完，本机是空操作
 
     # gradle 文本只读一次：src 解析、include 映射、依赖解析三处都复用它
     text_cache = {}
 
     def text_of(f):
         if f not in text_cache:
-            try:
-                with open(f, "rb") as fh:
-                    raw = fh.read()
-                try:
-                    text_cache[f] = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    text_cache[f] = raw.decode("gbk", "replace")
-            except (OSError, UnicodeError):
-                text_cache[f] = ""
+            text_cache[f] = fs.read_text(f)
         return text_cache[f]
 
     # 模块名 → 目录：先吃 include / projectDir 映射，再用目录名兜底
@@ -315,14 +373,11 @@ def scan_graph(root: str) -> dict:
         t = text_of(f)
         if "include" in t or "projectDir" in t:
             _search.parse_gradle_includes(_search.strip_gradle_comments(t),
-                                          os.path.dirname(f), root, name_to_dir)
+                                          fs.dirname(f), root, name_to_dir)
     wc_by_name = {}
-    try:
-        for e in os.scandir(root):
-            if e.is_dir():
-                wc_by_name[e.name.lower()] = norm(os.path.join(root, e.name))
-    except OSError:
-        pass
+    for name, is_dir in fs.listdir(root):
+        if is_dir:
+            wc_by_name[name.lower()] = norm(fs.join(root, name))
 
     modules = {}          # norm(dir) → {dir, name, wc, srcMain, srcExtra, gradleFile}
 
@@ -332,11 +387,11 @@ def scan_graph(root: str) -> dict:
         key = norm(d)
         if key in modules:
             return key
-        sg = module_src_groups(key, gradle_text)
+        sg = module_src_groups(key, gradle_text, fs)
         modules[key] = {
             "dir": key,
-            "name": os.path.basename(key),
-            "wc": _wc_of(key, root),
+            "name": fs.basename(key),
+            "wc": _wc_of(key, root, fs),
             "srcMain": sg["main"],
             "srcExtra": sg["extra"],
             "gradleFile": "",
@@ -345,21 +400,21 @@ def scan_graph(root: str) -> dict:
 
     for f in files:
         txt = text_of(f)
-        key = add_module(os.path.dirname(f), txt)
+        key = add_module(fs.dirname(f), txt)
         m = modules.get(key)
         if m and not m["gradleFile"]:
             m["gradleFile"] = norm(f)
             # 用真正的 build.gradle 文本再算一次（上面那份可能来自同目录别的脚本）
-            sg = module_src_groups(m["dir"], txt)
+            sg = module_src_groups(m["dir"], txt, fs)
             m["srcMain"], m["srcExtra"] = sg["main"], sg["extra"]
 
     for f in files:
-        d = os.path.dirname(f)
+        d = fs.dirname(f)
         key = norm(d)
         if key not in modules:
             add_module(d)
         if key not in name_to_dir:
-            name_to_dir[os.path.basename(d).lower()] = key
+            name_to_dir[fs.basename(d).lower()] = key
 
     # 依赖边：解析到的模块名/路径 → 目标模块目录
     mod_deps = {}
@@ -369,7 +424,7 @@ def scan_graph(root: str) -> dict:
         refs = _search.parse_gradle_dep_refs(txt)
         if not refs:
             continue
-        from_dir = add_module(os.path.dirname(f))
+        from_dir = add_module(fs.dirname(f))
         for ref in refs:
             target = ""
             how = ""
@@ -378,8 +433,8 @@ def scan_graph(root: str) -> dict:
             if path:
                 top = path.split(":")[0].lower()
                 cand = wc_by_name.get(top) or name_to_dir.get(top) or \
-                    os.path.join(root, path.split(":")[0])
-                if cand and exists(cand):
+                    fs.join(root, path.split(":")[0])
+                if cand and fs.exists(cand):
                     target = norm(cand)
                     how = "path-top"
                 if not target:

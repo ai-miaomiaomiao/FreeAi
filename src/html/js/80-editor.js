@@ -64,6 +64,11 @@ function expandPanel(name) {
 // ---------------------------------------------------------------------------
 const EDITORS = [];        // [{path, name, text, dirty, preview, scroll, sel}]
 let activeEd = -1;
+// 「谁最后点的文件」的序号（见 openInEditor）。
+// 连点两个文件、或恢复标签并发读盘时，请求回来的顺序和发出顺序不一致 ——
+// 没有它的话，后回来的**旧**响应会把焦点抢回上一个文件，用户看到的就是
+// "我点的是 B，显示的却是 A"。
+let ED_OPEN_SEQ = 0;
 // EDITORS 里这一批标签属于**哪个工作区**。
 // 由 switchEditor（以及打开标签那几处）同步写，用于切工作区时把标签压进
 // 它自己的内存槽（见 85-editor-state.js 的 stashEditor / ED_WS_CACHE）。
@@ -74,7 +79,7 @@ let activeEd = -1;
 let edSlotsWs = "";
 
 // 编辑区里的「对比」面板（插件用，见下面 openEditorDiff）。
-// 声明放在这里而不是定义处：renderEdTabs 在文件前半段就用到它，
+// 声明放在这里而不是定义处：paintEditor 等前面的函数会用到它，
 // 放后面会撞上 let 的暂时性死区（初始化阶段一调就 ReferenceError）。
 let ED_DIFF = null;        // {title, paint}
 let ED_SHOW_DIFF = false;  // 是不是正显示着
@@ -187,15 +192,42 @@ function chatRoot() {
 
 // 相对路径按**当前工作区**补全。后端 read_file 的 base 是空的（走进程 cwd），
 // 直接把 `md/x.md` 丢过去会被解析到 src/md/x.md —— 所以这一步必须在前端做。
-function chatAbsPath(p) {
+/**
+ * 把一段路径补成 `/api/fs/read` 认的形态：远程根（ssh://user@host:port/dir）补 origin，
+ * 本地根直接拼。**只补前缀，不判断文件在哪台机器**。
+ *
+ * 两个调用方，root 的来源不同，所以必须由调用方传进来：
+ *   · `chatAbsPath(p)`       —— 聊天区 / Markdown 预览，root = `chatRoot()`（当前会话标签的 ws）
+ *   · `boardOpenFile(p, ws)` —— 任务台广播过来的路径（`37-detached.js`），root = 会话的 ws
+ * 详见 `.ai/md/消息里点路径-远程补origin.md`。
+ */
+function absAgainst(p, rootIn) {
   const s = String(p || "").trim();
   if (!s) return s;
-  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("\\\\") || s.startsWith("/")) return s;
-  const root = chatRoot();
+  if (/^ssh:\/\//i.test(s)) return s;                            // 已是远程全路径，谁都别再拼
+  const root = String(rootIn || "");
+  // 远程工作区（root 形如 ssh://user@host:port/dir）：后端 /api/fs/read 只认带 origin
+  // 的写法，裸的 `/work/...` 会被当成本机绝对路径 → 本机没这个文件 → 「文件不存在」，
+  // 表现就是点了消息里的路径毫无反应。会话里模型写的服务器绝对路径（`/work/...`）
+  // 和 Windows 盘符路径（`D:/...`）都得补上 origin。
+  const m = /^(ssh:\/\/[^\/]+)/i.exec(root || "");
+  if (m) {
+    const origin = m[1];
+    if (/^[A-Za-z]:[\\/]/.test(s)) {                            // 盘符：D:\a\b → /D:/a/b
+      return origin + "/" + s.replace(/\\/g, "/");
+    }
+    if (s.startsWith("/")) return origin + s;                   // 服务器绝对路径
+    if (s.startsWith("\\\\")) return s;                         // UNC 在服务器上没有意义，别拼
+  } else if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("\\\\") || s.startsWith("/")) {
+    return s;                                                   // 本地工作区：原来怎么走还怎么走
+  }
   if (!root) return s;
   const sep = root.includes("\\") ? "\\" : "/";
   return root.replace(/[\\/]+$/, "") + sep + s.replace(/^[\\/]+/, "");
 }
+
+/** 聊天区 / 预览区的路径：基准是**当前会话所属**的工作区。 */
+function chatAbsPath(p) { return absAgainst(p, chatRoot()); }
 
 /**
  * 打开消息里的一条路径（带兜底）。
@@ -1123,24 +1155,9 @@ function renderEdTabs() {
     bar.appendChild(t);
   });
 
-  // 对比面板也占一个格子（跟 Logcat 一样不是文件标签）。
-  // 点别的文件标签就切走，标签本身还在；只有点 ✕ 才收掉。
-  if (ED_DIFF) {
-    const t = document.createElement("div");
-    t.className = "ed-tab" + (ED_SHOW_DIFF ? " active" : "");
-    t.title = ED_DIFF.title;
-    const nm = document.createElement("span");
-    nm.className = "tab-name";
-    nm.textContent = ED_DIFF.title;
-    const x = document.createElement("button");
-    x.textContent = "✕";
-    x.title = "关闭对比";
-    x.addEventListener("click", (ev) => { ev.stopPropagation(); closeEditorDiff(); });
-    t.appendChild(nm);
-    t.appendChild(x);
-    t.addEventListener("click", showEditorDiff);
-    bar.appendChild(t);
-  }
+  // 对比面板**不占格子**（2026-12-10 用户要求）：它只独占编辑区，标签栏里
+  // 只留文件与 Logcat。关它走面板内导航条右侧的「✕ 关闭对比」（svn.js 的
+  // svnDiffNav 加的那个），点别的文件标签也会因为没有标签可切回而直接销毁。
 
   // Logcat 那个"标签页"排在最后 —— 它开了就一直挂着（切到别的文件也不关），
   // 只有点 ✕ 才收掉。日志本体在 #logcatView，不占 EDITORS。
@@ -1187,7 +1204,9 @@ function showLogcatPanel() {
   const wasHidden = !ED_SHOW_LOGCAT;
   LOG_PANEL_OPEN = true;
   ED_SHOW_LOGCAT = true;
-  ED_SHOW_DIFF = false;          // 编辑区只能有一个面板
+  // 编辑区只能有一个面板；对比面板没有标签可切回，让位就等于销毁
+  ED_DIFF = null;
+  ED_SHOW_DIFF = false;
   renderEdTabs();
   paintEditor();
 
@@ -1238,10 +1257,11 @@ function closeLogcatPanel() {
 // ---------------------------------------------------------------------------
 // 编辑区里的「对比」面板（SVN 等插件用）
 // ---------------------------------------------------------------------------
-// 和 Logcat 同一套路：不是文件标签，但占住编辑区、在标签条上有一个格子。
+// 和 Logcat 同一套路：不是文件标签，但占住编辑区。**标签条上没有格子**
+//（2026-12-10 起）—— 关它靠面板内导航条的「✕ 关闭对比」，点别的文件标签直接销毁。
 //
 //   ED_DIFF      —— 当前这份对比（null = 没有）：{title, paint}
-//   ED_SHOW_DIFF —— 它是不是正显示着（点别的文件标签就切走，标签还在）
+//   ED_SHOW_DIFF —— 它是不是正显示着（点别的文件标签就销毁）
 //                  （两个变量在文件顶部声明，原因见那里的注释）
 //
 // 内容由调用方自己画（`paint(box)`），内核不认识 SVN —— 插件要什么自己画，
@@ -1257,15 +1277,6 @@ function openEditorDiff(title, paint) {
   expandPanel("editor");
 }
 
-/** 从标签条切回这块面板（内容会重画一次，拿到最新状态）。 */
-function showEditorDiff() {
-  if (!ED_DIFF) return;
-  ED_SHOW_DIFF = true;
-  ED_SHOW_LOGCAT = false;
-  renderEdTabs();
-  paintEditor();
-}
-
 function closeEditorDiff() {
   ED_DIFF = null;
   ED_SHOW_DIFF = false;
@@ -1277,6 +1288,11 @@ function paintEditor() {
   // 丢掉还没执行的那次纯文本同步：接下来 renderHighlight 会正确地重新上色，
   // 留着它反而会在上色之后把内容又刷成无色的。
   if (syncRaf) { cancelAnimationFrame(syncRaf); syncRaf = 0; }
+
+  // 对比态连顶栏和标签条一起藏（样式见 style.css 的 .panel-editor.diff-mode）。
+  // 放在三个分支之前同步做：同一个任务里改 class 再改内容，浏览器不会在中间
+  // 画一帧，所以切进切出都不会闪。logcat / 普通文件两态这里就是 false。
+  $("editorPanel").classList.toggle("diff-mode", !!(ED_SHOW_DIFF && ED_DIFF));
 
   // 底栏的编码 / 换行跟着当前标签走（Logcat / 对比模式下会清空）
   updateEdInfo();
@@ -1434,9 +1450,11 @@ function switchEditor(i) {
       cur.scroll = $("edArea").scrollTop;
     }
   }
-  // 点文件标签就把 Logcat / 对比让开 —— 但它们的标签本身留着
-  //（那是"还开着"的面板），再点一下那个标签就切回去
+  // 点文件标签就把 Logcat 让开 —— 它的标签还留着，再点一下切回去。
+  // 对比面板没有标签可切回，所以这里直接销毁（留着就是孤儿槽位：
+  // ED_DIFF 还在，但既不在标签栏、也不在屏幕上）。
   ED_SHOW_LOGCAT = false;
+  ED_DIFF = null;
   ED_SHOW_DIFF = false;
   activeEd = i;
   renderEdTabs();
@@ -1464,6 +1482,15 @@ function closeEditor(i) {
   // **立即**落盘，不走 600ms 防抖：关闭是减量操作，防抖期间一刷新 / 切工作区，
   // save.json 里还留着它，下次进界面这个标签就又冒回来了。
   saveEditorState();
+  // 盘上的 save.json 这一格减对了，但**切回来读的不是它**：同一个页面生命周期里
+  // 恢复走两处内存态 —— WS_SNAP 里的界面快照（applyWorkspace 命中快照就整份
+  // 拿来用，一次盘都不读，见 20-workspace.js 的 wsSnapPatch）和 ED_WS_CACHE
+  // 里的标签槽。这两处不跟着减，关掉的标签下次切回这个工作区照样被恢复出来
+  // （远程工作区必现：edMountable 把 ssh:// 的标签排除在槽外，全靠快照里那份
+  // 旧 editors 列表逐个 openInEditor）。
+  // 80-editor.js 先于 85-editor-state.js 加载，两个都 typeof 兜一下。
+  if (typeof wsSnapPatch === "function") wsSnapPatch({ editors: editorSnapshot() });
+  if (typeof stashEditor === "function") stashEditor(edSlotsWs || S.workspace);
   // 关掉一个标签后活动文件可能换人了，树跟着走
   if (ed()) treeRevealFileSoon(ed().path);
 }
@@ -1544,6 +1571,9 @@ function closeTabsWhere(pred, keepIndex) {
   renderEdTabs();
   paintEditor();
   saveEditorState();     // 批量关闭同 closeEditor：立刻落盘，别给刷新留窗口
+  // 内存里的那两处也跟着减（原因见 closeEditor 里那段注释），否则切回来一起复活。
+  if (typeof wsSnapPatch === "function") wsSnapPatch({ editors: editorSnapshot() });
+  if (typeof stashEditor === "function") stashEditor(edSlotsWs || S.workspace);
 }
 
 function closeOthers(keepIndex) {
@@ -2086,26 +2116,59 @@ function isPreviewOnly(path) {
 let LAST_OPEN_ERROR = "";
 
 /**
- * 远程路径 → 本地数据目录里的同一个尾路径。
+ * 远程路径 → 本机上可能存在的同一份文件的候选路径（**数组，按优先序**）。
  *
- * 场景：AI 把笔记写进 `web/remote/<工程>/md/x.md`，回复里却只写了 `md\x.md`。
- * 前端按会话所属工作区（ssh://…）拼成绝对路径，远程当然没有这个文件 ——
- * 用户看到的就是「远程读取失败：No such file」。这里按同一段尾路径换到本地
- * 那一份再试一次；两边都没有就是真的没有。
+ * 场景一：AI 把笔记写进本机的数据目录（`<应用根>/history/<工程>/md/x.md`），
+ * 回复里却只写了 `md\x.md`。前端按会话所属工作区（ssh://…）拼成绝对路径，
+ * 远程当然没有这个文件 —— 用户看到的就是「远程读取失败：No such file」。
+ * 这里按同一段尾路径换到本地那一份再试一次。
+ *
+ * 场景二（2026-12-13）：消息里给的是**本机**绝对路径 `/Users/mac/…/md/x.md`，
+ * 而当前会话在远程工作区，`absAgainst`（:204）对 `/…` 一律补 origin，打成
+ * `ssh://user@host/Users/mac/…`。远程没有；但 origin 之后那段原样就是本机
+ * 存在的路径，所以也要算一个候选。
+ *
+ * 必须返回数组而不是单个串：两种镜像形态的尾路径完全不同，只试一个就漏。
+ * 以前的实现还有两个硬伤 —— 要求 p 以 `w.ws` 开头（场景二直接不命中），
+ * 且用反斜杠拼本机路径（macOS 上必然打不开）。分隔符一律归一成 `/`，两端都认。
  */
 async function remoteLocalFallback(path) {
   const p = String(path || "");
-  if (!p.startsWith("ssh://")) return "";
+  if (!p.startsWith("ssh://")) return [];
   try {
     const r = await api("/api/ssh/workspace");
     const list = (r && r.workspaces) || [];
-    const hit = list.find((w) => w && w.local_dir
-      && (p === w.ws || p.startsWith(w.ws + "/") || p.startsWith(w.ws + "\\")));
-    if (!hit) return "";
-    const tail = p.slice(hit.ws.length).replace(/^[\\/]+/, "").replace(/\//g, "\\");
-    return tail ? hit.local_dir + "\\" + tail : "";
+    const out = [];
+    const push = (s) => {
+      const v = String(s || "");
+      if (v && /^([a-zA-Z]:[\\/]|\/)/.test(v) && out.indexOf(v) < 0) out.push(v);
+    };
+    // 根越长越具体：`ssh://h/D:` 与 `ssh://h/D:/workspace/jv` 会同时命中同一个 p，
+    // 先试短的会拼出 local_dir 下多一层 `workspace/jv` 的假路径。
+    const ws = list.filter((w) => w && w.local_dir && w.ws)
+      .sort((a, b) => String(b.ws).length - String(a.ws).length);
+    let mirrored = false;
+    for (const w of ws) {
+      // ① 同一段尾路径落到本机的数据目录镜像
+      if (p === w.ws || p.startsWith(w.ws + "/") || p.startsWith(w.ws + "\\")) {
+        const tail = p.slice(String(w.ws).length).replace(/^[\\/]+/, "").replace(/\\/g, "/");
+        if (tail) {
+          push(String(w.local_dir).replace(/\\/g, "/").replace(/\/+$/, "") + "/" + tail);
+          mirrored = true;
+        }
+        break;            // 最具体的根已经命中，短根只会多拼一层
+      }
+    }
+    // ② origin 之后那段本来就是本机绝对路径（本机路径被误补了 origin）。
+    //    只在 ① 没命中、且这一段不像远程盘符路径时才试：`/D:/…` 是远程盘符
+    //    被补了 origin，不是本机路径（本机是 macOS，没有 /D: 这一层）。
+    if (!mirrored) {
+      const m = /^ssh:\/\/[^/]+(\/.*)$/.exec(p);
+      if (m && !/^\/[a-zA-Z]:[\/]/.test(m[1])) push(m[1].replace(/\\/g, "/"));
+    }
+    return out;
   } catch (e) {
-    return "";
+    return [];
   }
 }
 
@@ -2323,6 +2386,7 @@ async function edLoadFull(e, after) {
 }
 
 async function openInEditor(path, name, line, col, wordLen) {
+  const mySeq = ++ED_OPEN_SEQ;   // 记下这次是「第几个打开的」（见 ED_OPEN_SEQ）
   navRemember();          // 记下原点（这时 NAV_GOING 还是 false，记得到）
   NAV_GOING = true;       // 之后内层 jumpTo 再调 navRemember 就不会重复记
   try {
@@ -2333,6 +2397,9 @@ async function openInEditor(path, name, line, col, wordLen) {
       const changed = await refreshEditorFromDisk(exist);
       const exist2 = EDITORS.indexOf(exist);
       if (exist2 < 0) return;  // 等读盘的这点时间里被关掉了
+      // 读盘期间用户又点了别的文件：这次是**旧的**意图，别把焦点抢回来
+      // （否则先点 A 后点 B，B 先读完、A 的刷新后回来，画面停在 A 上）
+      if (mySeq !== ED_OPEN_SEQ) return;
       switchEditor(exist2);
       expandPanel("editor");
       if (changed) toast("「" + exist.name + "」已按磁盘上的最新内容刷新");
@@ -2378,6 +2445,7 @@ async function openInEditor(path, name, line, col, wordLen) {
         });
         activeEd = EDITORS.length - 1;
         ED_SHOW_LOGCAT = false;
+        ED_DIFF = null;            // 让位即销毁：对比面板已没有标签可切回
         ED_SHOW_DIFF = false;
         edSlotsWs = S.workspace;   // 这批标签的归属（见声明处说明）
         renderEdTabs();
@@ -2419,26 +2487,33 @@ async function openInEditor(path, name, line, col, wordLen) {
         // "不是全文"，保存必须拦住（见 paintEditor / doSave）。
         truncated: !!r.truncated,
       };
+      // 这次读盘期间用户可能又点了别的文件：以**最后发的**为准。
+      // 早发出的响应回来时照样把标签建出来（别让文件白丢），但不抢焦点 ——
+      // 否则用户最后点的是 B，画面停在晚一步回来的 A 上。
+      const stale = mySeq !== ED_OPEN_SEQ;
       EDITORS.push(ent);
-      activeEd = EDITORS.length - 1;
+      if (!stale) activeEd = EDITORS.length - 1;
       // 打开一个文件 = 现在要看这个文件，把 Logcat 从编辑区让开。
       //
       // 不让的话 paintEditor() 会在 `if (ED_SHOW_LOGCAT)` 那里直接 return：
       // 标签建出来了、activeEd 也指对了，但编辑区还显示着日志，文本域压根没被填。
       // 表现就是两个症状同时出现 —— "打开了但是空的" + "没切到这个 tab"。
       // （导出日志正好是从日志界面点的，所以必中。）
-      ED_SHOW_LOGCAT = false;
-      ED_SHOW_DIFF = false;
       edSlotsWs = S.workspace;   // 这批标签的归属（见声明处说明）
-      renderEdTabs();
-      paintEditor();
-      setEdStatus(partial
-        ? "正在加载全文…（当前只显示前 " + firstN + " 行，稍后可编辑）"
-        : (r.truncated ? "⚠ 文件超过 32MB，只读了前面一部分，已锁为只读" : ""));
-      expandPanel("editor");
-      if (line) jumpTo(line, col, wordLen);
-      saveEditorStateSoon();   // 多了一个标签，记进该工作区的 .ai/save.json
-      treeRevealFileSoon(r.path);   // 左树展开到它（路径用后端回的绝对路径）
+      renderEdTabs();            // 标签总要出现，哪怕这次不抢焦点
+      saveEditorStateSoon();     // 多了一个标签，记进该工作区的 .ai/save.json
+      if (!stale) {
+        ED_SHOW_LOGCAT = false;
+        ED_DIFF = null;            // 同上：文件已画出来，对比面板让位即销毁，别留孤儿槽位
+        ED_SHOW_DIFF = false;
+        paintEditor();
+        setEdStatus(partial
+          ? "正在加载全文…（当前只显示前 " + firstN + " 行，稍后可编辑）"
+          : (r.truncated ? "⚠ 文件超过 32MB，只读了前面一部分，已锁为只读" : ""));
+        expandPanel("editor");
+        if (line) jumpTo(line, col, wordLen);
+        treeRevealFileSoon(r.path);   // 左树展开到它（路径用后端回的绝对路径）
+      }
       // 顺手把关键词索引建起来：首次构建在大工程要几秒，
       // 等用户敲第一个字母才开始建，那一下就是"补全很慢"的来源
       compWarm();
@@ -2451,15 +2526,16 @@ async function openInEditor(path, name, line, col, wordLen) {
       const msg = String((e && e.message) || e);
       // 远程读不到：AI 把笔记写到了本地数据目录，消息里却只给了相对路径，
       // 前端拼成 ssh:// 后自然找不到。按同一段尾路径换到本地再试一次。
-      const alt = await remoteLocalFallback(path);
-      if (alt) {
+      // 候选按优先序逐个试：镜像尾路径、origin 之后那段本机路径。
+      // 全都没有才算真的没有 —— 只试一个的话，场景二（本机路径被补了 origin）必漏。
+      for (const alt of await remoteLocalFallback(path)) {
         try {
           const r2 = await api("/api/fs/read", { path: alt });
           if (r2 && typeof r2.text === "string") {
-            rtLog("open", "远程没有、本地数据目录有", { path: path, alt: alt });
+            rtLog("open", "远程没有、本机有", { path: path, alt: alt });
             return await openInEditor(alt, name, line, col, wordLen);
           }
-        } catch (e2) { /* 本地也没有：报原来的错 */ }
+        } catch (e2) { /* 这个候选没有，试下一个 */ }
       }
       // 失败要说清楚**为什么**（以前只有 toast，且调用方拿不到结果 ——
       // `openChatPath` 就是靠这个 false 决定要不要按路径尾部再找一次的）

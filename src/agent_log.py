@@ -22,6 +22,8 @@ import threading
 import time
 import traceback
 
+import wshome                          # 工作区数据根：<应用根>/history/<工作区名>
+
 try:                                  # 单独跑测试脚本时可能不在 sys.path
     import ssh_workspace as _ssh
 except Exception:                     # noqa: BLE001
@@ -74,7 +76,7 @@ def log_path(base: str = "") -> str:
     """
     base = _local_base(base)
     if base and os.path.isdir(base):
-        return os.path.join(base, ".ai", "agent.log")
+        return os.path.join(wshome.home(base), "agent.log")
     root = ""
     if _path_provider is not None:
         try:
@@ -83,7 +85,7 @@ def log_path(base: str = "") -> str:
             root = ""
     if not root or not os.path.isdir(root):
         root = os.getcwd()
-    return os.path.join(_local_base(root), ".ai", "agent.log")
+    return os.path.join(wshome.home(_local_base(root)), "agent.log")
 
 
 def _rotate(path: str) -> None:

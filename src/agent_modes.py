@@ -29,6 +29,7 @@
                         chat = 不出交付卡片、不做交付核对（见 agent_llm 的说明）
     prompt      str     追加到 system 末尾的提示词
     tools       list    工具名白名单；null / 省略 = 全部可用
+                        写进 python 就等于「哪些工具要搜一次」有两份事实。
     drop_tools  list    工具名黑名单。裁剪的**最后一步**统一剔除，模式的工具表写
                         什么都删得掉（`test` 模式靠它实现「全程无人值守」：
                         `["ask_user"]`）。
@@ -390,10 +391,6 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
     的尾巴上（**不进 system**：它每步都换，塞进 system 会让后面整段历史的
     前缀缓存全部作废；老路径返回空串）。
 
-    AI 记忆不在这里：它每轮都由 `build_payload` 的 `ai_memory` 拼到 user
-    消息最前面（见 `agent_tools.ai_memory_digest`），交付步只用下面那句提
-    一句「先看上面的记忆再写」，不再重复贴一遍全文。
-
     notes 是前面几步的结论 `[{"id","name","conclusion"}]`。**只传结论、不传
     全文**：前面几步的工具过程留在界面 segs 里给人看，对模型来说那几百行
     调用记录只是噪音，而这一步真正需要的是"上一步得出了什么"。
@@ -422,9 +419,9 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
               "就继续在本轮调工具往下干 —— "
               "一轮内步数不限，不会因为干得长被掐断，这中间**不要**调用 "
               "finish_stage。等这一步该干的活真的全干完了，再调用它交棒。"
-              "交棒前自问三句：清单每一条都落地了吗？"
-              "该编译的编译过且通过了吗？心里还有「留给下一轮再弄」的念头吗？"
-              "—— 有，就现在干完再交。")]
+              "判据只有一条：清单里每一条都有对应的落地结果"
+              "（该编译的已编译并通过）；还剩「留给下一轮再弄」的，"
+              "就现在干完再交。")]
     # 全局路线图。只告诉模型"第 1/6 步"没用 —— 它不知道另外五步是什么，
     # 只看到"这一小步要干活"，就会本能地把整个任务一次做完（实测：scan
     # 阶段读完源码直接写 md 结论文档，因为"写文档"在它看来是任务的一部分）。
@@ -509,8 +506,6 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
             caps.append("跑 adb（adb：logcat 起流看实时 / 抓一段并按关键词搜，其余命令 args 透传）")
         if real & {"write_file", "edit_file"}:
             caps.append("改代码")
-        if "gradle" in real:
-            caps.append("编译装包")
         if "run_command" in real or "run_script" in real:
             caps.append("跑命令")
         if "ffmpeg" in real:
@@ -541,8 +536,8 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
     #            例如日志落到哪个文件、哪个 action 会毁现场、两种取法差多少字节；
     #   纪律层 = 用户的记忆：跨工作区的长期约定，例如「日志先落盘再分析」；
     #   判断层 = 这里：这一轮该不该动手、走哪条路、交棒给谁；
-    #   原理层 = modeltips/system.json 的 framework_note（代码兜底见
-    #            agent_llm._FRAMEWORK_NOTE）：解释机制为什么这样设计，不下指令。
+    #   原理层 = agent_llm._FRAMEWORK_NOTE（system.json 里没有同名 key，
+    #            代码常量即 live 值）：解释机制为什么这样设计，不下指令。
     #            它跨全部阶段不变，所以进 system、不进这里 —— 塞进来就跟着
     #            stage_note 每交一次棒重算，前缀缓存全断（实测命中率压到 25%）。
     #   以前把「怎么调 adb」抄进阶段提示，同一段话散在 7 处，还漏了 standard.doc
@@ -593,12 +588,6 @@ def stage_block(mode_id, stage_id, notes=None, evidence=None):
     else:
         lines.append("这是最后一步：收尾时调用 finish_stage，conclusion 写最终交付结论，"
                      "next 留空。")
-        # 记忆全文由 build_payload 的 ai_memory 拼在 user 消息最前面，这里只提醒
-        # 一句怎么填 memory —— 同一份贴两遍纯属白付几千 token。
-        lines.append("`memory` 参数写的是「追加一条」：先看这条消息最前面的 AI 记忆，"
-                     "已有条目覆盖过的、和它们冲突的都不要再写，只写里面还没有、"
-                     "且以后真用得上的（≤20 字）；上面没有任何记忆块就说明现在是空的，"
-                     "那就写一条真正能复用的一句经验。没值得记的就传空串。")
     lines.append("===== 流程结束 =====")
     return "\n".join(lines)
 
@@ -647,7 +636,7 @@ def filter_schemas(schemas, mode_id, stage_id=""):
     `stage_id` 是当前流程阶段：它的 tools 只在智能体白名单**之内**再收窄一次，
     不会越权放出智能体本身没允许的工具。两级都是 `null` / 没写 = 不裁剪。
 
-    常驻工具（finish_stage / free / memory_save / memory_search /
+    常驻工具（finish_stage / free / memory_search /
     ffmpeg / figma）**不再兜底注入**，全部写在各模式的阶段白名单里：谁少写了
     哪一步就真的没有，工具表能一眼数清，也不会冒出「配置里没写、运行期却有」
     的隐式行为 —— 那种隐式注入会让「这一步到底能干什么」变成两份事实
@@ -657,14 +646,15 @@ def filter_schemas(schemas, mode_id, stage_id=""):
     测试模式要求全程无人值守，就是靠这个把 ask_user 禁掉的。
     """
     kept = schemas
-    allowed = get(mode_id).get("tools")
+    mode = get(mode_id)
+    allowed = mode.get("tools")
     if allowed:
         picked = _by_names(kept, allowed)
         if picked:
             kept = picked
         else:
             print("[warn] 模式 %s 的工具白名单一个都没命中，本轮退回全量"
-                  % get(mode_id)["id"])
+                  % mode["id"])
     st = stage_of(mode_id, stage_id) if stage_id else None
     # 判 `is not None` 而不是真假值：`"tools": []` 是明确表达"本步不给工具"，
     # 只有**没写**这个字段（None）才表示沿用智能体级白名单。
@@ -676,7 +666,7 @@ def filter_schemas(schemas, mode_id, stage_id=""):
             kept = picked
         else:
             print("[warn] 模式 %s 的阶段 %s 工具白名单没命中，退回智能体级"
-                  % (get(mode_id)["id"], st["id"]))
+                  % (mode["id"], st["id"]))
     # MCP 常驻：`.ai/mcp.json` 里写了 `"always": true` 的 server，其工具不写进
     # 任何白名单也常驻（`figma` 这类转发插件就是靠它）。位置必须在**阶段裁剪
     # 之后**：模式级 `"tools"` 为 null 的模式靠阶段白名单吃饭，放在前面就会被

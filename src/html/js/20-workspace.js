@@ -867,6 +867,59 @@ async function applyModelKey(key, opts = {}) {
 
 $("modelSel").addEventListener("change", (e) => applyModelKey(e.target.value));
 
+// 上下文档位（auto / user / none / lite / notes）：和模型一样是**全局**设置（存
+// .ai/ui.json），所以必须发请求。任务台那个下拉改了调这里，两个窗口都靠它。
+async function applyCompactMode(mode, opts) {
+  opts = opts || {};
+  const val = String(mode || "").trim() || "auto";
+  let r = null;
+  try {
+    r = await api("/api/compact", { compact_mode: val });
+    S.compactMode = r.compact_mode || val;
+  } catch (err) {
+    if (typeof dtRenderCompact === "function") dtRenderCompact();
+    if (!opts.quiet) toast("切换档位失败：" + err.message, true);
+    return null;
+  }
+  if (typeof dtRenderCompact === "function") dtRenderCompact();
+  if (typeof boardSendCompactModeChanged === "function") boardSendCompactModeChanged(r);
+  if (!opts.quiet) {
+    // 档位名从下拉里取，别在这儿再抄一份（改名只改选项文字）
+    const sel = $("dtCompactMode");
+    const hit = sel && Array.prototype.find.call(sel.options, (o) => o.value === S.compactMode);
+    toast("已切换档位：" + (hit ? hit.textContent : S.compactMode) + "（全局生效）");
+  }
+  return S.compactMode;
+}
+
+// 思考强度（max / high / medium / low / minimal / off）：和档位一样是**全局**设置，
+// 但它存在 agent_config.json（配置页那个「思考强度」文本框改的就是它），所以走
+// /api/config 而不是 /api/compact。后端写盘后只同步被改的键（web_agent.py 的
+// _handle_set_config），下一轮请求立刻用新值 —— 不用重启进程。
+async function applyEffort(val, opts) {
+  opts = opts || {};
+  const v = String(val || "").trim().toLowerCase() || "off";
+  let r = null;
+  try {
+    r = await api("/api/config", { reasoning_effort: v });
+  } catch (err) {
+    if (typeof dtRenderEffort === "function") dtRenderEffort();
+    if (!opts.quiet) toast("切换思考强度失败：" + err.message, true);
+    return null;
+  }
+  S.effort = v;
+  if (typeof dtRenderEffort === "function") dtRenderEffort();
+  if (!opts.quiet) {
+    // 文字从下拉里取，别在这儿再抄一份（改档位名只改选项文字）
+    const sel = $("dtEffort");
+    const hit = sel && Array.prototype.find.call(sel.options, (o) => o.value === v);
+    toast("思考强度：" + (hit ? hit.textContent : v) + "（全局生效）");
+  }
+  // 后端会把「被环境变量顶掉的字段」放在 warnings 里：说到但没生效，必须讲出来。
+  if (r && r.warnings && r.warnings.length) toast(r.warnings.join("；"), true);
+  return v;
+}
+
 // ---------------------------------------------------------------------------
 // 工作区
 // ---------------------------------------------------------------------------
@@ -1188,10 +1241,26 @@ $("sessBtn").addEventListener("click", () => {
       d.className = "node" + (s.active ? " sel" : "");
       d.innerHTML = '<span class="arrow"></span><span class="ico">' +
         (opened ? "🗂" : "💬") + '</span><span class="nm"></span>';
+      // 名字与统计文案走公共判据（00-core.js sessMeta）：以前这里、标签栏、任务台
+      // 三处各推一遍，同一个会话能显示成三种样子
+      const meta = sessMeta({
+        id: s.id, title: s.title, agent: s.agent,
+        messages: s.messages, tokens: s.tokens, cacheRatio: s.cache_ratio,
+        // /api/sessions 不带 ask，等答题的标记来自全局快照（30-chat.js syncActiveSessions）
+        ask: !!(s.ask || (S.asks && S.asks.has(sessAskKey(s.id, dlgWs)))),
+      });
       d.querySelector(".nm").textContent =
-        s.title + "  （" + s.messages + " 条 · " + fmtNum(s.tokens) + " tk" +
-        (s.cache_ratio ? " · 命中 " + Math.round(s.cache_ratio * 100) + "%" : "") + "）";
-      d.title = opened ? "已在标签栏打开，点击切换" : "点击打开到标签栏";
+        meta.name + (meta.count ? "  （" + meta.count + "）" : "");
+      // 在等答题的会话在这里也标出来：翻历史常常就是为了找"哪个在等我"
+      if (meta.ask) {
+        const q = document.createElement("span");
+        q.className = "sess-ask";
+        q.textContent = "!";
+        q.title = "这个会话在等你答题";
+        d.insertBefore(q, d.querySelector(".ico"));
+      }
+      d.title = (opened ? "已在标签栏打开，点击切换" : "点击打开到标签栏") +
+        (meta.mode.name ? "\n" + meta.mode.icon + " " + meta.mode.name + "模式" : "");
       d.addEventListener("click", () => openSessionInto(s, opened));
       return d;
     };
@@ -1242,19 +1311,16 @@ $("sessBtn").addEventListener("click", () => {
   async function openSessionInto(s, opened) {
     const key = tabKey(s.id, dlgWs);
     if (opened && S.tabs[key]) { closeModal(); switchTabByUser(key); return; }
+    // 打开 = 又需要它了：任务台左栏「关闭会话」用的是同一份标记（00-core.js
+    // boardClosedSet），这里抹掉，否则主界面点开的会话在任务台里依旧看不见。
+    boardClosedSet(dlgWs, s.id, false);
     try {
       // 标签**必须挂在这个会话自己的工作区**上：`ensureTab` 不传 ws 会按当前
       // 工作区兜底，弹窗开着期间切过工作区就会挂错（见 dlgWs 的注释）。
       const t = ensureTab(s.id, tabTitleFor(s.id), dlgWs);
-      // 顺序很重要：先把历史拉下来、**在还隐藏着的面板里**渲染完，最后才切显示。
-      // 反过来的话用户会先看到一个空面板、再"啪"地被几百个节点糊满。
-      if (t && !t.rendered) {
-        const ok = await paintHistoryInto(t);
-        if (!ok) {                         // 拉失败就退回老路：让后端切 active 再试一次
-          await api("/api/sessions/select", { id: s.id }, { ws: dlgWs });
-          await paintHistoryInto(t);
-        }
-      }
+      // 历史不再在这里拉：会话区内嵌了任务台（#board），下面 switchTabByUser →
+      // switchTab 会用 dtSelect 让 #bdChat 自己拉那一屏。以前这里先 paintHistoryInto
+      // 把历史铺进 #sessPanels 里的隐藏面板，那套面板现在已藏、铺了也没人看。
       const r = await api("/api/sessions/select", { id: s.id }, { ws: dlgWs }).catch(() => null);
       if (r) S.sessions = r.sessions || S.sessions;
       S.activeSid = t ? t.key : key;
@@ -1275,10 +1341,10 @@ $("sessBtn").addEventListener("click", () => {
   });
 
   render();
-  // 删除入口在右键菜单里（标签栏 / 任务台列表），这里是"去哪删、删完文件在哪"的说明。
-  const tip = dimLine("删除：右键会话标签（或任务台列表里的会话）→ 删除会话。"
-    + "文件只是挪到「<工作区>\\.ai\\sessions\\old」，列表里消失但还能捞回来；"
-    + "想彻底删就自己去那个文件夹删。");
+  // 界面上**没有删除**（用户要求）：删会话是不可逆的 os.remove，误点就没了。
+  // 叉掉标签只是关闭，随时能在上面表 2 点回来，文件一直在 .ai/sessions。
+  const tip = dimLine("关闭：点标签上的 ✕，或右键 → 关闭。"
+    + "会话文件一直在「<工作区>\\.ai\\sessions\\」，关掉只是不再占着标签栏。");
   tip.style.whiteSpace = "pre-wrap";
   body.appendChild(tip);
   body.appendChild(foot);

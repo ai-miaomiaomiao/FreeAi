@@ -179,10 +179,10 @@ async function openConfig() {
   inCtx.addEventListener("input", () => { draft.context_tokens = inCtx.value; });
   s1.appendChild(ideCfgField("上下文窗口上限", "", inCtx));
 
-  const inOut = ideCfgInput(draft.max_tokens, "text", "留空 = 内置 8192（支持 8K / 16384）");
+  const inOut = ideCfgInput(draft.max_tokens, "text", "留空 = 内置 65536");
   inOut.addEventListener("input", () => { draft.max_tokens = inOut.value; });
   s1.appendChild(ideCfgField("单次输出上限",
-    "留空 = 用内置 8192。超了长回答会被切成半句；按模型微调在聊天区右键压缩按钮里", inOut));
+    "留空 = 用内置 65536。超了长回答会被切成半句；按模型微调在聊天区右键压缩按钮里", inOut));
   body.appendChild(s1);
 
   // ---- ② 自定义网关 ----

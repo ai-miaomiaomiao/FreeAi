@@ -1,0 +1,127 @@
+{
+  "adb": {
+    "description": "跑 adb，只看 Android。★ 查日志用 logcat_search，崩栈就在缓冲区里。",
+    "params": {
+      "action": "logcat_start / logcat_search / args",
+      "pattern": "搜什么，或正则（看 regex）",
+      "path": "日志文件/目录；空=本次的日志",
+      "max_results": "最多返回几条，通常 50",
+      "glob": "文件格式，如 *.log",
+      "exclude": "跳过的文件/目录，如 *.txt",
+      "regex": "true=按正则，false=纯文本",
+      "whole_word": "true=只整词匹配",
+      "context": "每条命中附几行，0-30，常 0",
+      "ignore_case": "默认 true 忽略大小写",
+      "files_only": "true=只列文件名，不列命中行",
+      "args": "其余子命令原样透传，如 [\"devices\",\"-l\"]",
+      "serial": "设备序列号；空=唯一在线设备",
+      "buffers": "缓冲区，默认三项（见 full）",
+      "timeout": "单条 adb 命令超时，默认 30 秒"
+    },
+    "full": "Run adb, Android only. ★ To operate the UI (control table / tap / swipe / screenshot) use the device tool, never hand-write shell input here. ★ For logs use logcat_search — a crash stack and the last repro are already in the device buffers. Searching source / project files is not this tool, use search_text.\n\naction: logcat_start starts a stream to disk and returns its path (fixed name current.log, recreated — good for watching while acting); logcat_search searches by pattern: with a stream running it flushes then searches that stream, otherwise it dumps the device buffers into current-<device>-<time>.log and searches that, and with `path` it reads only files on disk. Both need `serial`.\n\nargs: not a capture — it only means the command in `args` is passed through to adb verbatim (no stream started, no serial required); action=args with `args` given is the same as leaving action out.\n\npattern: regex=false means a pipe character is a literal pipe, not \"or\"; patterns containing a dot, a digit class, a parenthesis or a bracket need regex=true. path: empty = this run's log (the running stream, else a fresh dump); a file or directory reads only files on disk (old crash buffers, archived logs); a missing file falls back to the newest log and says which one it used. ignore_case defaults to true — the opposite of search_text, because log tags differ in case and a case-sensitive search misses hits. files_only lists only the files, no hit lines.\n\nargs passes other adb subcommands through verbatim, one token per element, e.g. [\"devices\",\"-l\"]; it may be given together with action and both run in sequence. serial is the same as adb -s; with several devices online, leaving it out grabs the wrong device or nothing. buffers default main,system,crash. timeout is per adb command, default 30 seconds."
+  },
+  "device": {
+    "description": "看界面/点按/滑动/截图。★ 先 ui 拿控件表，再按 ref 点。",
+    "params": {
+      "action": "ui / tap / mouse / swipe / text / key / screenshot",
+      "direction": "left / right / up / down",
+      "span": "滑动屏幕的比例，默认 0.6",
+      "from_x": "滑动中心 x，0=屏中线",
+      "from_y": "滑动中心 y，0=屏中线",
+      "serial": "序列号；win=本机，mac=Mac",
+      "filter": "只留文字/id 含此串的控件",
+      "all": "也列容器和自绘区",
+      "limit": "最多列几个控件，默认 100",
+      "deep": "把被裁掉的控件带回来",
+      "budget": "电脑侧毫秒上限，默认 5000",
+      "ref": "ui 返回的 ref",
+      "x": "屏幕绝对 x",
+      "y": "屏幕绝对 y",
+      "points": "一串坐标，如 1,2 3,4",
+      "text": "按控件文字/id 找并点它",
+      "key": "键名；电脑侧可 ctrl+s 组合",
+      "hold": "按住多少毫秒（长按）",
+      "double": "true=双击（电脑侧）",
+      "button": "left / right / middle",
+      "hwnd": "窗口句柄；0=按标题找",
+      "title": "按标题子串找一个窗口",
+      "keep": "保留几张截图，默认 20",
+      "tag": "文件名后缀，区分前后",
+      "full": "true=原分辨率不缩放",
+      "max_side": "长边像素上限，0=不缩放"
+    },
+    "full": "Look at the UI / tap / screenshot — Android, iOS and this computer share one set of calls. **Operating the UI is always two steps: ui first, then tap.** action=ui returns a tappable control table and its tail gives \"tap item N: tap x=… y=…\" — copy it verbatim, never eyeball coordinates from a screenshot. action=screenshot only when ui can't answer; it returns a path, read it with the image tool. Android logs (logcat) and other adb commands are not this tool, use adb.\n\naction: ui shows the control table; tap clicks by ref or by control text; mouse clicks by coordinates (computer side only, it moves the mouse); swipe / text / key / screenshot are those actions.\n\nui: filter keeps only controls whose text / id contains the substring (dozens of controls → narrow it); all also lists containers and self-drawn regions (to tell whether something exists at all); limit is how many controls to list, default 100 (120 with all); deep brings back the trimmed-away controls; budget (computer side) is how many milliseconds the dump may take, default 5000 — raise it for browsers and big IDEs.\n\nswipe: direction is the finger direction — left = look at the page on the right, up = look further down, right / down the reverse. span = fraction of the screen to travel, default 0.6 (0.2-0.9), shrink it to nudge a list a little. from_x / from_y pass the swipe centre so only one region scrolls; 0 means the centre line.\n\ntap: ref (computer side) is the ref a recent ui returned; points (Android) taps a string of coordinates at once, shaped \"1,2 3,4\", one adb round trip, up to 24 points per screen; text (Android) finds the centre by control text / id and taps it, saving a ui call — for the text action it is the string to type (ASCII only); hold = how many milliseconds to hold (long press); double / button (computer side) are double click and which mouse button (default left).\n\nmouse (computer side only): x / y are absolute screen pixels. key: a key name or combo on the computer side (ctrl+s, alt+tab); Android knows single keys only, no + combos. serial: \"win\" = this computer, \"mac\" = a Mac, a serial such as demo_device_p = that Android device, an iOS UDID or \"ios\", empty = the single online Android device. screenshot (computer side): keep = how many to keep (default 20), tag = filename suffix to tell before / after apart, full = original resolution unscaled (only for pixel-by-pixel work), max_side = long-edge cap, 0 = no scaling. hwnd (computer side): target window handle, 0 = find it by title, otherwise the foreground window; title finds a window by title substring (case-insensitive), several hits take the topmost."
+  },
+  "dir_sync": {
+    "description": "比两个目录出合并计划，一侧可远在 ssh://。★ scan→plan→diff→apply。",
+    "params": {
+      "action": "scan / plan / diff / apply / status",
+      "left": "左侧目录（本机绝对或 ssh://）",
+      "right": "右侧目录；看 direction",
+      "glob": "只比 fnmatch 匹配的文件",
+      "exclude": "跳过的目录名，如 [\".git\"]；空数组=默认表",
+      "use_hash": "大小同 mtime 异时比 sha1",
+      "max_files": "每侧最多扫多少个文件，默认 5 万",
+      "plan_id": "scan 返回的 plan_id",
+      "only": "changed / only_left / only_right / modified / same / all",
+      "limit": "最多列几条，默认 80",
+      "offset": "从第几条开始，默认 0",
+      "path": "plan 里的一条相对路径",
+      "context_lines": "diff 附几行上下文，默认 3",
+      "paths": "apply 要写的路径，如 [\"app/a.kt\"]",
+      "direction": "left2right / right2left",
+      "dry_run": "默认预演，false 才真写",
+      "delete_extra": "true=也删目标侧多余文件",
+      "backup": "默认先备份，备份失败就中止",
+      "max_bytes": "超过这个大小的文件跳过，默认 32MB"
+    },
+    "full": "Compare two directories and produce a merge plan; one side may be a local directory and the other a remote workspace (ssh://…). The order is fixed: scan once → plan pages through the result by plan_id → diff one file → apply with an explicit paths list, and the difference list never sits in context. apply rehearses by default, backs up before overwrite/delete and aborts everything if the backup fails. No three-way merge: when both sides changed the same file, read the diff and edit_file it.\n\naction: scan builds the plan and returns a plan_id; plan pages through the difference list; diff shows one file's difference; apply writes; status shows the last plan and the backup directory. left / right are directories (local absolute or ssh:// remote); with direction=left2right the right side is the target. glob limits the comparison to matching files (fnmatch, e.g. *.c or device/**/*.kt). exclude adds directory names to skip (exact match); an empty array uses the default list, [\"\"] excludes nothing. use_hash compares files with equal size but different mtime by sha1 (more accurate, costs one read per file), default false. max_files caps how many files each side scans, default 50000 — beyond that it marks the result truncated.\n\nplan: only picks which class to show, default changed (anything not identical); limit is how many entries to list, default 80; offset pages, default 0. diff: path is one relative path copied from the plan, context_lines defaults to 3. apply: paths is required (an empty list is refused); direction defaults to left2right (left overwrites right); dry_run rehearses unless explicitly false; delete_extra also deletes files that exist only on the target side, default false; backup defaults to true (with no workspace there is nowhere to back up and it refuses unless false); max_bytes skips files larger than that (not read, written or backed up), default 32MB."
+  },
+  "ffmpeg": {
+    "description": "调用项目自带 ffmpeg，参数原样透传；也能转图、缩放、抽帧。",
+    "params": {
+      "args": "去掉 ffmpeg 的整串，如 [\"-i\",\"a.wav\",\"b.mp3\"]"
+    },
+    "full": "Call the project's bundled ffmpeg — one param, `args`, the whole command line minus `ffmpeg` itself, passed through in order. No whitelist, no rewriting. A raw stream must give -f / -ar / -ac itself and they must come before -i, otherwise Invalid data found. It also converts image formats / scales / extracts frames.\n\nBoundaries that bite:\n- `-nostdin` is added for you, `-y` is NOT: an already existing output path makes ffmpeg ask for confirmation, which under a non-tty ends as an error — add `-y` yourself to overwrite.\n- No path check and no cwd change: relative paths resolve against the server process cwd, so write absolute paths.\n- Timeout is fixed at 900 s and is not a parameter. A user pressing stop aborts the run and the result says `用户点了停止` — that is not a parameter error, do not blindly re-run the same command.\n- Binary order: config `ffmpeg_path` → config `ffmpeg_dir` → bundled `ffmpeg/bin` → PATH. The first content line `工具：…（来自 …）` names the one that ran. Only ffmpeg is callable; ffprobe ships alongside but is not exposed — probe with `ffmpeg -i file` and read stderr.\n- stderr comes back as head 1500 + tail 2500 chars with the version banner stripped, so a long transcode should add `-v error` (or `-loglevel error`), or the middle you need is gone.\n- Empty `args` is refused on purpose: bare ffmpeg prints the banner and exits 0, and a silent success is worse than an error."
+  },
+  "figma": {
+    "description": "操作 Figma：读设计树、改画布节点、导出图片。",
+    "params": {
+      "args": "子命令+参数，如 list"
+    },
+    "full": "Operate Figma: read the design tree, write / change nodes on the canvas, export images.\n\n`args` is one string, one of: `<tool> key=value …` (e.g. `get_figma_data fileKey=abc nodeId=1:2`), `<tool> {json}` (e.g. `create_frame {\"x\":0,\"y\":0}`), or the local subcommands `list` / `show <tool>` / `help` / `geom` / `at <nodeId> [dir] [gap=N]`. ★ The full syntax, the subcommand table and the server-side traps are in `web/md/Figma插件语法.md` — read it before the first write call instead of guessing key names.\n\n`sessionId` / `pageId` / `pageRevision` / `operationId` are filled in automatically — never hand-write them (a fixed operationId collides, an empty one is refused).\n\nWhen touching the Figma UI pick one route by priority instead of trying every level: proxy > `device ui` > `device tap ref=N` > `image`; never click by coordinates (it grabs the mouse)."
+  },
+  "free": {
+    "description": "跑 free/src 下登记过、以后还会复用的 Python 脚本。",
+    "params": {
+      "action": "list / run / log",
+      "path": "脚本路径，须在 free/src 内",
+      "args": "argv 一项一参，如 [\"--force\"]",
+      "timeout": "超时秒数，默认 300，上限 600",
+      "cwd": "工作目录，须在 free/src 内",
+      "count": "log 回放几条，默认 10"
+    },
+    "full": "Runs **registered, reusable** Python scripts under `free/src`. The only test: **will this Python run again later**? Yes → use this tool (`action=\"list\"` first, and if nothing fits, edit an existing script in place instead of creating a near-duplicate); No (a one-off calculation / single sweep) → **don't put it in free**, write `.ai/temp/tmp_py/xxx.py` and run it with run_command; build / adb / win scripts always go to `.ai/auto/` and run_script. Every run is logged.\n\naction: list = which scripts exist (with purpose and params); run = run one; log = replay the recent runs (count, default 10; with path it replays only that script's runs, empty = all). path for run is given in the form list returns (`free/src/xxx.py` or just `xxx.py`) and must stay inside free/src. args is argv in order, one element per param — an empty array passes nothing, and a string is taken as ONE param. timeout defaults to 300 (cap 600); beyond it the whole process tree is killed. cwd defaults to the script's own directory and must also stay inside free/src."
+  },
+  "mcp": {
+    "description": "MCP 客户端管理；各服务器的工具已直接进表，平时不用调。",
+    "params": {
+      "action": "list / reload / tools / call",
+      "server": "servers 键名（mcp.json）",
+      "tool": "原始工具名，不带 mcp_ 前缀",
+      "arguments": "原样转发的对象，如 {\"file\":\"./a.txt\"}"
+    },
+    "full": "Management tool for the MCP (Model Context Protocol) client. Each server's tools already enter the tool table **directly** as `mcp_<server>_<tool>`, so you don't normally call this; it is only for configuration and troubleshooting.\n\naction: list = status; reload = reload the config; tools = the raw tool list of one server; call = invoke one tool manually. server is the server name (the `servers` key in `.ai/mcp.json`), required for action=tools / call. tool is that server's **raw** tool name (not the one with the mcp_ prefix), required for action=call. arguments is the JSON object passed to that tool as-is, together with action=call."
+  },
+  "run_script": {
+    "description": "跑脚本，按扩展名选解释器。★ 工程操作写进脚本跑。",
+    "params": {
+      "action": "run / recent",
+      "path": "脚本路径，默认在 .ai/auto/",
+      "args": "一般留空，如 [\"1\"]",
+      "cwd": "工作目录，默认脚本所在目录",
+      "timeout": "超时秒数，默认 300"
+    },
+    "full": "Run a script (.bat / .cmd / .ps1 / .sh / .py); the interpreter is picked by extension and the working directory follows the script. ★ Engineering operations like build / install / push belong in a script, don't piece them together with run_command. Local and ssh:// remote workspaces both work — remote accepts whatever that server's OS can run: Linux .sh / .bash / .py, Windows .bat / .cmd / .exe / .ps1 / .py (platform_compat probes and decides).\n\naction: run = execute a script; recent = the run history by cumulative runs, most used first. path defaults to under the current workspace root's `.ai/auto/` — the naming convention there is device serial + purpose, and absolute paths / serials are hard-coded inside the script rather than passed in. args is normally left empty (fixed values live in the script); it only exists for running one script with several parameter sets, read as %1 %2 / sys.argv inside the script. cwd defaults to the script's own directory. timeout defaults to 300 seconds. A script that doesn't exist yet returns the skeleton to create."
+  }
+}

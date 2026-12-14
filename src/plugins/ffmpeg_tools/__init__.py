@@ -80,48 +80,12 @@ class _Bad(Exception):
     """参数不合法（直接回给模型，不是内部错误）。"""
 
 
-# ---- 中文原文（原 SCHEMA 描述，改英文前留档）----
-# SCHEMA = {
-#     "type": "function",
-#     "function": {
-#         "name": "ffmpeg",
-#         "description": (
-#             "调用工程自带的 ffmpeg。`args` 原样透传：把整条命令行去掉 `ffmpeg` "
-#             "本身，按顺序写进去，插件不改写、不加白名单。裸流必须自己给 "
-#             "-f/-ar/-ac 且写在 -i 之前，否则报 Invalid data found。"
-#             "也能转图片格式 / 缩放 / 抽帧。速查见 md/ffmpeg速查.md。"
-#         ),
-#         "parameters": {
-#             "type": "object",
-#             "properties": {
-#                 "args": {
-#                     "type": "array",
-#                     "items": {"type": "string"},
-#                     "description": (
-#                         "**必传**。ffmpeg 的参数，按命令行顺序原样给（不含 "
-#                         "`ffmpeg` 本身）。如 "
-#                         "[\"-i\",\"a.wav\",\"-c:a\",\"libopus\",\"b.opus\"]、"
-#                         "[\"-i\",\"in.pcm\",\"-f\",\"s16le\",\"-ar\",\"8000\","
-#                         "\"-ac\",\"1\",\"-af\",\"astats,ebur128\","
-#                         "\"-f\",\"null\",\"-\"]。"
-#                     ),
-#                 },
-#             },
-#             "required": ["args"],
-#         },
-#     },
-# }
-
 SCHEMA = {
     "type": "function",
     "function": {
         "name": "ffmpeg",
         "description": (
-            "Call the project's bundled ffmpeg. `args` passes through verbatim: the whole command line "
-            "minus `ffmpeg` itself, in order; the plugin rewrites nothing and applies no whitelist. A raw "
-            "stream must give -f/-ar/-ac itself and they must come before -i, otherwise it reports "
-            "Invalid data found. It also converts image formats / scales / extracts frames. Quick "
-            "reference: md/ffmpeg速查.md."
+            ""
         ),
         "parameters": {
             "type": "object",
@@ -130,12 +94,7 @@ SCHEMA = {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "ffmpeg arguments in command-line order, verbatim (without "
-                        "`ffmpeg` itself). E.g. "
-                        "[\"-i\",\"a.wav\",\"-c:a\",\"libopus\",\"b.opus\"], "
-                        "[\"-i\",\"in.pcm\",\"-f\",\"s16le\",\"-ar\",\"8000\","
-                        "\"-ac\",\"1\",\"-af\",\"astats,ebur128\","
-                        "\"-f\",\"null\",\"-\"]."
+                        ""
                     ),
                 },
             },

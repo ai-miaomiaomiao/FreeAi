@@ -8,15 +8,18 @@
 
   · JSON 里**只放文案**。"有哪些工具、哪些参数、哪个工具挂哪个 handler"
     仍然由代码定义 —— 表是覆盖，不是定义。
-  · 文件缺失 / JSON 语法错 / 键写错 → 一律回退到代码里的内置默认值，
-    只在控制台打一行 warn。绝不让"手滑改错一个逗号"变成服务起不来。
-  · 所以代码里那些默认文本**不要删**：它们就是兜底。
+  · `system.json` 这类段落表：文件缺失 / JSON 写坏 → 回退代码里的默认值，
+    只在控制台打一行 warn。绝不让"手滑改错一个逗号"变成服务起不来，
+    所以调用方写在代码里的那几段默认文本**不要删**。
+  · `tools.json` / `plugin_tools.json` 相反是**严格单一来源**：代码里的
+    description 一律空串，表里缺项就是错误 —— `apply_tools` 直接抛，
+    `apply_plugin_tools` 剔除那个工具并 warn。
 
 当前的几张表：
 
-    tools.json   每个工具的 description + 各参数 description
-    system.json  系统提示里的固定段落（工具使用约定、本机可写目录说明）
-    init.json    首次进工作区时"整理记忆"用的 prompt 与记忆模板
+    tools.json         内置工具（TOOL_SCHEMAS）的 description + 各参数 description
+    plugin_tools.json  插件工具的 description（插件可热插拔，宽松校验）
+    system.json        系统提示里的固定段落（工具使用约定、本机可写目录说明）
 """
 
 from __future__ import annotations
@@ -79,6 +82,22 @@ def text(section: str, key: str, default: str = "") -> str:
     return val if isinstance(val, str) and val else default
 
 
+def full(name: str) -> str:
+    """取一个工具的长版说明（表里的 `full`）；没配返回空串。
+
+    内置工具在 `tools.json`、插件工具在 `plugin_tools.json`，两张表都查一遍。
+    短描述只管「这是干什么」，踩过的坑写在 `full` 里，所以它不进每轮提示，
+    只按名取：`search_tools` 取一次，或者工具失败后由框架贴到结果末尾。
+    """
+    for table_name in ("tools", "plugin_tools"):
+        tip = _load(table_name).get(name)
+        if isinstance(tip, dict):
+            val = tip.get("full")
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
 def _copy_schema(schema: dict) -> dict:
     """浅拷贝一层到"可安全改"的深度：schema / function / parameters / 各字段。"""
     fn = dict(schema.get("function") or {})
@@ -97,7 +116,14 @@ def _copy_schema(schema: dict) -> dict:
 def apply_tools(schemas: list, required=None) -> list:
     """把 `tools.json` 的描述套到工具表上，返回**新列表**（不动入参）。
 
-    结构：`{"工具名": {"description": "...", "params": {"参数名": "..."}}}`
+    结构：`{"工具名": {"description": "...", "params": {"参数名": "..."},
+    "full": "..."}}`。三键口径与 `plugin_tools.json` 相同：`description`
+    ≤100 字（一句作用 + 至多一条 ★）；`params` 每项 hint 硬上限 100 字、推荐
+    ≤20 字（写「是什么 + 取值 / 默认 / 坑」，不许只重复参数名）；枚举型参数
+    **必须列全所有值名**（`a / b / c`），语义留在 `full`；数组 / 对象型参数必须
+    带一处最低可用 JSON（如 `["--info"]`、`{"file":"./a.txt"}`）。`full` 是完整
+    说明，只由 `search_tools` 按名取、不进每轮提示。这些长度都是人工契约，
+    代码不校验。
 
     **严格模式**：描述只有这一份，代码侧不再保留兜底文案（`TOOL_SCHEMAS` 里的
     description 一律是空串）。所以出问题必须立刻喊出来，不能静默退化：
@@ -107,8 +133,8 @@ def apply_tools(schemas: list, required=None) -> list:
     · `params` 里写了代码里不存在的参数名 → 抛（笔误静默跳过最难查）；
     · 表里有、但本次工具表里没有的工具名 → 抛（多半是工具改名了没同步）。
 
-    插件工具（`agent_plugins.tool_schemas()`）的描述仍写在插件里，不在校验
-    范围内 —— 它们不在这张表里。
+    插件工具（`agent_plugins.tool_schemas()`）不归这张表管，走
+    `apply_plugin_tools` + `plugin_tools.json`。
     """
     table = _load("tools")
     if not table:
@@ -171,6 +197,57 @@ def apply_tools(schemas: list, required=None) -> list:
         raise RuntimeError(
             "src/modeltips/tools.json 和工具定义不一致 —— " + "；".join(problems)
             + "。代码侧已不再保留兜底文案，请同步这个 JSON。")
+    return out
+
+
+def apply_plugin_tools(schemas: list) -> list:
+    """把 `plugin_tools.json` 的描述套到插件提供的工具上，返回**新列表**。
+
+    结构和 `tools.json` 一样，但校验是**宽松**的：插件能热插拔（plugins/ 下
+    多一个目录是常态），缺一段描述不该像内置工具那样把整张表掀翻。
+
+    · 表读不到 → 打一行 warn，本轮插件工具全部不下发；
+    · 某个工具没描述 → 剔除这一个、打一行 warn，其余照发；
+    · 表里有、插件这次没提供 → 不管（插件被禁用或删掉是正常状态）；
+    · 参数描述：表里写了就覆盖，没写就保留插件里的那份 —— 插件里的已全置空，
+      所以漏写等于模型只看到参数名，按 bug 修。
+
+    表格式与 `tools.json` 一致：`description` ≤100 字、`params` 每项 hint 硬上限
+    100 字、推荐 ≤20 字；枚举型参数必须列全所有值名（语义留在 `full`），数组 /
+    对象型参数必须带一处最低可用 JSON。`full` 是完整说明，只由 `search_tools` 按名取、
+    不进每轮提示。限长同属人工契约，不校验。
+    """
+    table = _load("plugin_tools")
+    if not table:
+        if "plugin_tools" not in _WARNED:
+            _WARNED.add("plugin_tools")
+            print("[warn] src/modeltips/plugin_tools.json 读不到，"
+                  "本轮插件工具不下发（内置工具不受影响）")
+        return []
+
+    out = []
+    for schema in schemas or []:
+        if not isinstance(schema, dict):
+            continue
+        item = _copy_schema(schema)
+        fn = item["function"]
+        name = str(fn.get("name") or "")
+        tip = table.get(name)
+        desc = tip.get("description") if isinstance(tip, dict) else None
+        if not (isinstance(desc, str) and desc.strip()):
+            key = "plugin:" + name
+            if key not in _WARNED:
+                _WARNED.add(key)
+                print("[warn] 插件工具 %s 在 plugin_tools.json 里没有描述，"
+                      "已从工具表剔除" % name)
+            continue
+        fn["description"] = desc.strip()
+        props = ((fn.get("parameters") or {}).get("properties") or {})
+        for key, val in (tip.get("params") or {}).items():
+            node = props.get(key)
+            if isinstance(node, dict) and isinstance(val, str) and val:
+                node["description"] = val
+        out.append(item)
     return out
 
 

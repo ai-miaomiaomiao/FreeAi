@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import subprocess
@@ -48,6 +49,10 @@ PORT = int(os.environ.get("AGENT_PORT", "8000"))
 #: 托盘自己的日志。pythonw 没有控制台，异常只能落这里。
 LOG_FILE = os.path.join(ROOT_DIR, ".ai", "tray.log")
 
+#: 上次 `--app=` 拉起来的应用窗口句柄。存盘是为了下次点托盘直接认这个窗口，
+#: 而不是靠标题去猜（猜错就把用户正开着的普通浏览器窗口当成应用窗口）。
+APP_WINDOW_FILE = os.path.join(ROOT_DIR, ".ai", "tray_window.json")
+
 #: 多久刷新一次状态（秒）。2 秒够跟手了。
 REFRESH_INTERVAL = 2.0
 
@@ -63,9 +68,11 @@ LOG_MAX_BYTES = 1024 * 1024
 #: 托盘图标 ID。同一个窗口可以挂多个图标，这里只用一个。
 TRAY_UID = 1
 
-#: 应用模式窗口的标题前缀（产品名），用来认领"已经开着的那一个窗口"。
+#: 应用模式窗口的标题（产品名），用来认领"已经开着的那一个窗口"。
 #: ⚠️ 必须和 src/index.html 的 <title>、web_agent.py 的 _APP_WINDOW_TITLE
 #: 逐字一致 —— 认不到窗口不会报错，只会表现为"双击托盘每次新开一个"。
+#: 匹配是**精确**比较（不是前缀）：普通浏览器窗口的标题是
+#: "FREE_AI - 用户配置 1 - Microsoft Edge"，按前缀会把这类窗口认成应用窗口。
 APP_TITLE = "FREE_AI"
 
 #: 自定义消息号。WM_APP 之后的号是留给应用自己的（0x8000+）。
@@ -522,6 +529,28 @@ if os.name == "nt":
     user32.SetForegroundWindow.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 
+    # 抢前台要用的几个。托盘进程在后台，直接 SetForegroundWindow 会被系统
+    # 静默拒绝（返回 0），所以得先 AttachThreadInput 挂到当前前台窗口的线程上。
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = []
+
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.AttachThreadInput.argtypes = [
+        wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.GetCurrentThreadId.argtypes = []
+
     # 找已有应用窗口。EnumWindows 回调里要拿窗口句柄和标题，
     # 所以 EnumWindowsProc 的 argtypes 必须写全，否则 64 位下句柄会被截断。
     user32.IsWindowVisible.restype = wintypes.BOOL
@@ -685,19 +714,29 @@ def _find_browser_app():
     return None
 
 
-def _find_app_window():
-    """找出已经开着的应用模式窗口，返回 HWND；没有就返回 None。
+def _is_app_window(hwnd) -> bool:
+    """hwnd 还是不是一个活着的 Chromium 顶层窗口。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        if not user32.IsWindow(hwnd):
+            return False
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls, 256)
+        return cls.value == "Chrome_WidgetWin_1"
+    except Exception:
+        return False
 
-    为什么要找窗口而不是记 PID：
-      --app 其实是同一个浏览器进程的一个新窗口，浏览器自己会把这次启动
-      转交给已有进程再退出，Popen 拿到的 PID 大概率当场就没了，记它没用。
-      所以改成找窗口——Chrome 和 Edge 的应用窗口类名都是 Chrome_WidgetWin_1，
-      标题取自页面 <title>，按"类名 + 标题关键字"匹配足够可靠。
+
+def _list_chromium_windows():
+    """列出所有可见的 Chromium 顶层窗口：[(hwnd, 标题)]。
+
+    Edge 和 Chrome 的窗口类名都是 Chrome_WidgetWin_1，普通窗口和应用窗口
+    一样 —— 所以类名只能用来"缩小范围"，区分还得靠标题或"是新冒出来的那个"。
     """
+    out = []
     if os.name != "nt":
-        return None
-
-    found = []
+        return out
 
     def _cb(hwnd, _lparam):
         try:
@@ -709,13 +748,7 @@ def _find_app_window():
                 return True
             title = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, title, 512)
-            # 只看前缀：标题后面可能还跟着别的东西（任务台是 "FREE_AI · TASKS"）。
-            # 但任务台窗口的前缀一样 —— 它要是被认成主窗口，点托盘图标就只是
-            # 把任务台提到前面，主界面纹丝不动。
-            # ⚠️ "TASKS" 与 37-detached.js 里 document.title 的后半段保持一致。
-            if title.value.startswith(APP_TITLE) and "TASKS" not in title.value:
-                found.append(hwnd)
-                return False           # 找到就停
+            out.append((hwnd, title.value))
         except Exception:
             pass
         return True
@@ -724,22 +757,94 @@ def _find_app_window():
         user32.EnumWindows(EnumWindowsProc(_cb), 0)
     except Exception as e:
         _log("枚举窗口失败：%r" % (e,))
-    return found[0] if found else None
+    return out
+
+
+def _load_app_window():
+    """读出上次记下的应用窗口句柄，还活着就返回它，否则 None。
+
+    这里对标题放宽（只要以 APP_TITLE 开头就行，任务台窗口的
+    "FREE_AI · TASKS" 也算）：句柄是自己写下来的，不存在认错窗口的问题。
+    """
+    try:
+        with open(APP_WINDOW_FILE, "r", encoding="utf-8") as f:
+            hwnd = int(json.load(f).get("hwnd") or 0)
+    except Exception:
+        return None
+    if _is_app_window(hwnd):
+        return hwnd
+    return None
+
+
+def _save_app_window(hwnd) -> None:
+    try:
+        os.makedirs(os.path.dirname(APP_WINDOW_FILE), exist_ok=True)
+        with open(APP_WINDOW_FILE, "w", encoding="utf-8") as f:
+            json.dump({"hwnd": int(hwnd), "ts": time.time()}, f)
+    except Exception as e:
+        _log("记录应用窗口失败：%r" % (e,))
+
+
+def _find_app_window():
+    """找出已经开着的应用模式窗口，返回 HWND；没有就返回 None。
+
+    为什么要找窗口而不是记 PID：
+      --app 其实是同一个浏览器进程的一个新窗口，浏览器自己会把这次启动
+      转交给已有进程再退出，Popen 拿到的 PID 大概率当场就没了，记它没用。
+
+    认窗口的顺序（先精确后宽松，缺一不可）：
+      1. 上次 spawn 之后记下的句柄（存盘，跨进程复用）—— 最可靠；
+      2. 退回来按标题**精确**匹配 APP_TITLE。这里必须精确：普通浏览器窗口的
+         标题是 "FREE_AI - 用户配置 1 - Microsoft Edge"，旧的 startswith
+         判定会把它当成应用窗口，于是双击托盘只是把这个网页提到前面，
+         app 窗口永远不开。任务台的 "FREE_AI · TASKS" 也因精确匹配被排除。
+    """
+    saved = _load_app_window()
+    if saved:
+        return saved
+
+    for hwnd, title in _list_chromium_windows():
+        if title.strip() == APP_TITLE:
+            _save_app_window(hwnd)      # 认到的窗口记下来，下次不用再猜
+            return hwnd
+    return None
 
 
 def _activate_window(hwnd) -> bool:
-    """把已有窗口提到最前；最小化的先还原。成功返回 True。
+    """把已有窗口提到最前；最小化的先还原。真的提到前面了才返回 True。
 
-    Windows 有个限制：非前台进程调 SetForegroundWindow 可能被拒绝。
-    这里靠"还原窗口"顺带拿到焦点，拿不到也不影响——用户至少能看到它。
+    为什么要这么绕：Windows 只允许"前台进程"抢焦点，托盘在后台，
+    直接 SetForegroundWindow 会被系统**静默拒绝**（返回 0，窗口一动不动）——
+    旧代码不看返回值，日志写"复用已有应用窗口"，用户看到的还是原来那个网页。
+    办法是 AttachThreadInput 把本线程的输入队列临时挂到当前前台窗口的线程上，
+    共享输入状态后 SetForegroundWindow 才会生效，做完立刻解绑。
     """
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
             user32.ShowWindow(hwnd, SW_SHOW)
-        user32.SetForegroundWindow(hwnd)
-        return True
+
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            ok = bool(user32.SetForegroundWindow(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        _log("激活窗口没生效（hwnd=%s，SetForegroundWindow=%d）" % (hwnd, ok))
+        return False
     except Exception as e:
         _log("激活窗口失败：%r" % (e,))
         return False
@@ -748,11 +853,38 @@ def _activate_window(hwnd) -> bool:
 #: 应用窗口的启动去重时间戳：spawn 之后到这个时刻之前，一律不再新开。
 #:
 #: 双击托盘时 Windows 发的是三条消息（UP → DBLCLK → UP），不是一条。
-#: 而 `--app` 刚拉起来时窗口还在加载、标题还是空的，_find_app_window 按标题
-#: 找不到它 —— 于是这三次调用都判定为"还没有窗口"，各开一个，双击 = 三个窗口。
+#: `--app` 刚拉起来时窗口还在加载、标题还是空的，_find_app_window 认不到它 ——
+#: 于是这三次调用都判定为"还没有窗口"，各开一个，双击 = 三个窗口。
+#: 时间戳挡住宽限期内的重复消息，而第一次 spawn 之后把窗口句柄存盘
+#: （_save_app_window），后面的消息就能直接认到这个窗口。
 #: 所有调用都跑在同一个消息循环线程里，一个时间戳就够，不用锁。
 _app_pending_until = 0.0
-_APP_SPAWN_GRACE = 6.0       # 浏览器冷启动到窗口出现一般 <2s，留足余量
+#: 也是等新窗口出现的最长时间。浏览器冷启动到窗口出现一般 <2s，留足余量。
+_APP_SPAWN_GRACE = 6.0
+
+
+def _wait_new_window(before, timeout: float):
+    """在 timeout 内等一个"新冒出来的"Chromium 窗口，返回 HWND；没有返回 None。
+
+    为什么不能 spawn 完就走：
+      `--app=` 是把启动转交给已经开着的浏览器进程，窗口不是立刻就有，
+      而且刚出来时标题还是空的 —— 只能靠"spawn 前后枚举两遍，取差集"认出它。
+    为什么要优先等标题对上 APP_TITLE：
+      同一时刻用户自己开的浏览器窗口也可能落进差集里；标题能对上的是我们的。
+      认到一个还没标题的候选后再多等一会儿给它加载标题，超时就认这个候选。
+    """
+    deadline = time.time() + timeout
+    candidate = None
+    while time.time() < deadline:
+        fresh = [(h, t) for h, t in _list_chromium_windows() if h not in before]
+        named = [h for h, t in fresh if t.strip() == APP_TITLE]
+        if named:
+            return named[0]
+        if fresh and candidate is None:
+            candidate = fresh[0]
+            deadline = min(deadline, time.time() + 1.5)
+        time.sleep(0.15)
+    return candidate
 
 
 def _open_app_mode() -> None:
@@ -775,7 +907,11 @@ def _open_app_mode() -> None:
             _log("复用已有应用窗口（hwnd=%s）" % hwnd)
             _app_pending_until = 0.0     # 窗口已经在了，宽限期没意义
             return
-        _log("找到窗口但激活失败，改为新建一个")
+        # 窗口在、但抢不到前台（别的进程正占着前台）。这种时候新开一个只会
+        # 再多一个看不见的窗口，退回默认浏览器 —— 至少用户马上看得到页面。
+        _log("应用窗口在（hwnd=%s）但没能提到前台，改用默认浏览器" % hwnd)
+        _open_default()
+        return
 
     exe = _find_browser_app()
     if not exe:
@@ -789,6 +925,7 @@ def _open_app_mode() -> None:
         return
     _app_pending_until = now + _APP_SPAWN_GRACE
 
+    before = set(h for h, _t in _list_chromium_windows())
     try:
         subprocess.Popen(
             [exe, "--app=%s" % _url()],
@@ -800,6 +937,18 @@ def _open_app_mode() -> None:
         _app_pending_until = 0.0
         _log("应用模式打开失败：%r，退回默认浏览器" % (e,))
         _open_default()
+        return
+
+    # 等窗口冒出来并记下句柄：下次点托盘直接认它，不用再靠标题猜。
+    hwnd = _wait_new_window(before, _APP_SPAWN_GRACE)
+    if hwnd:
+        _save_app_window(hwnd)
+        _log("应用窗口已出现（hwnd=%s）" % hwnd)
+    else:
+        # 窗口一直没出现（浏览器被拦、参数被吞）。宽限期在这段等待里已经用完，
+        # 而双击剩下的两条消息还排在队列里 —— 补一小段宽限，别一次点击开三个。
+        _app_pending_until = time.time() + 1.0
+        _log("等了 %.0fs 没看到新的应用窗口" % _APP_SPAWN_GRACE)
 
 
 def _restart_service() -> None:

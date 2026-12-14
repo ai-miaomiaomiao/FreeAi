@@ -27,6 +27,9 @@
 const DT = {
   on: false,
   items: [],
+  // 右键「关闭会话」关掉的会话：只从 items 里拿掉（会话文件没动），
+  // 留在这里给「历史会话」弹窗当第二张表。dtLoadItems 每拍重建。
+  closedItems: [],
   remotes: [],              // 远程工作区（ssh://...），dtLoadItems 每次刷新
   sig: "",
   key: "",                  // "chat|ws|sid" / "term|jobid"
@@ -50,7 +53,12 @@ const DT = {
     // 这个会话用的智能体（src/modes/*.json 的 id）。空 = 用默认模式；
     // 真正的值以会话文件为准（dtLoadHistory 拿到 /api/session 的 agent 后覆盖）。
     agent: "",
+    // 历史怎么进上下文（auto 自动压缩 / user 只带用户消息 / none 不带历史 /
+    // lite 精简 / notes 结论历史）：**全局**设置，存在 .ai/ui.json，见 S.compactMode。
     reasoning: "",          // 本轮模型的思考过程（只给界面，见 /api/chat/live）
+    // 思考过程最近一次**真的长出新字**的时刻（Date.now()）。dtThinking()
+    // 用它判「还在思考」，而不是「本轮还没有正文和工具」—— 见那个函数。
+    rAt: 0,
     trace: "",              // 本轮工具轨迹（后端 /api/chat/live 带回来的）
     traceSig: "",           // 上次画过的 trace，变了才重建工具行（免得每秒闪）
     segs: [],               // 有序段：[{kind:"text",text} | {kind:"tool",id,name,args,result,ok}]
@@ -62,7 +70,6 @@ const DT = {
     segKeys: [],
     segEls: [],             // 和 segs 一一对应的 DOM（被折掉的早期工具行是 null）
     segMoreEl: null,        // 「⋯ 还有 N 条更早的工具记录」那颗按钮
-    toolCap: 0,             // 工具行折叠上限；0 = 用默认 DT_MAX_TOOLS（展开后置成大数）
     // 实时路径的工具行账本，**时间序**（最早的在前）：超上限时从头部摘节点。
     // 只留 segEls 不够 —— 那儿按下标存，找不出"哪几行最早"。
     toolRows: [],
@@ -193,33 +200,24 @@ function dtKey(kind, ws, id) {
  * 过的（Windows 上 `/` 转 `\` 且**转小写**）。前端 `S.trees` 里是原始写法
  * （`D:\workspace\demo`）。不归一化直接拼 key，就永远对不上，列表里所有会话
  * 都显示成"空闲"，耗时和停止键自然也不出现。
+ *
+ * 规则本体收在 00-core.js 的 wsNorm（主界面标签栏查待答标记用的是同一条），
+ * 这里只保留这个名字 —— 任务台内部三十多处都按 dtWsKey 调，改名得全动。
  */
-function dtWsKey(ws) {
-  return String(ws || "")
-    .replace(/[\\/]+/g, "\\")
-    .replace(/\\+$/, "")
-    .toLowerCase();
-}
+function dtWsKey(ws) { return wsNorm(ws); }
 
-function dtEsc(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
+// 以前这里有个 dtEsc（转 & < >），三处用途全在 <pre> 文本上下文、没有属性
+// 拼接，和 01-md-core.js 的 escHtml 等价 —— 已统一过去，别再加第二份转义。
 
-//: 超过这个长度就不再走 Markdown。mdToHtml 是一条条正则替换，几万字要跑几百
-//: 毫秒，而这段文本在任务台里每秒都可能被重算一次（轮询），在主界面流式时
-//: 每来一段也要算一次 —— 交付步的结论动辄几万字，那就是"交付的时候卡一下"。
-//: 降级成 <pre> 只是排版朴素，内容一个字不少，比让界面停住强。
-const DT_MD_MAX = 40000;
-
+// 超长正文的降级（`mdIsLong` / `mdLongHtml`）在 01-md-core.js：异步那条路
+// （`dtMdInto` / `chatMdInto`）由 `mdAsync` 里的闸统一处理，这里只剩同步这一条
+// 需要自己判一次。
 function dtMd(s) {
   // 和主界面一样过一层净化：<trace> 块 / 裸工具标记不该出现在气泡里
   const text = (typeof sanitizeText === "function")
     ? sanitizeText(s || "") : (s || "");
-  if (text.length > DT_MD_MAX) {
-    return '<pre class="dt-md-long">' + dtEsc(text) + "</pre>";
-  }
-  return (typeof mdToHtml === "function") ? mdToHtml(text) : dtEsc(text);
+  if (mdIsLong(text)) return mdLongHtml(text);
+  return (typeof mdToHtml === "function") ? mdToHtml(text) : escHtml(text);
 }
 
 // 异步版：把一版 Markdown 写进节点，渲染在 worker 里做（见 01-md-core.js 的
@@ -239,10 +237,9 @@ function dtMdInto(node, raw) {
     if (!node.isConnected) return;         // 节点被重铺换掉了
     if (node._mdSrc !== src) return;       // 这期间源又变了
     const text = String(clean == null ? src : clean);
-    let h;
-    if (!text) h = "";
-    else if (text.length > DT_MD_MAX) h = '<pre class="dt-md-long">' + dtEsc(text) + "</pre>";
-    else h = html || "…";
+    // 超长正文的 <pre> 降级由 mdAsync 里的闸给出（见 01-md-core.js），
+    // 这里拿到的 html 已经是最终形态，不再自己判一次长度。
+    const h = text ? (html || "…") : "";
     if (node._mdHtml === h) return;
     node._mdHtml = h;
     node.innerHTML = h;
@@ -251,15 +248,9 @@ function dtMdInto(node, raw) {
   });
 }
 
-//: 消息里能点开文件的路径。两种写法都认：
-//:   D:\workspace\demo\temp\md\x.md   （绝对）
-//:   temp\md\x.md / src/main/X.kt   （相对会话所属工作区）
-//: 中文要显式排除，否则 `D:\a\b.md分析` 会把"分析"一起吃进去。
-const DT_FILE_RE = new RegExp(
-  "(?:[A-Za-z]:[\\\\/][^\\s\"'<>|，。；：、）】\\u4e00-\\u9fa5]+"
-  + "|(?:[\\w.\\-]+[\\\\/])+[\\w.\\-]+\\.(?:md|txt|kt|java|xml|json|py|js|ts|html|css|gradle|properties|ya?ml|log|png|jpe?g))",
-  "g"
-);
+// 消息里「能点开文件的路径」有两套认法，两套都在 01-md-core.js 里定义
+// （`DT_FILE_RE` 给纯文本节点、`FILE_PATH_RE` 给正文/行内码）—— 规则刻意不同，
+// 理由写在那边的注释里。这里只负责把文本节点里的路径换成 `.dt-file` 元素。
 
 /** 把一段消息里的文件路径变成可点元素。 */
 function dtLinkify(root, ws) {
@@ -441,8 +432,13 @@ function boardOpenDetached() {
 /**
  * 状态同步的总入口：顶栏按钮亮不亮，以及**主界面会话栏显不显示**。
  *
- * 规则很简单：任务台开着 → 会话都在那边，主界面这一栏让位；任务台关了 →
- * 原版会话界面回来。用户不用记"我刚才把会话栏藏哪了"。
+ * 规则：任务台开着（`boardIsOpen()`）→ 主界面右侧会话面板整块让位
+ * （`#chatPanel` + 拖动条 `#resizeChat`），关掉立即回来。内嵌态（`DT.on`，
+ * 主界面会话区本身就是任务台）**同样按这条走**：内嵌的 `#board` 就在这一栏里，
+ * 一起藏 —— 此时用户看的是独立任务台窗口，主界面这一栏留着只是重复一份。
+ *
+ * 判据每次点 TASKS 开关都重跑一遍（`boardSyncButton` 连点就调），
+ * 不是只在启动首帧那次 `board-ping` 之后判一次。
  *
  * **会话栏的显隐默认去抖 600ms**：判活偶尔会抖一下（ping 超时 → 判死；
  * 紧接着迟到的 pong 到 → 又判活），抖一次就白藏白显一次，还要连带
@@ -460,7 +456,7 @@ let _chatTimer = 0;        // 去抖定时器
 let _boardDeadByPing = false;
 
 function applyChatHidden(on) {
-  if (dtOn()) return;
+  if (dtOn()) return;                 // 独立任务台窗口里没有主界面这套布局
   if (_chatApplied === on) return;    // 状态没变，别白改一次 DOM
   _chatApplied = on;
   const chat = $("chatPanel");
@@ -548,8 +544,11 @@ async function boardAfterClose() {
 /**
  * 任务台点了消息里的文件路径：在主窗口编辑器里打开（见 dtOpenInMain）。
  *
- * 消息里给的多数是相对路径（`temp\md\x.md`），按会话所属工作区补全；
- * 已经是盘符开头或 `/` 开头的就原样用。
+ * 消息里给的多数是相对路径（`temp\md\x.md`），按会话所属工作区补全 —— 补全规则统一在
+ * `absAgainst`（`80-editor.js`），它认得远程工作区的 `ssh://` origin 和 POSIX 远端的分隔符。
+ * **别在这里自己拼**：早先这里用 `base + "\\"`，对 Linux 远端拼出来的
+ * `/work/bsp/demo_p_v\md\x.md` 服务器上不存在；而且以 `/` 开头的服务器绝对路径被原样
+ * 放行、丢了 origin，后端当成本机路径 → 「文件不存在」，表现是点了完全没反应。
  */
 async function boardOpenFile(path, ws, id) {
   if (dtOn()) return;
@@ -558,7 +557,11 @@ async function boardOpenFile(path, ws, id) {
   let p = String(path || "").trim();
   try {
     if (!p) throw new Error("路径为空");
-    if (!/^[A-Za-z]:[\\/]/.test(p) && p.charAt(0) !== "/") {
+    if (typeof absAgainst === "function") {
+      p = absAgainst(p, ws || S.workspace);
+    } else if (!/^[A-Za-z]:[\\/]/.test(p) && p.charAt(0) !== "/") {
+      // 兜底：80-editor.js 没加载到时（插件/独立窗口的加载顺序）退回旧逻辑，
+      // 至少相对路径还能拼对。远程工作区在这种情况下仍然开不了，属已知退化。
       const base = String(ws || S.workspace || "").replace(/[\\/]+$/, "");
       if (base) p = base + "\\" + p.replace(/^[\\/]+/, "");
     }
@@ -606,8 +609,11 @@ async function boardOpenFile(path, ws, id) {
       try { switchView("files"); } catch (e) { /* 视图切不过去也不该挡着开文件 */ }
     }
     if (typeof openInEditor !== "function") throw new Error("编辑器还没加载");
+    // 留痕：这次排障卡在「只有 client.board.open、没有实际 open 入参」上 ——
+    // 光看广播那条分不清是路径没补对，还是后端读不到。把最终入参原样记下来。
     await openInEditor(p, baseName(p));
     ok = true;
+    if (typeof rtLog === "function") rtLog("open", "boardOpenFile ok", { path: p });
     // 打开过程本身会让 Chrome 重新分配焦点（渲染、跳行、滚动都会触发），
     // 抢在前面那一次激活经常被它盖掉。等它安静下来再补一次。
     setTimeout(() => {
@@ -615,6 +621,7 @@ async function boardOpenFile(path, ws, id) {
     }, 400);
   } catch (e) {
     err = (e && e.message) || String(e);
+    if (typeof rtLog === "function") rtLog("open", "boardOpenFile failed", { path: p, error: err });
     // 主窗口的 toast 用户可能看不到（被任务台盖着），回执那边也会再提示一次
     toast("打开失败：" + err, true);
   }
@@ -885,6 +892,10 @@ if (typeof BOARD_CH !== "undefined" && BOARD_CH && !dtOn()) {
       S.endpoint = d.endpoint || "";
       if (typeof renderModels === "function") renderModels();
       if (typeof dtRenderModel === "function") dtRenderModel();
+    } else if (d.type === "compact-changed") {
+      // 任务台切了档位。档位也是**全局**的，本窗口跟着拨过去（下拉在任务台里）。
+      S.compactMode = d.compact_mode || "auto";
+      if (typeof dtRenderCompact === "function") dtRenderCompact();
     }
   };
   // 主窗口可能是刷新后加载的：问一声任务台还在不在（在的话它回 pong，
@@ -934,23 +945,22 @@ setInterval(() => {
 window.addEventListener("focus", () => { if (!dtOn()) boardSyncButton(); });
 
 /**
- * 主窗口的「加入对话」往哪儿走：**任务台开着才转过去**，否则留在本地会话栏。
+ * 主窗口的「加入对话」往哪儿走：独立任务台窗口开着就转过去，否则留在本地。
  *
- * 为什么加 boardIsOpen() 判断：任务台开着时，主界面的会话栏被藏起来了
- * （boardSyncButton 把 chatPanel 加 hidden），附件塞进 S.attachments 用户
- * 看不见，所以必须转到任务台。但任务台**没开**的时候正好相反 —— 会话栏
- * 是显示着的，这时候还硬转过去，用户右键一下就多弹出一个任务台窗口，
- * 附件跑到那边的另一个会话里，主界面反而什么都没有。
- *
- * 判据必须和 boardSyncButton 的显隐规则一致（都看 boardIsOpen），否则
- * 就会出现"附件去了一个看不见的地方、看得见的那个地方没有附件"。
+ * 判据的顺序就是优先级，**boardIsOpen 必须排在 DT.on 前面**：
+ * - 自己就在任务台窗口里（`dtOn()`）：正常加本地；
+ * - 独立任务台窗口开着：用户正看着那个窗口，附件加进本窗口的 S.attachments
+ *   他根本看不到（内嵌那份 chip 也画在本窗口里），所以必须转过去。
+ *   内嵌态（`DT.on`）同样如此 —— 内嵌只说明主界面自带了一块任务台，
+ *   不代表用户在看它；
+ * - 都没开：走本地（内嵌态 chip 由 renderAttachments 画进 `#dtAttn`）。
  *
  * 返回 true = 已经转走，调用方（30-chat 的 add*Attachment）不要再本地加。
  */
 function boardRouteAttach(item) {
   if (!item) return false;
   if (dtOn()) return false;          // 自己就在任务台窗口里：正常加本地
-  // 任务台没开 → 主界面会话栏是显示着的，走本地（S.attachments + renderAttachments）
+  // 独立任务台窗口开着 → 用户看的是那个窗口，附件必须转过去
   if (!boardIsOpen()) return false;
   boardSendAttach(item);             // 广播 + 队列兜底（见 00-core.js）
   const opened = boardOpenDetached();   // 已经开着会复用并聚焦
@@ -1041,24 +1051,9 @@ function dtTakeAttachAll() {
 // 清单来自 /api/modes（见 10-login.js 的 loadAgents），这里只把它画成一个下拉。
 // 选择存在 DT.chat.agent，发送时带给后端，后端负责写回会话文件。
 
-/**
- * 会话用的模式（`{id,name,icon}`），用来在左列表里一眼看出"这行是什么模式"。
- *
- * 只读 S.agents（/api/modes 的清单），**不写死任何模式名** —— 加一个模式
- * 就是往 src/modes/ 丢一个 json，这里跟着变。
- * id 空串 = 会话没存过模式，按后端的语义落到默认模式（S.agentDefault），
- * 所以老会话显示的是 🧭 标准而不是空白。
- * 清单还没拿到（/api/modes 失败）时退回写死的 💬，至少不空一格。
- */
-function dtModeOf(id) {
-  const list = (typeof S !== "undefined" && S.agents) || [];
-  if (!list.length) return { id: "", name: "", icon: "💬" };
-  const want = id
-    || (typeof modeDefault === "function" ? modeDefault() : "")
-    || (typeof S.agentDefault === "string" ? S.agentDefault : "");
-  const m = want ? list.find((x) => x.id === want) : null;
-  return m || list[0] || { id: "", name: "", icon: "💬" };
-}
+// 模式查表（`{id,name,icon}`）已挪到 00-core.js 的 modeOf：主界面标签栏也要在
+// 页签上显示模式图标，两边读的是同一份 S.agents，没有理由各查一遍。
+function dtModeOf(id) { return modeOf(id); }
 
 function dtRenderAgent() {
   const sel = $("dtAgent");
@@ -1136,6 +1131,43 @@ function dtRenderModel() {
     o.selected = true;
     sel.appendChild(o);
   }
+}
+
+// 档位下拉的 tooltip：全文只放这一份，选项文字是档位名（被百分比顶掉就分不清
+// 选的是哪档，占用百分比改由旁边的压缩按钮显示）。
+const DT_COMPACT_TIP = "历史怎么进上下文（全局生效：所有会话、两个窗口共用这一档）"
+  + "。自动压缩=旧摘要；用户历史=只带用户说过的话；无历史=一条历史都不带；"
+  + "精简=用户说过的话+问过用户的问答条+每轮收尾那条结论；结论历史=精简再加各步交棒的结论";
+
+// 上下文档位（auto / user / none / lite / notes）：**全局**设置，和模型下拉同一个做法
+// —— 选了就发请求（20-workspace.js 的 applyCompactMode），服务端只有一份值。
+// 这里只负责把当前值画出来，不自己改 S。
+function dtRenderCompact() {
+  const sel = $("dtCompactMode");
+  if (!sel) return;
+  const cur = (typeof S !== "undefined" && S.compactMode) || "auto";
+  // 认不出的值（手改坏的 ui.json）退回 auto，别让下拉空着
+  sel.value = Array.from(sel.options).some((o) => o.value === cur) ? cur : "auto";
+  sel.title = DT_COMPACT_TIP;
+}
+
+// 思考强度下拉的 tooltip（全文一份，理由同上）。
+const DT_EFFORT_TIP = "模型想多久（全局生效：所有会话、两个窗口共用这一档，存 agent_config.json）"
+  + "。max=最长（实测思考约 high 的两倍）；高=默认；中/低/最少=思考逐级变短"
+  + "（实测高和中几乎一样长，低、最少才明显短）；"
+  + "关=连 reasoning_effort 都不发，模型完全不思考（最快，也最容易漏细节）"
+  + "。下拉里只显示档位名（格子窄），完整说明就是这一段";
+
+// 思考强度（max / high / medium / low / minimal / off）：**全局**设置，和档位同一个做法
+// —— 选了就发请求（20-workspace.js 的 applyEffort，走 /api/config），服务端只有
+// 一份值。这里只负责把当前值画出来，不自己改 S。
+function dtRenderEffort() {
+  const sel = $("dtEffort");
+  if (!sel) return;
+  const cur = String((typeof S !== "undefined" && S.effort) || "high").toLowerCase();
+  // 认不出的值（手改坏的 agent_config.json）退回 high，别让下拉空着
+  sel.value = Array.from(sel.options).some((o) => o.value === cur) ? cur : "high";
+  sel.title = DT_EFFORT_TIP;
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,8 +1297,8 @@ function dtBuild() {
     + '  <div class="dt-attn hidden" id="dtAttn"></div>'
     + '  <div class="dt-queue hidden" id="dtQueue"></div>'
     + '  <div class="dt-inputrow">'
-    // 两个下拉**上下叠成一列**（.dt-selcol），这一列再和输入框同一排：
-    // 独立窗口横向也不宽，两个下拉并排会把输入框挤成一条缝。
+    // 左列（.dt-selcol）两行：第一行智能体吃满整列，第二行模型 2/3 | 思考强度 1/3；
+    // 这一列再和输入框同一排，宽度与右列等宽（排法见 style.css 的 #bdChat .dt-selcol）。
     // 用下拉而不是胶囊 —— 这一列放不下三个胶囊（主界面用胶囊，见 .modebar）。
     + '    <div class="dt-selcol">'
     + '      <select id="dtAgent" class="dt-agentsel" title="智能体：决定提示词、可用工具和流程。对应文件 src/modes/*.json"></select>'
@@ -1274,15 +1306,37 @@ function dtBuild() {
     // 主界面那个 #modelSel 在这里根本看不见 —— 所以这一排要自带一个。
     // 选项按网关分组（默认网关 + 每个自定义端点），value 是 `端点id::模型名`，
     // 切的时候连 base_url 一起换（见 20-workspace.js 的 applyModelKey）。
-    + '      <select id="dtModel" class="dt-agentsel dt-modelsel" title="模型：全局生效，主界面顶栏那个下拉和它是同一个设置"></select>'
+    + '      <select id="dtModel" class="dt-agentsel" title="模型：全局生效，主界面顶栏那个下拉和它是同一个设置"></select>'
+    // 思考强度：和档位一样是**全局**设置，但存在 agent_config.json（配置页那个
+    // 文本框改的就是它）：选一次之后所有会话、两个窗口都用这一档。
+    // 「关」= 连 reasoning_effort 都不发 —— 实测只有不发才是 0 字思考，
+    // 真发 off 上游直接 400（invalid_parameter_value）。
+    // 位置：模型右侧、占该行 1/3（排法见 style.css 的 #bdChat .dt-selcol）。
+    // 文案只留档位名：格子约 58px，带「思考 」前缀会被截；完整说明见 DT_EFFORT_TIP。
+    + '      <select id="dtEffort" class="dt-agentsel" title="">'
+    + '        <option value="max">max</option>'
+    + '        <option value="high">高</option>'
+    + '        <option value="medium">中</option>'
+    + '        <option value="low">低</option>'
+    + '        <option value="minimal">最少</option>'
+    + '        <option value="off">关</option>'
+    + '      </select>'
     + '    </div>'
     + '    <textarea id="dtInput" rows="2" placeholder="继续这个会话…（Enter 发送；AI 正在跑时 Enter＝排到这一轮结束后自动发。Shift+Enter 换行；可直接粘贴截图或拖文件进来）"></textarea>'
     + '    <div class="dt-sendcol">'
     + '      <div class="sendcol-top">'
-    + '        <button class="tbtn mini" id="dtCompact" title="压缩上下文：早期对话摘要化（只影响这个会话）">压缩</button>'
-    + '        <label class="sendchk" id="dtNewSessWrap" title="勾上后，点发送会先新建一个会话并把这条消息发进去（发完自动取消勾选）">'
-    + '          <input type="checkbox" id="dtNewSessChk"><span>新会话</span>'
-    + '        </label>'
+    // 档位下拉（和左边的智能体 / 模型下拉同一个做法）管「这一轮历史怎么进上下文」，
+    // 是**全局**设置（存 .ai/ui.json，和模型选择同一套）：选一次之后每个会话、
+    // 两个窗口都用这一档。旁边那颗压缩按钮只看当前会话的占用：点=立刻压，
+    // 右键=改窗口 / 输出上限。
+    + '        <select id="dtCompactMode" class="dt-agentsel dt-compactsel" title="">'
+    + '          <option value="auto">自动压缩</option>'
+    + '          <option value="user">用户历史</option>'
+    + '          <option value="none">无历史</option>'
+    + '          <option value="lite">精简</option>'
+    + '          <option value="notes">结论历史</option>'
+    + '        </select>'
+    + '        <button class="tbtn" id="dtCompact" title="">压缩 0%</button>'
     + '      </div>'
     + '      <button class="tbtn" id="dtSend">发送</button>'
     + '    </div>'
@@ -1317,7 +1371,6 @@ function dtBuild() {
       dtSendChat();
     }
   });
-  $("dtCompact").addEventListener("click", () => dtCompact());
   // 智能体下拉：只改本窗口这一轮的选择，不发请求（下一轮发送时后端落盘）
   const dtAgentSel = $("dtAgent");
   if (dtAgentSel) {
@@ -1337,16 +1390,42 @@ function dtBuild() {
       if (typeof applyModelKey === "function") await applyModelKey(dtModelSel.value);
     });
   }
-  // 新会话是**勾选框**：勾上后点发送 = 先建会话再发（见 dtSendChat）。
-  // 这里只管视觉状态；建会话的工作区优先取当前会话的归属，退活动根。
-  (() => {
-    for (const [id, wrapId] of [["dtNewSessChk", "dtNewSessWrap"]]) {
-      const chk = $(id), wrap = $(wrapId);
-      if (!chk || !wrap) continue;
-      wrap.classList.toggle("on", chk.checked);
-      chk.addEventListener("change", () => wrap.classList.toggle("on", chk.checked));
-    }
-  })();
+  // 档位下拉：和模型一样切的是**全局**设置，所以也要发请求（applyCompactMode，
+  // 20-workspace.js）。本窗口不自己改 S —— 请求成功回什么就以什么为准，失败时
+  // applyCompactMode 会调 dtRenderCompact 把下拉拨回旧值。
+  dtRenderCompact();
+  const dtCompactSel = $("dtCompactMode");
+  if (dtCompactSel) {
+    dtCompactSel.addEventListener("change", async () => {
+      if (typeof applyCompactMode === "function") await applyCompactMode(dtCompactSel.value);
+    });
+  }
+  // 思考强度下拉：切的同样是全局设置（存 agent_config.json，走 /api/config）。
+  // 失败时 applyEffort 会调 dtRenderEffort 把下拉拨回旧值。
+  dtRenderEffort();
+  const dtEffortSel = $("dtEffort");
+  if (dtEffortSel) {
+    dtEffortSel.addEventListener("change", async () => {
+      if (typeof applyEffort === "function") await applyEffort(dtEffortSel.value);
+    });
+  }
+  // 压缩按钮：点一下立刻压（不弹 confirm —— 它就贴在发送键上方，按错了看得见，
+  // 多一次弹框只是白点一下）。必须带本窗口的 sid/ws，否则后端压的是全局 active
+  // 会话，可能是主界面 / 另一个窗口正在跑的那条。右键改上下文窗口 / 输出上限。
+  const dtCompactBtn = $("dtCompact");
+  if (dtCompactBtn) {
+    dtCompactBtn.addEventListener("click", () => {
+      if (typeof doCompact === "function") {
+        doCompact(DT.chat.sid, DT.chat.ws || S.workspace || "");
+      }
+    });
+    dtCompactBtn.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      openContextMenuPos(ev.clientX, ev.clientY);
+    });
+    // 新铺的按钮先是「压缩 0%」：有已知用量就立刻写回，别让用户看到假 0
+    if (S.usage) refreshUsage(S.usage);
+  }
   // 「跳到最新」：翻上去看历史时不再被自动拽回（dtPaintChat 的 stick 判断），
   // 这条按钮负责把人送回去并恢复跟随。
   const dtLogEl = $("dtLog");
@@ -1458,62 +1537,19 @@ function dtBuild() {
 }
 
 // ---- 附件（与主界面共用 S.attachments，但这个窗口有自己的一份） ----
+// 渲染本体在 00-core.js 的 paintAttachChips（主界面同理），这里只决定画到
+// 哪个容器、移除之后重画哪个。两个窗口的 chip 长得一样，没有第二套样式。
 function dtRenderAttn() {
-  const box = $("dtAttn");
-  if (!box) return;
-  box.innerHTML = "";
-  if (!S.attachments.length) { box.classList.add("hidden"); return; }
-  box.classList.remove("hidden");
-  S.attachments.forEach((a, i) => {
-    const d = document.createElement("div");
-    d.className = "chip";
-    if (a.kind === "image" && a.dataUrl) {
-      const img = document.createElement("img");
-      img.className = "chip-img";
-      img.src = a.dataUrl;
-      d.appendChild(img);
-    }
-    const s = document.createElement("span");
-    s.textContent = (typeof attachLabel === "function")
-      ? attachLabel(a) : (a.name || a.path || "");
-    d.appendChild(s);
-    const x = document.createElement("button");
-    x.textContent = "✕";
-    x.title = "移除";
-    x.addEventListener("click", () => {
-      S.attachments.splice(i, 1);
-      dtRenderAttn();
-    });
-    d.appendChild(x);
-    box.appendChild(d);
+  paintAttachChips($("dtAttn"), S.attachments, (i) => {
+    S.attachments.splice(i, 1);
+    dtRenderAttn();
   });
 }
 
+/** 任务台输入框 Ctrl+V：与主界面同一份粘贴逻辑，只是重画自己那份 chip。 */
 function dtOnPaste(e) {
-  const items = (e.clipboardData && e.clipboardData.items) || [];
-  const files = [];
-  for (const it of items) {
-    if (it.kind === "file" && (it.type || "").startsWith("image/")) {
-      const f = it.getAsFile();
-      if (f) files.push(f);
-    }
-  }
-  if (!files.length) return;
-  e.preventDefault();
-  const stamp = new Date();
-  const pad = (n) => String(n).padStart(2, "0");
-  const tag = `${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}`;
-  (async () => {
-    for (let i = 0; i < files.length; i++) {
-      try {
-        const dataUrl = await fileToScaledDataUrl(files[i]);
-        addImageAttachment(dataUrl, `截图-${tag}${files.length > 1 ? "-" + (i + 1) : ""}.jpg`);
-      } catch (err) {
-        toast("图片处理失败：" + err.message, true);
-      }
-    }
-    dtRenderAttn();
-  })();
+  return pasteImageFiles(e, (dataUrl, name) => addImageAttachment(dataUrl, name))
+    .then((n) => { if (n) dtRenderAttn(); });
 }
 
 /** 选文件 → 上传到当前会话的工作区 → 按路径加入对话。 */
@@ -1527,71 +1563,20 @@ function dtPickFiles() {
   inp.click();
 }
 
+/**
+ * 选文件 → 上传 → 按路径加入对话。
+ *
+ * 落点、进度条与主界面是同一套（00-core.js 的 attachFilesToChat）：以前这里是
+ * 裸 fetch 到工作区**根目录**，同一个文件在主界面拖进来落在 `.ai/uploads/…`、
+ * 在任务台选进来却落在根目录，还看不到进度。
+ */
 async function dtUploadFiles(files) {
-  const ws = (DT.chat.ws || S.workspace || "").replace(/[\\/]+$/, "");
-  if (!ws) { toast("先选一个工作区", true); return; }
-  for (const f of files) {
-    // 用 `/` 拼：后端 os.path 在 Windows 上也认，Linux 上照样对
-    const target = ws + "/" + f.name;
-    try {
-      const r = await fetch("/api/fs/upload?path=" + encodeURIComponent(target) + "&overwrite=1",
-        { method: "POST",
-          headers: { "Authorization": "Bearer " + S.token,
-                     "Content-Type": "application/octet-stream" },
-          body: f });
-      if (!r.ok) {
-        const t = await r.text().catch(() => "");
-        throw new Error(t || ("HTTP " + r.status));
-      }
-      addAttachment(target, f.name);
-    } catch (e) {
-      toast("上传失败 " + f.name + "：" + e.message, true);
-    }
-  }
-  dtRenderAttn();
+  await attachFilesToChat(files, {
+    ws: DT.chat.ws || S.workspace,
+    repaint: dtRenderAttn,
+  });
 }
 
-function dtUsage(u) {
-  const el = $("dtCompact");
-  if (!el || !u) return;
-  const pct = u.context_tokens
-    ? Math.min(100, Math.round((u.estimated_tokens || 0) / u.context_tokens * 100)) : 0;
-  el.textContent = "压缩 " + pct + "%";
-  el.title = "当前上下文约 " + (u.estimated_tokens || 0) + " tokens"
-    + (u.context_tokens ? " / 上限 " + u.context_tokens : "");
-}
-
-async function dtCompact() {
-  if (!DT.chat.sid) return;
-  if (!confirm("立即压缩上下文？早期对话会被摘要化。")) return;
-  const btn = $("dtCompact");
-  const oldText = btn ? btn.textContent : "";
-  // 摘要请求本身就要几十秒：按钮得看得出来在干活，否则用户会重复点，
-  // 每点一次后端就再摘要一遍（force=True），白烧 token。
-  if (btn) { btn.disabled = true; btn.textContent = "压缩中…"; }
-  try {
-    // timeout：这个接口同步等模型摘要（最多分 12 块，一块一次上游请求），
-    // 默认 15s 的 api 超时必然先 abort（报「压缩失败：请求超时（15s）」），
-    // 后端却还在压、压完照样写回历史。
-    const r = await api("/api/session/compact",
-      { sid: DT.chat.sid, ws: DT.chat.ws }, { ws: DT.chat.ws, timeout: 600000 });
-    if (r.compacted) {
-      toast("已压缩");
-      await dtLoadHistory();
-      dtPaintChat(true);
-    } else {
-      toast(r.message || "没有可压缩的内容");
-    }
-    if (r.usage) dtUsage(r.usage);
-  } catch (e) {
-    toast("压缩失败：" + e.message, true);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      if (btn.textContent === "压缩中…") btn.textContent = oldText;
-    }
-  }
-}
 
 // ---------------------------------------------------------------------------
 // 左栏列表
@@ -1709,6 +1694,10 @@ async function dtLoadItems() {
   for (const w in seenSec) DT.seenAt[w] = Math.round(Number(seenSec[w] || 0) * 1000);
   const all = trees.concat(DT.remotes.filter((w) => trees.indexOf(w) < 0));
   const items = [];
+  // 被「关闭会话」关掉的：不进 items（列表里看不到），但留在 closedItems 里，
+  // 给「历史会话」弹窗当第二张表。会话文件一个字节都没动。
+  const closedMap = boardClosedGet();
+  const closedItems = [];
 
   // 在途会话：按 (ws|sid) 索引，给列表标「运行中 + 耗时」
   // 待答的选择题：同样按 (ws|sid) 索引，给那一行标「!」
@@ -1732,10 +1721,26 @@ async function dtLoadItems() {
     for (const s of (st.sessions[ws] || [])) {
       const k = dtWsKey(ws) + "|" + s.id;
       const act = active[k];
+      // 名字与统计文案走公共判据（00-core.js sessMeta）：主界面标签栏、会话弹窗、
+      // 这里三处同一份。任务台这份数据来自 `list_meta(lite=True)` —— 不算 tokens
+      // （逐字符估算几十毫秒，每秒一次会跟生成线程抢 GIL），但 `cache_ratio` 是
+      // 累计字段、lite 也照样带，所以这里的统计文案与主界面只差 tk 那一截
+      const meta = sessMeta({
+        id: s.id, title: s.title, messages: s.messages, cacheRatio: s.cache_ratio,
+      });
+      if (closedMap[(ws || "") + "|" + s.id]) {
+        closedItems.push({
+          kind: "chat", ws: ws || "", id: s.id,
+          name: meta.name, note: meta.count,
+          running: !!act, ask: !!asks[k],
+          updated: Math.round(Number(s.sent || 0) * 1000),
+        });
+        continue;
+      }
       items.push({
         kind: "chat", ws: ws || "", id: s.id,
-        name: s.title || s.id,
-        note: (s.messages || 0) + " 条",
+        name: meta.name,
+        note: meta.count,
         // 会话级的模式 id（空 = 默认模式）。后端 list_meta 给 lite 模式也带这个
         // 字段，所以任务台那一份数据里就有，不用另外问一次 /api/session。
         agent: s.agent || "",
@@ -1783,6 +1788,7 @@ async function dtLoadItems() {
   }
 
   DT.items = items;
+  DT.closedItems = closedItems;
   //: 已知的全部工作区（本地 + 远程）。列表按 items 分组渲染，但**分组头不能
   //: 只由 items 推导** —— 一个工作区把会话全删光之后就一条 item 都没有，
   //: 组头跟着消失，右键都没地方点（见 dtPaintList 的 keys）。
@@ -2887,16 +2893,16 @@ $("bdList").addEventListener("contextmenu", (e) => {
 /**
  * 右键菜单项的唯一构造：任务台左栏和主界面会话标签共用这一份。
  *
- * 以前主界面那份是手写的，只有"加载历史 / 关闭 / 删除"四项；任务台那份有
- * 新建会话、新建终端、重跑、复制命令。同一个应用里右键两次得到两套菜单，
- * 用户只能靠记。
+ * 两处菜单项必须同源：各写一份的结果是同一个应用里右键两次得到两套菜单。
  *
  * c.ws          「（哪个工作区）」显示什么
  * c.item        右键落在哪个列表项上（{kind,id,ws,...}）；空白 / 组头传 null
  * c.title       标题行（主界面标签右键要显示这个菜单是谁的）
  * c.allowTerm   传 false 就不给「新建终端」—— 主界面没有终端面板，
  *               给了只会得到一个看不见的作业，更像"点了没反应"
- * c.onXxx       覆盖默认动作。主界面的新建 / 删除必须走它自己那套：
+ * c.noClose     传 true 就不给「关闭会话」—— 主界面标签菜单自己有
+ *               「关闭 / 关闭其他」（走 closeTab，会 abort 正在生成的流）
+ * c.onNewSession 覆盖新建。主界面的新建必须走它自己那套：
  *               会话列表、标签栏、面板都要一起刷，不能只动任务台的 DT.items
  */
 function boardMenuItems(c) {
@@ -2918,14 +2924,14 @@ function boardMenuItems(c) {
       fn: c.onNewTerm || (() => dtNewTerm(ws)),
     });
   }
-  // 会话的删除：**软删除**，点完不提示、不确认 —— 文件只是挪到
-  // `<工作区>/.ai/sessions/old/`，列表里看不到但还能捞回来，想彻底删自己去文件夹删。
-  if (item && item.kind === "chat") {
+  // 会话只提供「关闭」，**不提供删除**（用户要求）：删是不可逆的，而"不想再看
+  // 到它了"用关闭就够了 —— 只是从列表里拿掉，会话文件一动不动，
+  // 想找回来点左栏头上的 🕘（见 dtOpenHistory）。
+  if (item && item.kind === "chat" && !c.noClose) {
     items.push({ sep: true });
     items.push({
-      label: "删除会话（挪到 sessions/old）",
-      danger: true,
-      fn: c.onDeleteChat || (() => dtDeleteSession(item)),
+      label: "关闭会话（历史里可找回）",
+      fn: c.onCloseChat || (() => dtCloseChat(item)),
     });
   }
   if (item && item.kind === "term") {
@@ -3007,6 +3013,8 @@ async function dtSelect(item) {
     DT.chat.seq = b ? b.seq : -1;
     DT.chat.live = b ? (b.live || "") : "";
     DT.chat.reasoning = b ? (b.reasoning || "") : "";
+    // 时间窗不跨会话：切过来先按「没在长」算，下一拍真有新 reasoning 再打点。
+    DT.chat.rAt = 0;
     DT.chat.trace = b ? (b.trace || "") : "";
     // 流程轨迹快照跟着会话走：切到别的会话还挂着上一会话的"流程已完成"，
     // 会让人以为那是当前会话走过的步骤。
@@ -3032,8 +3040,8 @@ async function dtSelect(item) {
     // dtPaintChat 强制贴底，铺完自己清掉（见 DT.chat.forceBottom 注释）。
     DT.chat.forceBottom = true;
     DT.chat.sending = DT.chat.sendingSet.has(nextKey);
-    const cb = $("dtCompact");
-    if (cb) cb.textContent = "压缩";      // 别留着上一个会话的百分比
+    // 档位是全局的，切会话不用动它 —— 只跟着服务端当前值重画一次
+    dtRenderCompact();
     dtRenderAttn();
     dtQueueRender();                      // 队列也按会话显示，别留着上一个的
 
@@ -3294,40 +3302,29 @@ async function dtLoadHistory(sid, ws) {
   const sameSess = (DT.chat.paintedSid === targetKey) && (DT.chat.pages > 1)
     && !DT.chat.forceBottom;
   const pages = sameSess ? DT.chat.pages : 1;
-  let r = null;
-  try {
-    r = await api("/api/session?sid=" + encodeURIComponent(target)
-                  + "&tail=" + (DT_PAGE * pages),
-                  undefined, { ws: targetWs });
-  } catch (e) {
-    if (dtCurKey() === targetKey) { DT.chat.history = []; dtResetPage(); }
+  // 请求与归属校验走公共那份（00-core.js loadSessionHistory），主界面同一个函数。
+  // strict 是任务台的口径：后端必须报 ws，**空 ws 也算对不上** —— 老写法
+  // `if (r && r.ws && …)` 把「后端没说是谁的」当成放行，于是别的会话的历史
+  // 被铺进当前标签（实测的"串会话"正是这条）。主界面那边历史数据宽松，不传。
+  // stale：期间切走了，这份结果作废。
+  const got = await loadSessionHistory({
+    sid: target, ws: targetWs, tail: DT_PAGE * pages, strict: true,
+    stale: () => dtCurKey() !== targetKey,
+  });
+  if (!got.ok) {
+    if (got.reason === "stale") return;     // 已经铺了别的会话，别动它
+    if (dtCurKey() === targetKey) {
+      DT.chat.history = [];
+      dtResetPage();
+      if (got.reason === "nows") toast("会话没有工作区归属，已取消显示", true);
+      else if (got.reason === "notfound") toast("这个会话不在当前工作区（可能已被删除）", true);
+      else if (got.reason === "ws") {
+        toast("会话工作区对不上（" + got.r.ws + " ≠ " + targetWs + "），已取消显示", true);
+      }
+    }
     return;
   }
-  if (dtCurKey() !== targetKey) return;    // 期间切走了，这份结果作废
-  // 后端必须确认这个会话属于这个工作区（否则宁可不铺，别把别人的历史画进来）。
-  // **空 ws 也算对不上**：老写法 `if (r && r.ws && …)` 把「后端没说是谁的」
-  // 当成放行，于是别的会话的历史被铺进当前标签 —— 实测的"串会话"正是这条。
-  // 口径与 dtWsKey 的 fail-closed 一致：没有归属就不显示。
-  // `targetWs` 为空（整个界面还没有工作区）时不在此列：那种情况两边都空，
-  // 没有"谁的历史"可分，放行才是原来正确的行为。
-  if (r && !r.ws && targetWs) {
-    DT.chat.history = [];
-    dtResetPage();
-    toast("会话没有工作区归属，已取消显示", true);
-    return;
-  }
-  if (r && r.not_found) {
-    DT.chat.history = [];
-    dtResetPage();
-    toast("这个会话不在当前工作区（可能已被删除）", true);
-    return;
-  }
-  if (r && dtWsKey(r.ws) !== dtWsKey(targetWs)) {
-    DT.chat.history = [];
-    dtResetPage();
-    toast("会话工作区对不上（" + r.ws + " ≠ " + targetWs + "），已取消显示", true);
-    return;
-  }
+  const r = got.r || null;
   DT.chat.history = (r && r.history) || [];
   // ai
   // 待办清单：/api/session 也带着这个会话的 todo（和主界面同一个来源），
@@ -3344,29 +3341,17 @@ async function dtLoadHistory(sid, ws) {
   DT.chat.total = (typeof ui.total === "number") ? ui.total : DT.chat.history.length;
   DT.chat.anchorH = 0;
   DT.chat.pages = pages;
-  if (r && r.usage) dtUsage(r.usage);      // 压缩按钮上的百分比
+  if (r && r.usage) refreshUsage(r.usage);   // 压缩按钮上的百分比
   // 会话级智能体以服务端为准（可能是主窗口 / 别的窗口切过的）。
   // 空串 = 老会话，保留当前选择 —— 刚新建、还没发过消息的会话就是这种。
   if (r && r.agent) DT.chat.agent = r.agent;
+  // 上下文档位是**全局**的（r.compact_mode 就是服务端当前那份），跟着画一次即可。
+  if (r && r.compact_mode) S.compactMode = r.compact_mode;
+  dtRenderCompact();
+  // 思考强度也是全局的，但它不在 /api/session 的返回里（存在 agent_config.json）：
+  // 登录时从 /api/config 取过一次，这里再画一次，防那次请求失败留下空下拉。
+  dtRenderEffort();
   dtRenderAgent();
-}
-
-/**
- * segs 里是否已经画过正文（画过就别再按 content 补一份）。
- *
- * 和主界面 30-chat.js 的 `segsPaintedText` 是**同一个判据，必须同步**：两套
- * 渲染器各画各的 DOM，只改一处就会出现「主界面好了、任务台照样重复一遍」。
- * 优先复用主界面的实现（index.html:519 的 30-chat.js 在 :521 的
- * 37-detached.js 之前加载），拿不到时退回本地同款判断。
- *
- * 判据不能再用 `segsEndWith`（「最后一段正文 == content」）：现在 content 是
- * 这一轮**所有旁白拼起来的全文**，和最后一段永远不相等 → 恒 false → 末尾
- * 照旧按 content 全文重画一遍，刷新后同一段话就出现两次。
- */
-function dtSegsPainted(segs) {
-  if (typeof segsPaintedText === "function") return segsPaintedText(segs);
-  return (segs || []).some((s) =>
-    s && s.text && s.kind !== "tool" && s.kind !== "stage" && s.kind !== "stage_done");
 }
 
 // ---- 工具轨迹 ----
@@ -3392,193 +3377,83 @@ function dtTraceRow(t) {
 }
 
 /**
- * 按 `segs` 交错铺：正文气泡 / 工具行，顺序和主界面实时看到的一致。
+ * 段渲染的公共差异项：面板级（`dtPainter`）和行级（`dtRowPainter`）共用一个函数。
  *
- * segs 是后端从事件流里抄下来的"这一轮真实画过的段"（现在跟着界面文件一起
- * 落盘）。没有它就退回 `trace`（压缩过的轨迹，工具全堆在开头）。
+ * 以前「任务台长什么样」散在 `dtPaintSegs` 和 `dtPainter` 两处，改一处忘一处；
+ * 收进这里之后，引擎换实现时两边一起动。
  */
-function dtPaintSegs(row, segs) {
-  let tools = null;
-  const boxes = [];            // 这一条里所有工具容器：收尾时统一铺（超上限要折）
-  // 工具行的**折叠上限按整条消息**算（见 dtFillTools）：一段文字就把工具切成
-  // 一个新容器，按容器算时每个都远低于 DT_MAX_TOOLS，等于一行都没折 ——
-  // 实测末 20 条里 343 个工具段被切成 100 多个容器、最大一个 19 行，
-  // 交付那一帧 343 行全建出来，卡顿就在这里。
-  // 这里先只读 .kind 数一遍（比建 DOM 便宜两个数量级），再把「注定要折掉的
-  // 更早那 batch」按顺序摊给各个容器。
-  const cap = DT.chat.toolCap || DT_MAX_TOOLS;
-  let toolTotal = 0;
-  for (const s of segs) if (s && s.kind === "tool") toolTotal++;
-  const foldBefore = Math.max(0, toolTotal - cap);
-  let seen = 0;                // 已数过的工具数
-  const skipped = [];          // 整段落在折除区间里的容器：连容器都不建，行攒这儿
-  for (const s of segs) {
-    if (!s) continue;
-    if (s.kind === "tool") {
-      const mine = seen++;
-      if (!tools) {
-        tools = document.createElement("div");
-        tools.className = "tools";
-        row.appendChild(tools);
-        boxes.push({ box: tools, rows: [], start: mine, fold: 0 });
-      }
-      // 先攒着不建节点：一条消息可能带几百个工具 segs（实测 s4 有 891 个），
-      // dtTraceRow 每行一次 innerHTML + 三次 querySelector，上千行就是切会话
-      // 那一下卡顿的一半。见 dtFillTools 的折叠上限。
-      boxes[boxes.length - 1].rows.push({
-        name: s.name || "", args: s.args || "", result: s.result || "" });
-      // 这个容器整段都落在折除区间里（它的最后一行也早于 foldBefore）：
-      // **当场摘掉**，行攒进 skipped，交给后面还露着的那个容器承载「展开」。
-      // 留着它再插按钮的话，一屏能出现好几颗「还有 N 条」，看着像出了 bug。
-      if (mine < foldBefore && seen === foldBefore) {
-        const b = boxes.pop();
-        skipped.unshift(...b.rows);      // 时间序：更早的容器要排在前面
-        row.removeChild(b.box);
-        tools = null;
-      }
-    } else if (s.kind === "stage" || s.kind === "stage_done") {
-      tools = null;
-      row.appendChild(dtStageLine(s));
-    } else if (s.text) {
-      tools = null;              // 下一批工具另起容器，顺序才不会被打乱
-      dtLinkify(dtBubble(row, s.text), DT.chat.ws);
-    }
-  }
-  // 每个容器该折几行：容器里落在 foldBefore 之前的那些
-  let acc = 0;
-  for (const b of boxes) {
-    b.fold = Math.max(0, Math.min(b.rows.length, foldBefore - acc));
-    acc += b.rows.length;
-  }
-  // 有折叠按钮的那一个容器要吃下所有被整段折掉的行（点「展开」要能一起补出来）
-  let carrier = -1;
-  for (let i = 0; i < boxes.length; i++) if (boxes[i].fold < boxes[i].rows.length) { carrier = i; break; }
-  for (let i = 0; i < boxes.length; i++) {
-    dtFillTools(boxes[i].box, boxes[i].rows, boxes[i].fold,
-                i === carrier ? skipped : null);
-  }
+function dtSegOpts(st, getLog) {
+  return {
+    st: st,
+    getLog: getLog,
+    maxTools: DT_MAX_TOOLS,
+    makeTraceRow: (t) => dtTraceRow(t),
+    makeStageLine: (s) => stageDetails(s),
+    parseTrace: (s) => dtParseTrace(s),
+    mdInto: (n, raw) => dtMdInto(n, raw),
+    bodyClass: "bubble dt-body",
+    bodySel: ".dt-body",
+    liveClass: "live",
+    moreClass: "dt-more",
+    stageLabel: (s) => dtStageLabel(s),
+  };
 }
 
 /**
- * 把一批工具行铺进容器，超过上限的折成一颗「展开」。
+ * 一条历史行的行级引擎：段直接铺在 `.dt-msg` 上，和主界面 `chatSt(h)` 走同一条路。
  *
- * **上限按整条消息算**，不是按容器：一段文字会把工具切成好几个容器，
- * 一条消息可能有 100 多个容器、每个只有两三行 —— 按容器算时每个容器都远
- * 低于 DT_MAX_TOOLS，于是一条消息 343 行工具一次全建出来，交付那一帧的卡顿
- * 就是这个（实测末 20 条里最大一个容器只有 19 行，一次都没折过）。
- * 调用方（dtPaintSegs）先把整条消息的工具总数算好，按时间序把「注定要折掉的
- * 更早那批」作为 `fold` 分给各个容器；整段都落在折除区间里的容器由它在收尾时
- * 直接摘掉，一行业务 DOM 都不建。
+ * 以前这里另写了 `dtPaintSegs` / `dtFillTools`（自己建 `.tools` 容器、自己数
+ * 折叠量、自己插「还有 N 条」按钮）。折叠口径虽然和引擎是同一套，但两份代码
+ * 各自维护必然漂，so 段 → DOM 现在只有引擎一份，任务台只提供差异项
+ * （`dtSegOpts`）。
  *
- * 折的是**更早的**那批，最新的若干行直接铺：任务台就是拿来看"刚跑了什么"的，
- * 以前留旧折新，最新的全被按钮压住，用户以为工具没执行。
- *
- * `skipped` 是前面那几个被整段折掉、连容器都没留下的工具的 rows（时间序更早）。
- * 点开时要连同它们一起补出来，否则按了「展开」还是缺最早那几段。
+ * 行内没有滚动容器：nearBottom 恒真，pin / restore 全空转。
  */
-function dtFillTools(box, rows, fold, skipped) {
-  const cap = Math.min(rows.length, DT_MAX_TOOLS);
-  const hide = (typeof fold === "number")
-    ? Math.max(0, Math.min(fold, rows.length))
-    : Math.max(0, rows.length - cap);          // 单容器调用（老 trace）沿用老口径
-  if (!hide) {
-    for (const t of rows) box.appendChild(dtTraceRow(t));
-    return;
-  }
-  const skip = Array.isArray(skipped) ? skipped : [];
-  const head = rows.slice(0, hide);   // 更早的：折起来
-  const tail = rows.slice(hide);      // 最新那批：直接铺
-  const b = document.createElement("button");
-  b.className = "dt-more";
-  b.type = "button";
-  b.textContent = "\u22ef 还有 " + (hide + skip.length) + " 条更早的工具记录（点击展开）";
-  b.addEventListener("click", () => {
-    // 先补前面被整段折掉的（时间上更早，插在最前面），再补本容器那几行
-    // （插在按钮原位）。顺序错一下就是"工具行的先后颠倒"。
-    if (skip.length) {
-      const early = document.createDocumentFragment();
-      for (const t of skip) early.appendChild(dtTraceRow(t));
-      box.insertBefore(early, box.firstChild);
-    }
-    const frag = document.createDocumentFragment();
-    for (const t of head) frag.appendChild(dtTraceRow(t));
-    box.insertBefore(frag, b);
-    b.remove();
-  });
-  // 按钮先入容器成为首个子节点，再把最新的拼在后面：末尾 append 会压在
-  // 最新那几行下面，等于没露出来。
-  box.appendChild(b);
-  for (const t of tail) box.appendChild(dtTraceRow(t));
+function dtRowPainter(row) {
+  if (row._painter) return row._painter;
+  row._st = {
+    history: [], histKeys: [], histEls: [], histSid: "", histMore: null,
+    live: "", segs: [], trace: "", busy: "", running: false,
+    liveEl: null, segKeys: [], segEls: [], segMoreEl: null,
+    toolRows: [], toolCap: 0, traceSig: "", anchorH: 0,
+    paintedSid: "", forceBottom: false,
+  };
+  const o = dtSegOpts(row._st, () => row);
+  o.curKey = () => "";                 // 行不进 reset 分支，key 只占位
+  o.msgKey = (m) => dtMsgKey(m);
+  o.msgShift = 0;
+  o.makeRow = () => document.createElement("div");
+  o.makeMore = () => null;
+  o.makeLiveRow = () => row;
+  o.nearBottom = () => true;
+  o.pinHook = () => {};
+  o.pinBottom = () => {};
+  o.restoreView = () => {};
+  row._painter = segsPainter(o);
+  return row._painter;
+}
+
+/** 把一条历史消息的段铺进已经建好的 `.dt-msg` 行。 */
+function dtPaintRowSegs(row, segs) {
+  const p = dtRowPainter(row);
+  row._st.segs = segs || [];
+  row._st.running = false;
+  p.paint(false);
 }
 
 /**
- * 某一段的稳定身份（`kind` + 工具 id + 下标）。
+ * 阶段行的标题（实时重绘时也要用同一份措辞）。
  *
- * 下标也要带上：后端 300 段上限是从**头部**删，删完同一位置换了内容，靠下标
- * 立刻能判出来（该重铺）；只比 kind + id 的话，前面被删掉几段后剩下的 id 还是
- * 对得上，会把旧节点当成新段的内容去更新，画出串位的轨迹。
+ * 口径在 30-chat.js 的 `stageInfo` —— 主界面 `buildStageDone` 用同一份。
+ * 以前这里另写一段拼字符串，漂过一次：漏了「（自动摘录）」标记。
  */
-function dtSegKey(s, i) {
-  const k = (s && s.kind) ? s.kind : "text";
-  const id = (s && s.id !== undefined && s.id !== null) ? String(s.id) : "";
-  return i + ":" + k + ":" + id;
-}
-
-/** 最后一步（没有下一跳）+ 聊天模式：这段结论就是要看的答案本体，铺开。 */
-function dtStagePlain(s) {
-  return s.kind === "stage_done" && !s.auto
-    && !!s.final && String(s.flow || "") === "chat";
-}
-
-/** 阶段行的标题（实时重绘时也要用同一份措辞）。 */
 function dtStageLabel(s) {
-  const txt = String(s.text || "");
-  const done = s.kind === "stage_done";
-  return (done ? "本步结论" : "本步开始")
-    + (s.name ? " · " + s.name : "")
-    + (done && txt ? "（" + fmtNum(txt.length)
-      + (dtStagePlain(s) ? " 字）" : " 字，点开看）") : "");
+  return stageInfo(s).label;
 }
 
-/**
- * 流程的「这一步开始了 / 这一步的结论」：**一行**，点开才看全文。
- *
- * 以前 conclusion 是当正文整段铺开的 —— 交付步的结论常常就是模型正文的
- * 复述，于是一轮里同一段话出现三遍（finish_stage 的工具参数、这里、
- * 卡片「总结」），用户会以为交付跑了三次。
- *
- * 例外是聊天模式的**最后一步**：那一步的结论就是交付内容本身，折起来等于把
- * 答案藏进「点开看」。所以那一块默认铺开、并且按 Markdown 渲染（`mdToHtml`），
- * 和主界面的 addStageDone 保持同一套规则 —— 两边各写一份迟早会分叉。
- */
-function dtStageLine(s) {
-  const d = document.createElement("details");
-  d.className = "stage-done";
-  const sum = document.createElement("summary");
-  sum.textContent = dtStageLabel(s);
-  d.appendChild(sum);
-  const txt = String(s.text || "");
-  if (txt) {
-    const p = document.createElement("div");
-    p.className = "stage-done-body";
-    const html = dtMd(txt) || "";
-    p.innerHTML = html;
-    // 把缓存一起种上：实时更新那段（dtPaintChat 的更新循环）靠 _mdSrc 判
-    // 「这段文字没变就别重跑 markdown」。不种的话刚建好就被当成"没算过"，
-    // 交付结论那种几万字的正文会立刻被重新解析一遍 —— 白算一次。
-    p._mdSrc = txt;
-    p._mdHtml = html;
-    d.appendChild(p);
-  }
-  // 展开态跨重绘保留。虽然 dtPaintChat 现在按前缀只追加（不再每来一段就整行
-  // 重铺），但节点仍会重造：后端 300 段上限删头、点「还有 N 条工具记录」放开
-  // 上限、换会话重铺 —— 这些时候 details 的 open 只在 DOM 上，重建即丢，用户
-  // 刚展开的结论就被关上了。账本定义在 30-chat.js（先于本文件加载）。
-  // 用户点过就以他的选择为准；没点过才用默认（最后一步铺开）。
-  d.open = stageOpenSeen(s) ? stageOpenGet(s) : dtStagePlain(s);
-  d.addEventListener("toggle", () => stageOpenSet(s, d.open));
-  return d;
-}
+// 阶段行（details）的构造统一在 30-chat.js 的 `stageDetails`，主界面
+// `buildStageDone` 用的是同一份；任务台只在 dtSegOpts 里把它当一段塞进去。
+// 展开账本、markdown 渲染、空结论占位都在那边，两边只差外壳。
 
 /**
  * 「思考过程」块：放到这一行的最上面（历史回放和实时都走它）。
@@ -3611,44 +3486,33 @@ function dtThinkBlock(row, text) {
 /**
  * 思考块标题 + 折叠态。默认折叠：reasoning 动辄几千字，展开就把答案挤出屏幕。
  *
- * thinking 为真（这一轮还在跑、正文和工具都还没开始）时写「思考中…」，
+ * thinking 为真（reasoning 最近还在长，见 dtThinking）时写「思考中…」，
  * 给用户一个"它还活着"的信号 —— 折叠着只看那一行，不占地方。
  */
 function dtThinkHead(d, text, thinking) {
-  const n = fmtNum((text || "").length);
   const head = d.querySelector(".think-h");
   const open = d.classList.contains("open");
-  head.textContent = thinking
-    ? "思考中…（" + n + " 字，" + (open ? "点这里折叠）" : "点开看）")
-    : "思考过程（" + n + " 字，" + (open ? "点这里折叠）" : "点这里展开）");
+  // 措辞在 30-chat.js 的 thinkHeadText（主界面思考块同一份）
+  head.textContent = thinkHeadText(fmtNum((text || "").length), !!thinking, open);
   head.classList.toggle("live", !!thinking);
 }
 
-/** 这一轮还在思考吗：还在跑，正文和工具都还没开始。 */
-function dtThinking() {
-  return !!(DT.chat.running && String(DT.chat.reasoning || "").length
-            && !String(DT.chat.live || "").trim()
-            && !DT.chat.trace && !(DT.chat.segs || []).length);
-}
-
 /**
- * 把一段轨迹铺成一个工具行容器（没有工具就什么都不加）。
- * 注：以前这里还有个 dtThinkScrollEnd，只做 `scrollTop = scrollHeight`。
- * 那样贴完底不置 _follow，scroll 监听把程序性赋值当用户拖动、
- * _follow 立刻被清掉 —— 正是"展开不跟随"的病根，已统一到
- * 30-chat.js 的 thinkScrollEnd。
+ * 这一轮还在思考吗：还在跑，且思考过程**最近还在长**。
+ *
+ * 以前判的是「正文和工具都还没开始」（!live && !trace && !segs）—— 分阶段流程
+ * 里第二阶段一开始就带着上一阶段留下的 segs（finish_stage 那行工具），条件恒假：
+ * 思考块既不进输入框上方的停靠位、标题也永远是「思考过程（N 字）」，看起来就是
+ * "思考过程没画出来"。只有第一阶段先无正文无工具，才碰巧正确。
+ *
+ * 现在改成时间窗：`rAt` 是 reasoning 最近一次真的变长的时刻（三处维护 ——
+ * dtLivePatch 的增量、轮询的全量分支、换会话/换轮时清零）。工具空跑超过窗口
+ * 就自动归位折叠，和以前的观感一致。
  */
-function dtPaintTools(el, trace) {
-  const rows = dtParseTrace(trace);
-  if (!rows.length) return;
-  const box = document.createElement("div");
-  // 用主界面那个 .tools 容器（纵向排、有上限宽度）。**不能叫 .dt-tools** ——
-  // 那是输入框底下那排 📎/📁 按钮的类名，会把工具行排成横着一串。
-  box.className = "tools";
-  // 老数据（没有 segs，只有压缩轨迹）同样要限：工具全堆在一个容器里，
-  // 一条就可能上百行。
-  dtFillTools(box, rows);
-  el.appendChild(box);
+const DT_THINK_WINDOW = 5000;      // reasoning 停了多久算「思考结束」
+function dtThinking() {
+  if (!DT.chat.running || !String(DT.chat.reasoning || "").length) return false;
+  return Date.now() - (DT.chat.rAt || 0) < DT_THINK_WINDOW;
 }
 
 /**
@@ -3847,8 +3711,9 @@ function dtPinHook(log) {
  * 重铺或行高回填都会让 scrollHeight 在一帧内骤变，浏览器顺势把 scrollTop 夹小
  * —— 这次钳位**没有任何人赋值**，既没有 scroll 事件可握手、也不是用户拖动，
  * 只能事先记下位置、布局稳定后量一次，差得离谱就还原。
- * 主界面 30-chat.js 的 `snapViewport` / `restoreViewport` 是同一套判据，
- * 任务台以前只有 stick / keepTop 两条路，中间那段没人管 → 交付时"往上跳一下"。
+ * 主界面 30-chat.js 曾有一份同判据的 `snapViewport` / `restoreViewport`，
+ * 2026-12-09 已删除（它会把视口写回快照位置，正是「自动往上滚」的来源）；
+ * 任务台这份只在 drift 超过一屏时才动手，保留。
  *
  * 判据为什么是一屏：卡片插入、行高回填带来的合理位移都在一屏以内；超过一屏
  * 只可能是内容塌了导致的钳位。这期间用户真滚过就不还原 —— 他的操作优先。
@@ -3862,8 +3727,10 @@ function dtRestoreView(log, snap) {
   log.scrollTop = Math.min(snap.top, Math.max(0, log.scrollHeight - log.clientHeight));
 }
 
+const DT_PIN_WINDOW_MS = 300;
+
 /**
- * 把日志区钉到底部。
+ * 把日志区钉到底部（只服务任务台）。
  *
  * 为什么一句 `scrollTop = scrollHeight` 加一次 rAF 不够：`.dt-msg` 带
  * `content-visibility: auto`（style.css:1890），屏外行按
@@ -3871,9 +3738,11 @@ function dtRestoreView(log, snap) {
  * append 上去时，视口内那几行还没被记住真实高度，scrollHeight 是按 120px
  * 估出来的；等它们真渲染出来，高度从 120px 变成实际值 —— scrollHeight 变大、
  * scrollTop 不动，人就停在离底部一截的地方。「打开会话没有自动滚到最新」
- * 就是这一步。主界面那边以前只有双 rAF + ResizeObserver，收尾重铺那一瞬同样
- * 补不到底，所以这一轮把两边合成一份公共实现（30-chat.js 的 `pinBoxBottom`），
- * 这里的 `dtPinBottom` 只剩任务台的私事。下面三件事现在是那份公共实现的契约：
+ * 就是这一步。
+ *
+ * **主界面不共用这一份**（2026-12-09 拆开）：主界面 `.sess-panel > .row` 已经关掉
+ * 按需渲染、行高同步就绪，`scrollBoxToEnd` 改成一次写到位；这边的逐帧校正留着，
+ * 因为 `.dt-msg` 仍是 `auto` + `auto 120px`，真需要它。
  *
  * 三件事：
  *   · **帧合并**（`_pinQueued`）：流式每个 delta 都调一次，不合并的话一帧能排
@@ -3882,20 +3751,68 @@ function dtRestoreView(log, snap) {
  *   · **短窗口内每帧校正**，直到 scrollHeight 连续两帧不变；轻量档（`light`）
  *     只补两帧就收，够流式用，不会把帧排长。
  *   · **cv-hold**：完整档给 .dt-log 加这个 class，把这一层的 content-visibility
- *     关掉，这一瞬拿到真实高度；对齐主界面 `.sess-panel > .row.cv-hold`
- *     （style.css:2309）的既有做法。**只在换会话 / 首次打开用**；流式走轻量档
+ *     关掉，这一瞬拿到真实高度。**只在换会话 / 首次打开用**；流式走轻量档
  *     —— 那会让所有屏外行每帧重新参与布局，滚动反而发涩。
  */
 function dtPinBottom(log, light) {
   if (!log) return;
-  // 实现搬到 30-chat.js 的 pinBoxBottom（主界面与任务台共用一份：帧合并 / 世代
-  // 抢占 / 连续两帧 scrollHeight 不变才算稳 / 完整档临时关掉屏外行的跳过渲染）。
-  // 任务台只留自己的两件私事：写 scrollTop 用裸赋值（日志容器不走主界面那套
-  // setBoxTop 夹位），完整档顺手挂 dtPinHook —— 用户一动鼠标 / 滚轮就停手，
-  // 别每帧把他拽回底部。
-  pinBoxBottom(log, light, {
-    onHold: (on) => { if (on) dtPinHook(log); },
-  });
+  // 写 scrollTop 用裸赋值：日志容器不走主界面那套 setBoxTop 夹位。
+  const setTop = (v) => { log.scrollTop = v; };
+  const useHold = !light && log.classList;
+  const hold = (on) => {
+    if (useHold) {
+      if (on) log.classList.add("cv-hold");
+      else log.classList.remove("cv-hold");
+    }
+    if (on) dtPinHook(log);
+  };
+  if (log._pinQueued) {
+    // 同一帧只排一次 —— 轻量档之间本来就是重复调用，合并掉即可。
+    if (light) return;
+    // 完整档（换会话 / 首次打开）抢占：世代号一推，旧循环下一帧自己退出。
+    // 旧循环被世代挡住时**不会**清 _pinQueued（它只在正常收尾时清），这里必须自己清，
+    // 否则后面再也排不进来。
+    log._pinGen = (log._pinGen || 0) + 1;
+    log._pinQueued = false;
+  }
+  log._pinQueued = true;
+  const gen = (log._pinGen = (log._pinGen || 0) + 1);
+  const now = () => (typeof performance === "object" && performance.now
+    ? performance.now() : Date.now());
+  const until = now() + DT_PIN_WINDOW_MS;
+  const finish = () => {
+    log._pinQueued = false;
+    hold(false);
+  };
+  if (typeof requestAnimationFrame !== "function") {
+    finish();
+    setTimeout(() => setTop(log.scrollHeight), 0);
+    return;
+  }
+  // 完整档先**同步**贴一次：cv-hold 是刚加上的、还没参与过一次布局，只靠 rAF
+  // 的话本帧绘制用的仍是按 120px 估出来的假底部，观感是贴到底又跳一下。
+  if (!light) {
+    hold(true);
+    setTop(log.scrollHeight);
+  }
+  let last = -1, steady = 0, frames = 0;
+  const step = () => {
+    // 世代变了 = 被用户打断，或者又开了一轮钉底（它自己会接着贴），这里就别再动
+    if (log._pinGen !== gen) return;
+    setTop(log.scrollHeight);
+    frames++;
+    if (light) {
+      if (frames >= 2) { finish(); return; }
+      requestAnimationFrame(step);
+      return;
+    }
+    const h = log.scrollHeight;
+    if (h === last) steady++; else { steady = 0; last = h; }
+    // 高度连续两帧不变 = 屏外行都渲染完了，不用再排帧
+    if (steady >= 2 || now() >= until) { finish(); return; }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 /** 刷新「跳到最新」按钮：贴着底部就藏起来，翻上去了才露出来。 */
@@ -4014,7 +3931,7 @@ function dtPaintMore(log, existing) {
 function dtMsgKey(m) {
   if (!m) return ":";
   const segs = Array.isArray(m.segs) ? m.segs : [];
-  const last = segs.length ? dtSegKey(segs[segs.length - 1], segs.length - 1) : "-";
+  const last = segs.length ? segKeyOf(segs[segs.length - 1], segs.length - 1) : "-";
   return String(m.role || "")
     + ":" + String(m.content || "").length
     + ":" + segs.length + ":" + last
@@ -4031,43 +3948,37 @@ function dtMsgKey(m) {
  * 统计行），复制出去两份迟早走偏。
  */
 function dtHistRow(m) {
+  // 算哪种行只认主界面那份 histKind（30-chat.js）：handoff / inbox 跳过 / user / bot
+  // 的分支顺序以前这里另写了一份，inbox 那条就漏了 —— 同一句「中途补充」在主界面
+  // 回放时跳过、在任务台却多冒一个气泡。
+  const kind = histKind(m);
+  if (kind === "skip") {
+    // 引擎要求 makeRow 必须返回节点：给一个不占位、不可见的空行。
+    // 不能返回 null（histEls 与 histKeys 会错位，增量对齐和摘除全乱），
+    // 也不能把它从 history 里剔掉（ui 分页下标由后端给，前端不再重算）。
+    const gap = document.createElement("div");
+    gap.className = "dt-skip";
+    gap.style.display = "none";
+    return gap;
+  }
   // 人工作业回执：框架事件，一行灰字，不占用户气泡。约定同主界面 addHandoffTo。
-  if (m.kind === "handoff") return dtHandoffNoteRow(m);
-  const row = dtMsgRow(m.role === "user" ? "user" : "bot");
-  if (m.role === "user") {
+  if (kind === "handoff") return dtHandoffNoteRow(m);
+  const row = dtMsgRow(kind === "user" ? "user" : "bot");
+  if (kind === "user") {
     // 附件正文折叠成一行；正文里提到的文件路径变成可点（点一下在主窗口打开）
     dtUserBubble(row, m.content || "");
   } else {
-    // 思考过程排在这一轮最上面（刷新 / 重开任务台后照样在）
+    // 「一条历史消息该画哪些段」只认主界面那份 messageSegs（30-chat.js）；
+    // 「段 → DOM」也交回引擎（dtRowPainter，和主界面 chatSt 同一条路）——
+    // 任务台这边只提供样式差异项（dtSegOpts）。
+    //
+    // 以前两层都各写了一份（dtSegsPainted + 四个 if、dtPaintSegs + dtFillTools），
+    // 很快走偏：任务台第 4 分支少半截条件（`!painted` 后直接 `m.content || ""`），
+    // 内容为空的老消息会建出一个空气泡；工具折叠口径也要两边各改一次才不漂。
+    dtPaintRowSegs(row, messageSegs(m));
+    // 思考过程排在这一轮最上面（dtThinkBlock 用 insertBefore firstChild，
+    // 铺完段再插也仍在最前）
     if (m.reasoning) dtThinkBlock(row, m.reasoning);
-    // 有 segs 就按"当时画过的顺序"交错铺（旁白 / 工具行），没有才退回
-    // 压缩过的 trace（工具全堆开头，中间的过程旁白已经没了）。
-    if (Array.isArray(m.segs) && m.segs.length) dtPaintSegs(row, m.segs);
-    else dtPaintTools(row, m.trace);
-    // 只扫正文：工具行的参数里也有路径，全扫会把点击展开抢掉。
-    // 过程 + 结果并存：卡片里的「总结」就是上面那段正文（m.content），
-    // 所以先画正文气泡，再画**去掉总结段**的卡片（工具调用 / 改动文件 / 核验）。
-    // 已停止 / 已中断的卡片没有「总结」段，整张画出来即可。
-    const card = m.card || "";
-    const proc = card ? (m.content || "") : "";
-    // segs 是否已经把正文铺过了：铺过就不能再按 content 补。
-    // 上面 dtPaintSegs 每段 text 都单独画了一个气泡，而 content 是这些段
-    // 拼起来的全文 —— 不判断就会在统计行上面多出一整个大气泡（截图那个）。
-    const painted = dtSegsPainted(m.segs);
-    const keepProc = !!proc && !isClippedReply(proc) && !painted;
-    if (card && cardHasSummary(card) && keepProc) {
-      dtLinkify(dtBubble(row, proc), DT.chat.ws);
-      dtLinkify(dtBubble(row, stripCardSummary(card)), DT.chat.ws);
-    } else if (card && cardHasSummary(card) && proc && !isClippedReply(proc)) {
-      dtLinkify(dtBubble(row, stripCardSummary(card)), DT.chat.ws);
-    } else if (card) {
-      // 有卡片：画卡片本身。以前这里是 `card || m.content`，content 会被
-      // 当成卡片的替代品混进去，卡片存在时反而把旁白又铺一遍。
-      dtLinkify(dtBubble(row, card), DT.chat.ws);
-    } else if (!painted) {
-      // 既没卡片、segs 也没画过正文（老数据没有 segs）：才按 content 补一份
-      dtLinkify(dtBubble(row, m.content || ""), DT.chat.ws);
-    }
     // 这一轮的用量：后端把 stats 存进历史了，所以刷新 / 重开任务台
     // 之后统计行照样在（以前只有主界面流式那一刻能看到）
     const st = dtStatRow(m.stats);
@@ -4165,8 +4076,8 @@ function dtChatTail(el) {
       });
       el.insertBefore(t, el.firstChild);
     }
-    // 还在想、正文和工具都还没开始 —— 只有这时候标题才是「思考中…」。
-    // 一旦有正文（live）或工具行（trace / segs），说明思考阶段过去了。
+    // 还在想（reasoning 最近 5s 内还在长）—— 只有这时候标题才是「思考中…」，
+    // 块也才钉在输入框上方的停靠位；工具空跑超过窗口就自动归位折叠。
     const live = dtThinking();
     const inDock = dock && t.parentNode === dock;
     const moved = (live && !inDock) || (!live && inDock);
@@ -4217,31 +4128,24 @@ function dtChatTail(el) {
   }
 }
 
-/** 任务台的渲染差异项：节点构造和滚动策略都在本文件，引擎只管结构。 */
-const dtPainter = segsPainter({
-  st: DT.chat,
-  getLog: () => $("dtLog"),
+/**
+ * 任务台的渲染差异项：节点构造和滚动策略都在本文件，引擎只管结构。
+ *
+ * 与行级引擎（`dtRowPainter`）共用的部分走 `dtSegOpts`，这里只补面板级才有的
+ * 东西（滚动、行构造、粘底、补画）。以前这些差异项被抄了两份（`dtPaintSegs`
+ * 一份、这里一份），改一处忘一处就是两边样式对不上。
+ */
+const dtPainter = segsPainter(Object.assign(dtSegOpts(DT.chat, () => $("dtLog")), {
   curKey: () => dtCurKey(),
   msgKey: (m) => dtMsgKey(m),
-  segKey: (s, i) => dtSegKey(s, i),
-  maxTools: DT_MAX_TOOLS,
   msgShift: DT_MSG_SHIFT,
   makeRow: (m) => dtHistRow(m),
   makeMore: (log, old) => dtPaintMore(log, old),
   makeLiveRow: () => dtMsgRow("bot"),
-  makeTraceRow: (t) => dtTraceRow(t),
-  makeStageLine: (s) => dtStageLine(s),
-  parseTrace: (s) => dtParseTrace(s),
-  mdInto: (n, raw) => dtMdInto(n, raw),
   nearBottom: (log) => dtNearBottom(log),
   pinHook: (log) => dtPinHook(log),
   pinBottom: (log, light) => dtPinBottom(log, light),
   restoreView: (log, snap) => dtRestoreView(log, snap),
-  bodyClass: "bubble dt-body",
-  bodySel: ".dt-body",
-  liveClass: "live",
-  moreClass: "dt-more",
-  stageLabel: (s) => dtStageLabel(s),
   clearDock: () => {
     const d = $("dtThinkDock");
     if (d) {
@@ -4255,7 +4159,7 @@ const dtPainter = segsPainter({
   afterHistory: (log) => askReplayBoard(log),
   afterLive: (el) => dtChatTail(el),
   afterAll: () => dtPaintDown(),
-});
+}));
 
 /** 把历史 + 「正在写的正文」铺进日志区。`reset` 为假时只追加/更新尾部。 */
 function dtPaintChat(reset) {
@@ -4409,6 +4313,9 @@ function dtLiveReset() {
   DT.chat.tx = -1;
   DT.chat.rlen = -1;
   DT.chat.rx = -1;
+  // 思考时间窗跟着账本一起清：新一轮 / 换会话时留着上一轮的打点，会让刚开始
+  // 的这一轮凭 5s 前的旧时间戳被判成「正在思考」。
+  DT.chat.rAt = 0;
 }
 
 /**
@@ -4439,9 +4346,14 @@ function dtLivePatch(d) {
   else if (typeof d.textMore === "string") {
     DT.chat.live = (DT.chat.live || "") + d.textMore;
   }
-  if (typeof d.reasoningFull === "string") DT.chat.reasoning = d.reasoningFull;
-  else if (typeof d.reasoningMore === "string") {
+  // 打点只看「真的长出新字」：空的 More 不算一拍（后端在工具空跑期间照样发包），
+  // 不挡住就会把思考块永远钉在停靠位上。
+  if (typeof d.reasoningFull === "string") {
+    if (d.reasoningFull !== DT.chat.reasoning) DT.chat.rAt = Date.now();
+    DT.chat.reasoning = d.reasoningFull;
+  } else if (typeof d.reasoningMore === "string" && d.reasoningMore) {
     DT.chat.reasoning = (DT.chat.reasoning || "") + d.reasoningMore;
+    DT.chat.rAt = Date.now();
   }
   dtLiveBook(d);
 }
@@ -4587,7 +4499,11 @@ async function dtPollChat() {
     // （后端 /api/chat/live 结束后仍保留 text，方便迟到的窗口补看，
     //   所以这个判断留给前端做。）
     DT.chat.live = data.running ? (data.text || "") : "";
-    DT.chat.reasoning = data.running ? (data.reasoning || "") : "";
+    const rFull = data.running ? (data.reasoning || "") : "";
+    // 回落全量那一拍也要打点：否则刚接上（或账本是 -1）时 reasoning 一屏内容
+    // 却被判成「思考已停」，块立刻归位折叠。
+    if (rFull !== DT.chat.reasoning) DT.chat.rAt = Date.now();
+    DT.chat.reasoning = rFull;
     DT.chat.trace = data.running ? (data.trace || "") : "";
     DT.chat.segs = (data.running && Array.isArray(data.segs)) ? data.segs : [];
     // 临时状态提示（「校验中…」）：交付前的核对是同步的，那两三秒里后端
@@ -5006,27 +4922,12 @@ async function dtSendChat(mode) {
   const ip = $("dtInput");
   const text = (ip ? ip.value : "").trim();
   if (!ip) { toast("找不到输入框（界面没建好），刷新一下这个窗口", true); return; }
-  // 空内容当误触直接返回。放在排队判断和"新建会话"**之前**：否则空输入
-  // 会被排进队列，或者白建一个空会话。
+  // 空内容当误触直接返回。放在排队判断**之前**：否则空输入会被排进队列。
   if (!text && !S.attachments.length) {
     // 以前这里静默 return —— 用户点了发送"什么反应都没有"，无从排查。
     toast("输入框是空的（或者附件没带上）", true);
     if (ip) ip.focus();
     return;
-  }
-  // 「新会话」勾着：先建一个会话，这条消息发进去（发完自动取消勾选，
-  // 否则每按一次发送就会又开一个会话）。建失败就整条不发，别偷偷发进旧会话。
-  const newChk = $("dtNewSessChk");
-  if (newChk && newChk.checked) {
-    newChk.checked = false;
-    const wrap = $("dtNewSessWrap");
-    if (wrap) wrap.classList.remove("on");
-    const before = DT.chat.sid;
-    await dtNewSession(DT.chat.ws || S.workspace || "");
-    if (!DT.chat.sid || DT.chat.sid === before) {
-      toast("新会话没建出来，这条没发出去", true);
-      return;
-    }
   }
   // 绑定发起时的会话：这一轮生成可能要几分钟，中途用户完全可能切去别处。
   // 以前全程读 DT.chat.*，切走之后正文就写到新会话的窗口里了。
@@ -5067,12 +4968,8 @@ async function dtSendChat(mode) {
   const files = S.attachments.slice();
   S.attachments = [];
   dtRenderAttn();
-  const paths = files.filter((f) => f.kind === "file").map((f) => f.path);
-  const dirs = files.filter((f) => f.kind === "dir").map((f) => f.path);
-  const snippets = files.filter((f) => f.kind === "snippet").map((f) => ({
-    path: f.path, start_line: f.startLine, end_line: f.endLine, text: f.text,
-  }));
-  const images = files.filter((f) => f.kind === "image").map((f) => f.dataUrl);
+  // 拆分口径在 00-core.js（主界面 send() 用的是同一个函数）
+  const { paths, dirs, snippets, images } = splitAttachments(files);
 
   //: 还在看这个会话吗？不是的话正文攒进 bg，切回来还能看到
   //: 队列代发（dtQueueSendDirect）期间一律按"不是眼前这个"处理 —— 它发的是
@@ -5152,6 +5049,10 @@ async function dtSendChat(mode) {
         // 思考过程：只给界面。切走了就攒进 bg，切回来还能看
         if (mine()) {
           DT.chat.reasoning = (DT.chat.reasoning || "") + obj.reasoning;
+          // 这条才是主路径：任务台发消息走 SSE，思考增量只从这里来。
+          // 不在这里打点，rAt 就一直是轮询侧上次写的那个时刻，5 秒窗口从不
+          // 重置 —— 表现是「思考中…」闪两下就归位折叠。
+          DT.chat.rAt = Date.now();
           dtPaintChat(false);
         } else {
           const bb = DT.chat.bg[myKey]
@@ -5713,38 +5614,134 @@ async function dtRunCmd() {
 }
 
 /**
- * 删除一个会话：**软删除**，不弹确认。
+ * 关闭一个会话：只把它从任务台左栏拿掉，**会话文件一动不动**。
  *
- * 后端只是把 `sessions/<sid>.json` 挪进 `sessions/old/` —— 列表里立刻消失，
- * 文件还在，想捞回来自己去文件夹拿。所以这里不拦一道 confirm：拦了反而像"真删"。
+ * 关闭记在浏览器里（00-core.js 的 boardClosedSet）而不是工作区：这只描述
+ * "这个窗口现在想看哪些"，换台机器不该带着别人的列表偏好。想找回来点 🕘。
+ *
+ * 正在生成的会话也照关：后端那条流不归列表管，重新打开照样接着看。
  */
-async function dtDeleteSession(item) {
-  if (!item) return;
-  try {
-    await api("/api/sessions/delete", { id: item.id, ws: item.ws }, { ws: item.ws });
-    if (DT.key === dtKey("chat", item.ws, item.id)) {
-      DT.key = "";
-      DT.chat.sid = "";
-      DT.chat.ws = "";
-      DT.chat.ws = "";
-      // 会话被删了，它那条流程轨迹也没有归属了，跟着清掉
-      DT.chat.stageKeep = null;
-      DT.chat.stageSig = "";
-      const sb = $("dtStage");
-      if (sb) { sb.classList.add("hidden"); sb.innerHTML = ""; }
-      const log = $("dtLog");
-      if (log) log.textContent = "";
-      const cb = $("dtCompact");
-      if (cb) cb.textContent = "压缩";
-      dtHead();
-      boardPane("chat");
-    }
-    DT.sig = "";
-    await dtLoadItems();
-    toast("已挪到 sessions/old（文件还在）");
-  } catch (e) {
-    toast("删除失败：" + e.message, true);
+function dtCloseChat(item) {
+  if (!item || !item.id) return;
+  boardClosedSet(item.ws || "", item.id, true);
+  // 关掉的正是眼前这个：面板得清空，否则左边没了、右边还挂着它的正文，
+  // 而下一拍的 dtLoadItems 也找不到能点亮的那一行。
+  if (DT.key === dtKey("chat", item.ws, item.id)) {
+    DT.key = "";
+    DT.chat.sid = "";
+    DT.chat.ws = "";
+    DT.chat.stageKeep = null;
+    DT.chat.stageSig = "";
+    const sb = $("dtStage");
+    if (sb) { sb.classList.add("hidden"); sb.innerHTML = ""; }
+    const log = $("dtLog");
+    if (log) log.textContent = "";
+    dtHead();
+    boardPane("chat");
   }
+  DT.sig = "";
+  dtLoadItems();
+  toast("已关闭，点左栏的 🕘 可以点回来");
+}
+
+/**
+ * 「历史会话」：任务台左栏头上那个 🕘。
+ *
+ * 按工作区分组列**所有**工作区：组内先是左栏此刻列着的会话，再是被
+ * 「关闭会话」拿掉的（图标 🕘）。关闭过的那行点一下就撤销那次关闭并打开它；
+ * 会话内容一直在 `<工作区>/.ai/sessions/<sid>.json` 里，从来没被删过。
+ *
+ * 为什么必须分组出组头：15 个工作区的会话平铺成一条流时，用户看不出这个
+ * 弹窗到底覆盖了哪些空间，会以为"只列了当前的"。所以连**一条会话都没有**
+ * 的工作区也出一个组头并写「没有会话」—— 组清单与左栏 keys 用的是同一份
+ * （DT.workspaces ∪ DT.remotes），组序也复用 dtGroupScores，不另立一套。
+ */
+function dtOpenHistory() {
+  const body = document.createElement("div");
+  const sec = (title) => {
+    const d = document.createElement("div");
+    d.className = "sess-sec-title";
+    d.textContent = title;
+    return d;
+  };
+  const empty = (text) => {
+    const d = document.createElement("div");
+    d.className = "sess-sec-empty";
+    d.textContent = text;
+    return d;
+  };
+  const row = (it, closed) => {
+    const d = document.createElement("div");
+    d.className = "node";
+    d.innerHTML = '<span class="arrow"></span><span class="ico">'
+      + (closed ? "🕘" : "💬") + '</span><span class="nm"></span>';
+    let nm = it.name + (it.note ? "  （" + it.note + "）" : "");
+    if (it.ask) nm += "  !";
+    if (it.running) nm += "  · 运行中";
+    d.querySelector(".nm").textContent = nm;
+    d.title = (closed ? "已关闭，点击打开（回到左栏）" : "点击切换到它")
+      + (it.ws ? "\n" + (typeof wsLabel === "function" ? wsLabel(it.ws) : it.ws) : "");
+    d.addEventListener("click", async () => {
+      if (closed) boardClosedSet(it.ws || "", it.id, false);
+      closeModal();
+      await dtLoadItems();
+      dtSelect(it);
+    });
+    return d;
+  };
+
+  const live = DT.items.filter((x) => x.kind === "chat");
+  const gone = DT.closedItems || [];
+  const liveSet = new Set(live);
+
+  // 先把两类会话按工作区归堆（ws 用原始串，与 boardClosedGet 的键同一份写法）
+  const groups = new Map();
+  for (const it of live.concat(gone)) {
+    const k = it.ws || "";
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(it);
+  }
+
+  // 组清单与组序都照左栏 dtPaintList 来：keys = 有会话的 ∪ 全部已知工作区，
+  // 空组靠 dtGroupScores 的基线留在原位，不会沉底。
+  const keys = Array.from(new Set([
+    ...groups.keys(),
+    ...(DT.workspaces || []),
+    ...(DT.remotes || []),
+  ]));
+  DT.wsSeen = DT.wsSeen || {};
+  const score = dtGroupScores(keys, groups, DT.seenAt || {}, DT.wsSeen);
+  keys.sort((a, b) => {
+    if (!a) return 1;
+    if (!b) return -1;
+    const sa = score.get(a) || 0, sb = score.get(b) || 0;
+    if (sa !== sb) return sb - sa;
+    return a.localeCompare(b);
+  });
+
+  let shown = 0;
+  for (const ws of keys) {
+    // 组内顺序同左栏：按「用户最后发送时刻」降序，没发送过的沉到最后
+    const rows = dtSortItems(groups.get(ws) || []);
+    const ls = rows.filter((it) => liveSet.has(it));
+    const gs = rows.filter((it) => !liveSet.has(it));
+    shown += ls.length;
+    // 组头只在有已关闭项时才带那一截，15 个空间全是「左栏 1 · 已关闭 0」太吵
+    body.appendChild(sec(
+      (ws ? (typeof wsLabel === "function" ? wsLabel(ws) : ws) : "未归属")
+      + "（左栏 " + ls.length + (gs.length ? " · 已关闭 " + gs.length : "") + "）"));
+    for (const it of ls) body.appendChild(row(it, false));
+    for (const it of gs) body.appendChild(row(it, true));
+    if (!rows.length) body.appendChild(empty("没有会话"));
+  }
+
+  // 一个都没关过时补一句怎么关，否则弹窗里「已关闭 0」看着像坏了
+  if (!gone.length) {
+    body.appendChild(empty("还没有关闭过的会话：右键一个会话 →「关闭会话」就会记在这儿，随时能点回来"));
+  }
+
+  openModal("历史会话 · " + keys.length + " 个工作区（左栏 " + shown
+    + " · 已关闭 " + gone.length + "）", body, null);
 }
 
 /**
@@ -5966,6 +5963,38 @@ async function dtTickInner() {
   }
 }
 
+/**
+ * 主界面内嵌：把 #board 搬进会话面板，当普通容器用（2026-12-10）。
+ *
+ * 为什么是"搬 DOM"而不是照任务台重写一套：任务台的渲染（dtBuild / dtSelect /
+ * dtPollChat / dtChatTail）已经完整，重写必分叉。这里只换宿主 —— 把 `#board`
+ * 从 `.main` appendChild 进去、摘掉 `hidden`，它就成了会话区的内容。
+ *
+ * 和 openDetachedBoard 的关系：那边是独立窗口（`dtOn()` 为真），这边是主界面
+ * （`dtOn()` 恒 false）。所以 `DT.on` 是唯一开关，**`dtOn()` 一行不动** ——
+ * 主窗口那个 setInterval 里 `if (dtOn()) return` 还靠它判断"任务台开着没"。
+ */
+function dtEmbedInto(hostEl) {
+  if (DT.on) return;                        // 已经内嵌过（enterApp 可能被调两次）
+  const el = $("board");
+  if (!el || !hostEl) return;
+  hostEl.appendChild(el);
+  el.classList.remove("hidden");
+  el.classList.add("in-panel");
+  DT.on = true;
+  dtBuild();
+  dtSchedule();
+  // 主界面进来时已经有一个活动会话：立刻让 #bdChat 铺它，否则右栏是空的，
+  // 用户得自己再去点一次标签才看到东西。
+  const cur = (S.activeSid && S.tabs) ? S.tabs[S.activeSid] : null;
+  if (cur && cur.sid) {
+    try {
+      const p = dtSelect({ kind: "chat", ws: cur.ws, id: cur.sid });
+      if (p && p.catch) p.catch(() => { /* 铺不出来就等用户点标签 */ });
+    } catch (e) { /* 同上 */ }
+  }
+}
+
 /** enterApp 末尾调用：把界面切成"只有任务台"。 */
 function openDetachedBoard() {
   if (!dtOn() || DT.on) return;
@@ -5994,6 +6023,16 @@ function openDetachedBoard() {
     addRemote.addEventListener("click", (ev) => {
       ev.stopPropagation();
       dtAddMenu(ev.currentTarget);
+    });
+  }
+  // 「历史会话」：被「关闭会话」拿掉的会话从这儿点回来。和「＋」一样只在独立
+  // 任务台里露出来 —— 嵌在主界面时左栏整列都不显示（.board.in-panel .bd-side）。
+  const histBtn = $("bdHist");
+  if (histBtn) {
+    histBtn.classList.remove("hidden");
+    histBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      dtOpenHistory();
     });
   }
   // 主界面入口：主窗口被关掉之后，任务台这边没有任何回去的路
@@ -6077,6 +6116,10 @@ function openDetachedBoard() {
         S.model = d.model || S.model;
         S.endpoint = d.endpoint || "";
         dtRenderModel();
+      } else if (d.type === "compact-changed") {
+        // 对面的窗口切了档位（全局）→ 本窗口下拉跟着拨过去
+        S.compactMode = d.compact_mode || "auto";
+        dtRenderCompact();
       } else if (d.type === "reveal-tree-ack") {
         // 主窗口说它在文件树里有没有定位到（fail 时本地再退回资源管理器）
         const cb = DT_REVEAL_WAITS.get(d.id);

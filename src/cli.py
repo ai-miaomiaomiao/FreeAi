@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""命令行调用本机正在跑的 Web AI Agent。
+# ai: 默认改成进程内直连（不连端口），--remote 才走 HTTP
+"""命令行调用本机 web_agent 的 AI Agent（默认进程内直连，不必先起服务）。
 
 用法：
     ai "你好"                      新建会话问一句
@@ -8,14 +9,21 @@
     ai -s --sid s3 "接着聊"        复用指定会话（只带 id 用 --sid）
     ai -m yolo "这个崩溃怎么回事"     指定智能体（模式）
     ai -w D:\\work\\demo "看看"       指定工作区
+    ai --remote "你好"             走已经在跑的服务（HTTP）
     ai --list-sessions / --list-modes
 
-设计取舍：为什么不往 web_agent.py 加一条 CLI 专用路由 —— 后端的
-`/api/login`、`/api/chat/stream`（SSE）、`/api/sessions/new`、`/api/workspace`、
-`/api/modes` 已经把鉴权、会话归属、模式解析（含非法 id 兜回默认）全做完了。
-再加一份 CLI 专用接口等于把「一轮对话怎么发」写成两处真相，以后改 SSE 事件名
-得改两遍，漏一处就是 CLI 静默不输出。所以这里只做「一个 HTTP 客户端」，
-只用标准库 urllib（项目零依赖的约定不能因为一个 CLI 破掉），服务端零改动。
+两种后端，同一个 Renderer：
+· 默认**本地直连** —— CLI 进程里 import web_agent，用一个假 handler 直接调
+  它自己的路由（/api/chat/stream、/api/sessions/new、/api/modes…）：不用先
+  起服务、不用管端口，代价是每条命令付一次 import + 插件扫描（两秒上下）。
+· `--remote` 走 HTTP，连 agent_config.json 里 host/port 那个正在跑的服务。
+  跨机器、反代、常驻服务用它。
+
+为什么不另写一套「直连调用」：`/api/chat/stream` 已经把会话归属、模式解析
+（含非法 id 兜回默认）、SSE 事件名全做完了。另写一份等于把「一轮对话怎么发」
+写成两处真相，以后改事件名得改两遍，漏一处就是 CLI 静默不输出。所以本地
+后端只是把 HTTP 那层换成了内存里的 rfile/wfile，web_agent 零改动；HTTP 那
+层只用标准库 urllib（项目零依赖的约定不能因为一个 CLI 破掉）。
 
 输出分流：正文（delta）走 stdout，工具行 / 思考 / 提示走 stderr —— 这样
 `ai "解释这段代码" > 答案.md` 拿到的只有正文。
@@ -24,9 +32,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -310,6 +322,294 @@ def _json_body(resp) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 本地后端：进程内直调 web_agent（不连端口）
+# ---------------------------------------------------------------------------
+class _NullWFile:
+    """哑 wfile：SSE 帧已经由 _sse_send 直接交给 Renderer，写进来的字节丢掉。"""
+
+    def write(self, data) -> int:
+        return len(data or b"")
+
+    def flush(self) -> None:
+        pass
+
+
+class _NullText:
+    """哑文本流：`-q` 时把 web_agent 的 print 旁白整个吃掉。"""
+
+    def write(self, s) -> int:
+        return len(s or "")
+
+    def flush(self) -> None:
+        pass
+
+
+_LOCAL_CLS = None
+
+
+def _local_handler_class():
+    """惰性拿到「能在本进程里跑路由」的 Handler 子类（只建一次）。
+
+    Handler 的每个路由方法只碰 self.rfile / self.headers / self.wfile /
+    self.client_address，把这四样换成内存对象，整条 /api/* 链路（会话归属、
+    模式解析、SSE 帧、落盘）就能原样复用 —— 不必把「一轮对话怎么发」写成
+    第二份，web_agent 一行都不用改。
+    """
+    global _LOCAL_CLS
+    if _LOCAL_CLS is not None:
+        return _LOCAL_CLS
+    import web_agent                    # 惰性：HTTP 模式不该付这个 import 的代价
+
+    class LocalHandler(web_agent.Handler):
+        def __init__(self, path: str, body=None, on_event=None):
+            self.path = path
+            self.command = "GET" if body is None else "POST"
+            raw = (b"" if body is None
+                   else json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            self.rfile = io.BytesIO(raw)
+            self.headers = {"Content-Length": str(len(raw))}
+            self.wfile = _NullWFile()
+            self.client_address = ("127.0.0.1", 0)
+            self.connection = None
+            self._body_consumed = False
+            self._sse_started = False
+            self._on_event = on_event
+            self._status = 0
+            self._payload = None
+
+        # -- 传输层：没有 socket，全收在这里 --
+        def _auth_ok(self) -> bool:
+            return True                 # 同进程，不存在跨进程的鉴权边界
+
+        def _client_gone(self) -> bool:
+            return False                # 没有连接可断，别让 agent 以为自己被丢下
+
+        def _send(self, status: int, body: bytes,
+                  content_type: str = "text/plain; charset=utf-8") -> None:
+            self._status = status
+            try:
+                self._payload = json.loads(body.decode("utf-8"))
+            except Exception:           # noqa: BLE001
+                self._payload = {"raw": body.decode("utf-8", "replace")[:500]}
+
+        def _sse_send(self, obj) -> bool:
+            if self._on_event:
+                self._on_event(obj)
+            return True
+
+        def _sse_raw(self, text) -> bool:
+            return True                 # 心跳注释（`: ping`）对终端没意义
+
+        def _sse_done(self) -> None:
+            pass                        # Renderer 不需要收尾标记
+
+        def send_response(self, *a, **k) -> None:
+            pass
+
+        def send_header(self, *a, **k) -> None:
+            pass
+
+        def end_headers(self) -> None:
+            pass
+
+        def log_message(self, *a, **k) -> None:
+            pass
+
+    _LOCAL_CLS = LocalHandler
+    return _LOCAL_CLS
+
+
+class LocalClient(Client):
+    """不经过 HTTP：在 CLI 进程里直调 web_agent 的同一套路由。
+
+    跟 Client 同名同签名（get / post / login / stream_chat，其余业务方法
+    直接继承），所以 main() 和 Renderer 不知道自己连的是哪一种。
+    """
+
+    def __init__(self, ws: str = "", timeout: float = DEFAULT_TIMEOUT,
+                 quiet: bool = False):
+        super().__init__("", "", timeout)
+        self.ws = ws
+        self.token = "local"
+        self.quiet = quiet
+        self._ready = False
+
+    def _stdio(self):
+        """把 web_agent 的 print 旁白改道。
+
+        HTTP 模式下那些 print 落在服务端控制台，本地模式不分流就会混进
+        `ai "..." > out.md` 的正文；`-q` 时直接丢掉。
+        """
+        return contextlib.redirect_stdout(_NullText() if self.quiet else sys.stderr)
+
+    # -- 业务 ---------------------------------------------------------------
+    def login(self) -> None:
+        with self._stdio():
+            self._boot()
+
+    def get(self, path: str, query: dict | None = None, timeout=None) -> dict:
+        if query:
+            qs = urllib.parse.urlencode(
+                {k: v for k, v in query.items() if v not in (None, "")})
+            if qs:
+                path = path + ("&" if "?" in path else "?") + qs
+        return self._call(path, None)
+
+    def post(self, path: str, body: dict | None = None, timeout=None) -> dict:
+        return self._call(path, body or {})
+
+    def stream_chat(self, body: dict, on_event, timeout: float) -> None:
+        """在进程内跑一轮，SSE 事件直接回调给 on_event。
+
+        放工作线程：等用户作答时 Renderer 会在事件回调里阻塞读 stdin，而
+        Ctrl+C 只有主线程收得到 —— 主线程收到中断先发 /api/chat/stop（跟
+        浏览器点停止同一个入口），让这一轮自己收尾落盘，再等它退出。直接
+        在生成器里抛 KeyboardInterrupt 会留下半轮状态。
+
+        `timeout` 是**软超时**：到点先发停止（跟 HTTP 那边的 socket 超时不是
+        一回事），等这一轮自己收尾 —— 硬杀进程可能写坏会话文件。
+        """
+        self._boot()
+        limit = float(timeout or DEFAULT_TIMEOUT)
+        deadline = time.monotonic() + limit
+        timed_out = False
+        with self._stdio():
+            h = _local_handler_class()("/api/chat/stream", body, on_event)
+            boom: list = []
+
+            def run():
+                try:
+                    h._route_post()
+                except BaseException as e:              # noqa: BLE001
+                    boom.append(e)
+
+            def halt(reason: str) -> None:
+                self.stop(str(body.get("sid") or ""), str(body.get("ws") or ""))
+                say("· %s，已通知停止，等这一轮收尾…" % reason)
+
+            th = threading.Thread(target=run, name="ai-local-round", daemon=False)
+            th.start()
+            try:
+                while th.is_alive():
+                    th.join(0.2)
+                    if not timed_out and time.monotonic() > deadline:
+                        timed_out = True
+                        halt("超过 %d 秒" % int(limit))
+            except KeyboardInterrupt:
+                halt("收到中断")
+                th.join(30)
+                raise
+        if timed_out:
+            raise ApiError("等待超过 %d 秒，已停止（-t 可放宽）" % int(limit))
+        if boom:
+            e = boom[0]
+            if isinstance(e, (ApiError, SystemExit)):
+                raise e
+            raise ApiError("%s: %s" % (type(e).__name__, e))
+        if h._status >= 400:
+            raise ApiError(str((h._payload or {}).get("error") or h._payload),
+                           h._status)
+
+    # -- 进程内跑一次路由 ---------------------------------------------------
+    def _call(self, path: str, body, on_event=None) -> dict:
+        with self._stdio():
+            self._boot()
+            h = _local_handler_class()(path, body, on_event)
+            if body is None:
+                h._route_get()
+            else:
+                h._route_post()
+        if h._status >= 400:
+            raise ApiError(str((h._payload or {}).get("error") or h._payload),
+                           h._status)
+        return h._payload or {}
+
+    def _boot(self) -> None:
+        """把 main() 启动步骤里跟「跑一轮对话」有关的部分做一遍。
+
+        对着 web_agent.main() 抄的子集：cfg / roots、工作区、全局记忆、插件、
+        工作区类型缓存、模型与端点（model 和 endpoint 是一对，只恢复一半会
+        连到别的网关）。HTTP 服务、实例锁、微信 / 定时任务都不做 —— CLI 是
+        一次性进程，跟常驻服务抢实例锁只会互相顶掉。
+        """
+        if self._ready:
+            return
+        root = project_root()
+        src = os.path.join(root, "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        import web_agent as W
+        import agent_endpoints
+        import agent_log
+        import agent_plugins
+        import agent_tools
+        import agent_viewgate
+
+        cfg = W.load_config()
+        if not cfg.get("api_key"):
+            say("[warn] agent_config.json 里没有 api_key，这一轮多半会被上游拒掉。")
+        W.Handler.cfg = cfg
+        W.Handler.roots = agent_tools.normalize_roots(
+            cfg.get("fs_roots") or [agent_tools.UNRESTRICTED])
+
+        # 工作区：-w > 上次的活动根 > fs_roots 里第一个真实目录 > 项目根
+        real_roots = [str(r) for r in (cfg.get("fs_roots") or [])
+                      if r and str(r).strip() != agent_tools.UNRESTRICTED]
+        info: dict = {}
+        for cand in (self.ws, W.recall_workspace(),
+                     (real_roots[0] if real_roots else ""), root):
+            if not cand:
+                continue
+            try:
+                info = W.set_workspace(cand, W.Handler.roots)
+                break
+            except Exception as e:                  # noqa: BLE001
+                say("[warn] 工作区 %s 用不了：%s" % (cand, e))
+        if not info:
+            fail("找不到可用工作区：agent_config.json 的 fs_roots 里没有能进的目录。", 3)
+        self.ws = str(info.get("workspace") or "")
+
+        agent_log.configure(lambda: W.current_workspace().get("path") or W.ROOT_DIR)
+        st = W.read_workspace_state()
+        with W.WORKSPACE_LOCK:
+            W.WORKSPACE["trees"] = st["trees"] or ([self.ws] if self.ws else [])
+            W.WORKSPACE["labels"] = st["labels"]
+
+        try:
+            agent_tools.ensure_global_memory()
+        except Exception as e:                      # noqa: BLE001
+            say("[warn] 全局记忆初始化失败：%s" % e)
+        try:
+            agent_plugins.load_plugins(W.CODE_DIR)
+        except Exception as e:                      # noqa: BLE001
+            say("[warn] 插件加载失败：%s" % e)
+        try:
+            agent_viewgate.init()
+        except Exception as e:                      # noqa: BLE001
+            say("[warn] 工作区类型缓存加载失败：%s" % e)
+
+        # 全局界面状态：模型选择跨工作区，从 .ai/ui.json 恢复
+        try:
+            ui = W.read_global_ui()
+            if ui.get("model"):
+                cfg["model"] = str(ui["model"])
+            if ui.get("endpoint"):
+                if "default_base_url" not in cfg:
+                    cfg["default_base_url"] = cfg.get("base_url") or ""
+                    cfg["default_api_key"] = cfg.get("api_key") or ""
+                ep = agent_endpoints.resolve(cfg, ui["endpoint"])
+                cfg["base_url"] = ep["base_url"]
+                cfg["api_key"] = ep["api_key"]
+                if ep["endpoint"]:
+                    cfg["endpoint"] = ep["endpoint"]
+        except Exception as e:                      # noqa: BLE001
+            say("[warn] 读取全局界面状态失败：%s" % e)
+
+        _local_handler_class()                      # 先把 Handler 子类建出来，失败早点炸
+        self._ready = True
+
+
+# ---------------------------------------------------------------------------
 # 事件渲染
 # ---------------------------------------------------------------------------
 class Renderer:
@@ -331,6 +631,9 @@ class Renderer:
         #: 实时把正文吐到 stdout。默认关：见 reset_text 分支的说明。
         self.stream = stream
         self.parts: list = []          # 正文片段（最终答案就是它们的拼接）
+        #: 正文流。**构造时就抓住**：本地后端跑一轮期间会把 sys.stdout 改道
+        #: 到 stderr（web_agent 里的 print 旁白不能混进正文），不能跟着变。
+        self.out = sys.stdout
         self.events: list = []         # --json 时整体吐出
         self.error = ""
         self.usage = None
@@ -345,8 +648,8 @@ class Renderer:
         """
         if self.as_json or not s:
             return
-        sys.stdout.write(s)
-        sys.stdout.flush()
+        self.out.write(s)
+        self.out.flush()
         self._at_line_start = s.endswith("\n")
 
     def _side(self, s: str) -> None:
@@ -541,8 +844,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ai -m yolo \"这段崩溃日志怎么回事\"\n"
             "  ai -w D:\\work\\demo \"看下这个工程\"\n"
             "  ai -v -q \"解释这段代码\" > out.md\n"
+            "  ai --remote \"走已经在跑的服务\"\n"
             "  ai --list-modes / --list-sessions\n\n"
-            "环境变量：AGENT_URL / AGENT_HOST / AGENT_PORT / AGENT_PASSWORD\n"
+            "环境变量：AGENT_URL / AGENT_HOST / AGENT_PORT / AGENT_PASSWORD"
+            "（只对 --remote 生效）\n"
         ))
     ap.add_argument("message", nargs="*",
                     help="要问的内容（多个词会自动用空格拼起来）")
@@ -554,6 +859,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="智能体（模式）id，默认 standard")
     ap.add_argument("-w", "--ws", default="",
                     help="工作区路径（默认服务端的活动工作区）")
+    ap.add_argument("--remote", action="store_true",
+                    help="走 HTTP 连已经在跑的服务（默认直接在进程内跑，不用起服务）")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="安静模式：不打印工具行 / 提示，只留正文")
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -608,12 +915,22 @@ def main(argv=None) -> int:
 
     msg = " ".join(p for p in (args.message or []) if p.strip())
     cfg = load_cfg()
-    client = Client(base_url(cfg), cfg["password"], timeout=args.timeout)
+    if args.remote:
+        client: Client = Client(base_url(cfg), cfg["password"], timeout=args.timeout)
+    else:
+        client = LocalClient(ws=args.ws, timeout=args.timeout, quiet=args.quiet)
 
     try:
         client.login()
     except ConnectError as e:
         fail(str(e), 3)
+    except ApiError as e:
+        fail(str(e), 3)
+
+    # 本地直连没有「服务端的活动工作区」这一说：把 boot 出来的那个带上，
+    # 后面的 Renderer / stop 才跟这一轮指向同一个目录。
+    if not args.remote and not args.ws:
+        args.ws = getattr(client, "ws", "") or ""
 
     try:
         if args.list_modes:
@@ -657,6 +974,8 @@ def main(argv=None) -> int:
             client.stop(sid, args.ws)
             return 130
         except ConnectError as e:
+            fail(str(e), 3)
+        except ApiError as e:
             fail(str(e), 3)
 
         if args.json:

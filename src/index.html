@@ -125,13 +125,13 @@
               <option value="references">只看引用</option>
               <option value="folders">文件夹模式</option>
             </select>
-            <!-- 三个开关：默认 cC（忽略大小写）和 word（整词）是开的，.* 关 -->
+            <!-- 三个开关：默认只有 cC（忽略大小写）是开的，A-Z（正则）与 word 关 -->
             <div class="seg" id="findToggles" style="display:flex;gap:4px;flex-shrink:0">
               <button class="tbtn mini" id="findRe"
-                      title="正则表达式：把输入按正则解释（支持 .* | 分组），默认只当符号名">.*</button>
+                      title="正则表达式：把输入按正则解释（支持 .* | 分组），不开时按字面量匹配">A-Z</button>
               <button class="tbtn mini on" id="findCi"
                       title="忽略大小写（取消则区分大小写）">cC</button>
-              <button class="tbtn mini on" id="findWord"
+              <button class="tbtn mini" id="findWord"
                       title="整词匹配（取消则子串也能命中）">word</button>
             </div>
             <span class="flabel" id="findInLabel" title="搜索范围">范围内</span>
@@ -142,6 +142,12 @@
                id="findFileOpts">
             <input type="text" class="grow" id="findInclude" placeholder="包含：device,*.kt" title="只搜这些文件/目录：逗号分隔，多个是“或”。填目录名（device）= 只搜它下面；只想搜某个目录里的某种文件，写成一个 glob：device/**/*.kt。留空 = 全部">
             <input type="text" class="grow" id="findExclude" placeholder="排除：out,*.c" title="不搜这些文件/目录：逗号分隔。填目录名 = 整棵跳过（out / build / target 默认已跳过）">
+          <!-- 常用包含/排除条件：点一下 = 把 token 加进/移出上面那个输入框。
+                 两组共用同一份后缀表；目录各给一份 —— out/build 放进「包含」没有
+                 意义，device/vendor 放进「排除」不合用法习惯。chips 由
+                 code_search/web/search.js 的 buildFindChips() 生成。 -->
+            <div class="chips" id="findIncChips"></div>
+            <div class="chips" id="findExcChips"></div>
           </div>
           <div class="view-scroll" id="findResults">
             <div class="view-empty">输入符号名后回车<br><br>
@@ -424,46 +430,16 @@
         <button id="chatToggle" title="折叠 / 展开">›</button>
       </div>
       <div class="panel-body">
-        <!-- 固定待办带：所有会话里「正在等我」的选择题 / 人工作业都画在这里。
-             换标签、刷新、切工作区都还在，不再跟着某一轮的流跑（换会话看不见、
-             刷新靠补画、任务台串台全治好了）。
-             **它是浮层、不占位**：默认折成一行「待办 N 件 ▸」，点标题才展开成
-             38vh 的浮层盖在会话区上 —— 以前占文档流，把标签栏和消息区整个往下顶。
-             top 由 26-pending.js 的 pdDockTop() 按平台算（主界面要让过标签栏）。
-             内容由 26-pending.js 轮询 /api/pending 画，这里只是个空容器。 -->
-        <div class="pend-dock hidden" id="pendDock"></div>
-        <!-- 多标签页：每个会话一个标签，各自有独立的消息区和输入框 -->
+        <!-- 多标签页：每个会话一个标签。
+             消息区本身已经内嵌任务台（#board，见 37-detached.js 的 dtEmbedInto），
+             所以这里只剩标签栏 + 一个空壳面板容器：#sessPanels 仍被 ensureTab 用来
+             append 面板、tab.box 也还挂在上面（切标签的状态仍靠它），
+             但**没有任何代码再往里铺消息** —— 用户看到的是 #board 的 dtLog。
+             2026-12-10 之前这里还有固定待办带 / 思考块停靠位 / 整套输入区（.composer），
+             都已删除：那些在任务台的 dtBuild() 里有一套同名的（#dtPendDock /
+             #dtThinkDock / .dt-composer），两套并存只会出现「对着没反应的那个按发送」。 -->
         <div class="sess-tabs" id="sessTabs"></div>
         <div class="sess-panels" id="sessPanels"></div>
-        <!-- 思考框的停靠位：模型思考期间，正在流的那一块挪到这里 ——
-             钉在输入框上方，不跟着消息列表滚。思考一结束就归位回消息里
-             （见 30-chat.js 的 paintThinking / dockClear）。 -->
-        <div class="think-dock hidden" id="thinkDock"></div>
-        <!-- 底部输入区：所有标签共用这一套。按钮作用于「当前标签的会话」，
-             切标签不重建 DOM，所以输入到一半切走再切回来内容还在。 -->
-        <div class="composer">
-          <div class="composer-inner">
-            <!-- 智能体（模式）：按钮由 /api/modes 动态渲染，HTML 里不放死 ——
-                 加一个模式不用改这里。选择跟会话走（tab.agent）。 -->
-            <div class="modebar" id="modeBar"></div>
-            <div class="attn hidden" id="attn"></div>
-            <!-- 发送排队：生成中再按回车不会丢，排在这里等这一轮结束 -->
-            <div class="sendq hidden" id="sendQueue"></div>
-            <div class="inputrow">
-              <textarea id="input" rows="1" placeholder="输入消息，Enter 发送 / Shift+Enter 换行"></textarea>
-              <div class="sendcol">
-                <div class="sendcol-top">
-                  <button id="compactBtn" title="压缩上下文：早期对话摘要化（只影响当前会话）">压缩</button>
-                  <!-- 勾选式：勾上后点发送 = 先新建会话，再把这条消息发进去 -->
-                  <label class="sendchk" id="newSessWrap" title="勾上后，点发送会先新建一个会话并把这条消息发进去（发完自动取消勾选）">
-                    <input type="checkbox" id="newSessChk"><span>新会话</span>
-                  </label>
-                </div>
-                <button id="sendBtn">发送</button>
-              </div>
-            </div>
-          </div>
-        </div>
       </div>
     </section>
   </div>
@@ -509,6 +485,10 @@
              以前只有「＋ 远程」，想加个本地空间只能回主窗口。 -->
         <button class="tbtn mini hidden" id="bdAddRemote"
                 title="添加工作区：本地目录 / 远程 SSH">＋</button>
+        <!-- 右键「关闭会话」只是把会话从列表里拿掉（文件没动），
+             关掉的都在这儿，点一下回到列表并打开（dtOpenHistory）。 -->
+        <button class="tbtn mini hidden" id="bdHist"
+                title="历史会话：所有工作区（含已关闭）">🕘</button>
         <button class="bd-x" id="bdClose" title="关闭（Esc）">✕</button>
       </div>
       <div class="bd-list" id="bdList"></div>

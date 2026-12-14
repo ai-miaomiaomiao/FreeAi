@@ -84,6 +84,14 @@
     background: transparent; font-weight: 600;
   }
   .tbtn.mini { padding: 4px 8px; font-size: 12px; }
+  /* 搜索的「包含 / 排除」：两个输入框并排占一行，常用的条件开关各占一整行
+     （窄窗口下按钮会自己换行，不跟输入框抢宽度） */
+  #findFileOpts { flex-wrap: wrap; }
+  .chips {
+    flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
+  }
+  .chips .chiplab { font-size: 11px; color: var(--muted); margin-right: 2px; }
+  .chips .tbtn.mini { padding: 2px 7px; font-size: 11px; }
   /* 禁用的按钮要有反馈：Gradle 那边一个请求可能跑几分钟，页面得看得出来"在忙" */
   .tbtn:disabled { opacity: .4; cursor: default; }
   select.tbtn { padding: 5px 6px; max-width: 190px; }
@@ -389,6 +397,14 @@
   .panel-head button:hover { color: var(--text); background: var(--hover); }
   .panel-head button.on { color: var(--accent); }
   .panel-title { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+
+  /* 对比态（SVN 等插件的并排 diff）把顶栏和文件标签条都藏掉 —— 那两排贴出来的
+     是"当前打开的文件"，对比面板里一条都不适用：顶栏的 ← → ↻ 是文件跳转历史、
+     UTF-8 LF 是编码，标签条点一下就退出对比。藏掉后编辑区从顶到底全是 diff，
+     省出的两排高度直接给了内容。
+     class 由 paintEditor 同步 toggle（!ED_SHOW_DIFF 时清掉），切回普通文件自动恢复。 */
+  .panel-editor.diff-mode > .panel-head,
+  .panel-editor.diff-mode .ed-tabs { display: none; }
 
   /* position: relative 是给浮层用的定位基准：26-pending.js 的 .pend-dock 现在
    position:absolute，要有个"最近的定位祖先"当边。以前不带 position，它只能往上找
@@ -1233,6 +1249,15 @@
   .row { display: flex; margin-bottom: 12px; min-width: 0; }
   .row > * { min-width: 0; }   /* flex 子项默认 min-width:auto，长内容会把气泡撑出屏幕右侧 */
   .row.user { justify-content: flex-end; }
+/* 消息行外壳统一成任务台的 `.dt-msg`（2026-12-09）：`.row > .wrap > .inner`
+   两层撤掉了（.dt-msg 自己的 flex-direction:column / align-items 在 :2131 一带，
+   两边共用同一份）。`.row` 类照留：trimMessages、`.row:not(.ask-hist)` 查询和
+   上面三条 `.sess-panel > .row` 的 content-visibility 规则都认它。
+   左右留白不再由行给（2026-12-10）：容器 `.sess-panel` 的内边距已经和任务台
+   `.dt-log` 共用同一份（`14px 16px`），行若自己再带 12px，气泡就比任务台多缩进一圈。
+   justify-content 显式回到 flex-start：column 方向下 .row.user 的 flex-end
+   会让内容贴底（行高自适应时看不出，但别依赖这个巧合）。 */
+.row.dt-msg { box-sizing: border-box; justify-content: flex-start; }
   /* 会话顶部「加载更早的 N 条」：界面历史按页加载（见 30-chat.js 的 loadOlder），
      这一行只在还有更旧的记录时出现。刻意做得比气泡轻 —— 它是工具，不是内容。 */
   .row.load-more { justify-content: center; margin: 2px 0 14px; }
@@ -1265,6 +1290,9 @@
        否则"在读思考过程"会变成"会话被滚走"，而会话一滚就取消自动跟随，
        看上去像刚展开的块自己塌回去了（滚轮那侧另见 thinkBindScroll）。 */
     overscroll-behavior: contain;
+    /* 同 .sess-panel：跟随 / 恢复位置全由 thinkScrollEnd、d._follow 手工管，
+       锚定在这里只会跟上面那个 max-height 的滚动条抢位置 */
+    overflow-anchor: none;
   }
   .think.open .think-body { display: block; }
   .bubble {
@@ -1669,38 +1697,32 @@
     flex: 1; border: none; outline: none; resize: none; background: transparent;
     max-height: 190px; min-height: 24px; padding: 4px 2px; line-height: 1.6;
   }
-  /* 发送那一列：上面一排「压缩 + 新会话」，下面一颗宽一点的发送键 */
+  /* 发送那一列：上面一排「档位下拉 + 压缩按钮」，下面一颗宽一点的发送键 */
   .sendcol {
     flex-shrink: 0; display: flex; flex-direction: column; gap: 6px;
     min-width: 132px; align-self: stretch; justify-content: flex-end;
   }
   .sendcol button { width: 100%; }
   .sendcol-top { display: flex; align-items: stretch; gap: 6px; }
-  /* 上排：压缩占满剩余宽度、新会话按内容宽。（width:auto 必须写 ——
-     `.sendcol button` 那条 width:100% 会让压缩把整排撑爆） */
-  .sendcol-top #compactBtn,
-  .dt-sendcol .sendcol-top #dtCompact {
-    flex: 1 1 auto; min-width: 0; width: auto;
+  /* 上排：档位下拉吃满剩余宽度、压缩按钮按内容宽。（width:auto 必须写 ——
+     `.sendcol button` 那条 width:100% 会让按钮把整排撑爆） */
+  .sendcol-top #dtCompact {
+    flex: 0 0 auto; min-width: 0; width: auto; max-width: 50%;
     overflow: hidden; text-overflow: ellipsis;
   }
-  /* 压缩：和发送键同宽的次按钮 */
-  #compactBtn {
+  /* 档位下拉：.dt-agentsel 自带 max-width:150px，留着会被挤成一条缝，
+     这里放开宽度让它占掉上排剩下的地方；min-width 兜住档位名别被压成「自动…」 */
+  .sendcol-top .dt-compactsel {
+    flex: 1 1 auto; min-width: 92px; width: auto; max-width: none;
+  }
+  /* 压缩：次按钮，文字是当前会话的上下文占用百分比；≥80% 变强调色 */
+  #dtCompact {
     padding: 5px 10px; font-size: 12px; font-family: inherit;
     border: 1px solid var(--border); background: transparent;
     border-radius: 8px; color: var(--muted); white-space: nowrap;
   }
-  #compactBtn:hover { background: var(--hover); color: var(--text); }
-  /* 新会话：**勾选式**。勾上后点发送 = 先新建会话，再把这条消息发进去
-     （发完自动取消勾选，免得每条消息都开一个新会话）。 */
-  .sendchk {
-    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
-    padding: 4px 7px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 12px; color: var(--muted); cursor: pointer;
-    white-space: nowrap; user-select: none;
-  }
-  .sendchk:hover { background: var(--hover); color: var(--text); }
-  .sendchk.on { border-color: var(--accent); color: var(--accent); }
-  .sendchk input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  #dtCompact:hover { background: var(--hover); color: var(--text); }
+  #dtCompact.on { border-color: var(--accent); color: var(--accent); }
   /* 智能体选择：输入框上方一排胶囊按钮（模式多了自动换行）。
      不用下拉是为了"一眼看到有哪几个模式"—— 下拉要展开才知道有什么，
      而这个功能的重点就是让人随时发现并切换。 */
@@ -1907,6 +1929,25 @@
     position: fixed; inset: 0; z-index: 55;
     display: flex; background: var(--bg);
   }
+  /* ---------- 主界面内嵌形态（2026-12-10） ----------
+     `.board` 从 `.main` 搬进 `.panel-chat .panel-body`，会话区直接就是任务台。
+     去掉 fixed 铺满交给 flex 撑；它自己的左栏（工作区列表）和顶栏藏掉 ——
+     主界面已经有工作区树了，两套并存只会让人不知道点哪个。 */
+  .board.in-panel {
+    position: static; inset: auto; z-index: auto;
+    flex: 1; min-height: 0; min-width: 0;
+  }
+  .board.in-panel .bd-side,
+  .board.in-panel .bd-head { display: none; }
+  /* 内嵌后只剩标签栏，消息区由 #board（任务台）负责。
+     `#sessPanels` 必须留成空壳而不能删：ensureTab 仍往它里面 append 会话面板、
+     `tab.box` 也还挂在上面（切标签 / 滚动位置 / 面板显隐状态都还靠它），
+     只是没有任何代码再往里铺消息。所以这里只藏不删。 */
+  .panel-chat.embedded #sessPanels { display: none; }
+  /* 内嵌后标签栏是主界面唯一保留的外壳，底色必须和 #board 一致：
+     #board 自己铺 var(--bg)（#14171c），而 .sess-tabs 默认透明、会透出
+     .panel-body 的底色 —— 不补这条，标签栏和会话区之间就有一道色差横带。 */
+  .panel-chat.embedded #sessTabs { background: var(--bg); }
   .bd-side {
     flex: 0 0 300px; min-width: 200px; max-width: 42vw;
     display: flex; flex-direction: column;
@@ -2064,11 +2105,21 @@
   .dt-stage-item { max-width: 46%; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; }
 
-  /* 独立窗口的详情区：自建的一套简化 DOM（见 37-detached.js） */
-  .dt-log {
-    flex: 1; min-height: 0; overflow-y: auto;
+  /* 消息区滚动容器：**两边共用这一份**（2026-12-10 统一）。
+     主界面 .sess-panel 与任务台 .dt-log 的 min-height / overflow-y /
+     内边距 / 滚动条留位 / 滚动锚定从此只有一处定义 —— 要让主界面的会话区
+     "和任务台一模一样"，改这里，别在单边加。
+     flex 故意不进这一块：.dt-log 是 flex:1（basis 0%），.sess-panel 是
+     flex:1 1 auto（basis auto），混进同一个块会改任务台的高度分配。 */
+  .dt-log, .sess-panel {
+    min-height: 0; overflow-y: auto;
     padding: 14px 16px; scrollbar-gutter: stable;
+    /* 位置全归 JS 的手工贴底（主界面 scrollBoxToEnd / 任务台 dtPinBottom）管，
+       别让浏览器的滚动锚定插一脚（两方抢 scrollTop = 抖动） */
+    overflow-anchor: none;
   }
+  /* 独立窗口的详情区：自建的一套简化 DOM（见 37-detached.js） */
+  .dt-log { flex: 1; }
   /* 日志区顶部的「加载更早」：只在前面还有历史时才出现（见 dtPaintMore）。
      居中的一颗窄按钮，别做成消息气泡的样子 —— 它不是对话内容。 */
   .dt-more {
@@ -2093,7 +2144,7 @@
      .bubble / .tool-row / .stat-row，别再另写一份"简化版排版"。 */
   /* 屏外消息行按需渲染：任务台一轮能铺二十来条，每条几十个子节点（工具行 /
      气泡 / 阶段结论），翻过页以后屏外那些行还在参与布局与绘制。
-     口径和主界面 `.sess-panel > .row`（style.css:2583）一致，**必须落在「行」上**，
+     口径和主界面 `.sess-panel > .row`（style.css:2681）一致，**必须落在「行」上**，
      不能落在外层滚动容器 `.dt-log` 上 —— 容器永远在视口里，写在它上面一次都
      跳不过去，反倒把滚动从合成层降级成主线程滚动（滑起来发涩）。
      `auto <长度>` 里的 auto 是"记住这一行上次的实际高度"：滚过一次之后不再按
@@ -2107,7 +2158,8 @@
   /* 钉底那一瞬（换会话 / 首次打开）要拿真实高度：屏外行按 120px 估高，
      scrollHeight 就偏小，贴底贴不到底。只在 JS 钉底期间（约 300ms）加，
      结束或用户一动滚轮就摘掉，交回上面的按需渲染。
-     口径同主界面 `.sess-panel > .row.cv-hold`（style.css:2594）。 */
+     口径同主界面 `.sess-panel > .row.cv-hold`（本文件下方；主界面行已恒 visible，
+   那边现在是冗余留档，这条对任务台仍然必需）。 */
   .dt-log.cv-hold .dt-msg { content-visibility: visible; }
   /* 正在写的那一行不加：它在底部、通常就在视口里，加不加都一样；去掉可以避免
      "刚追加的一段还没被记住高度"时把底部位置估歪（光标 / 自动跟随跟着跳）。 */
@@ -2183,21 +2235,42 @@
   #bdChat > .dt-down:hover { background: var(--hover); border-color: var(--accent); }
   #bdChat > .dt-down.hidden { display: none; }
   .dt-inputrow { display: flex; gap: 8px; align-items: flex-end; }
-  /* 和主界面一致：上一排「压缩 + 新会话」、下一颗加宽的发送键 */
+  /* 和主界面一致：上一排「档位 + 压缩」、下一颗加宽的发送键 */
   .dt-sendcol { display: flex; flex-direction: column; gap: 6px; min-width: 132px; }
   .dt-sendcol .tbtn { width: 100%; }
+  /* 左右两列锁同宽：宽度只在 .dt-inputrow 上写一次，两列都吃 --dt-side，
+     改一处两边一起变，不会出现一宽一窄。 */
+  #bdChat .dt-inputrow { --dt-side: 180px; }
+  /* 右列（档位+压缩+发送）也锁这个宽。min-width 比它小 10px：
+     「压缩 100%」这条文案约 79px，加上 min-width:92 的档位下拉和 6px 间隙
+     得 177px，留 3px 余量；再窄压缩按钮就会被 ellipsis 切成「压缩…」。 */
+  #bdChat .dt-sendcol {
+    flex: 0 1 var(--dt-side); width: var(--dt-side); min-width: 170px;
+  }
   .dt-composer textarea, .dt-composer input {
     flex: 1; min-width: 0; resize: none; padding: 7px 9px;
     border: 1px solid var(--border); border-radius: 8px;
     background: var(--bg); color: var(--text); outline: none; font-size: 13px;
   }
   .dt-composer textarea:focus, .dt-composer input:focus { border-color: var(--accent); }
-  /* 任务台：智能体 + 模型两个下拉**上下叠成一列**（.dt-selcol），这一列再和
-     输入框同一排。独立窗口横向也紧，两个下拉并排会把输入框挤成一条缝，
-     叠成一列更省地方。
+  /* 任务台左列：两行 —— 第一行智能体吃满整列，第二行模型 2/3 | 思考强度 1/3。
+     用 grid 而不是竖着三行：独立窗口横向也紧，三个下拉各占一行会把输入框挤成
+     一条缝。宽度吃 .dt-inputrow 上的 --dt-side（180px，和右列等宽）：模型格约
+     116px（deepseek-v4.1-flash 截成 "deepseek-v4…"），思考格约 58px、可用文本宽
+     约 30px，「最少」24px 刚好放得下；选项文案只留档位名，完整说明在下拉 title 里。
+     窗口窄时允许往回收，140px 兜底（再窄两格都会截）。
      用下拉而不是胶囊 —— 这一列放不下三个胶囊（主界面用胶囊，见 .modebar）。
      限定 #bdChat：终端面板那排 .dt-inputrow 只有 input + 按钮，不该跟着变竖。 */
-  #bdChat .dt-selcol { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
+  #bdChat .dt-selcol {
+    display: grid; grid-template-columns: 2fr 1fr; gap: 6px;
+    flex: 0 1 var(--dt-side); width: var(--dt-side); min-width: 140px;
+  }
+  /* 智能体那行跨两列。子项要放开 .dt-agentsel 自带的 flex:0 0 auto 和
+     max-width:150px：留着格子里会空一截，长选项也提前被截。 */
+  #bdChat .dt-selcol > #dtAgent { grid-column: 1 / -1; }
+  #bdChat .dt-selcol > .dt-agentsel {
+    flex: 1 1 auto; width: auto; min-width: 0; max-width: none;
+  }
   .dt-agentsel {
     flex: 0 0 auto; width: 100%; max-width: 150px;
     padding: 3px 6px; border: 1px solid var(--border);
@@ -2206,10 +2279,6 @@
   }
   .dt-agentsel:hover, .dt-agentsel:focus { border-color: var(--accent); }
   .dt-agentsel.hidden { display: none; }
-  /* 模型下拉比智能体那个再宽一点：模型名基本都长（deepseek-v4.1-flash 之类），
-     132px 会把每个选项都截成 "deepseek-v4…"，三个网关的模型看起来一个样。
-     现在上下排列，两个统一 150px —— 一宽一窄的一列很难看。 */
-  .dt-modelsel { max-width: 150px; }
   .dt-attn { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 7px; }
   /* 发送排队：生成中再按回车不丢，排在这里等这一轮结束（同主界面 #sendQueue） */
   .dt-queue {
@@ -2528,7 +2597,8 @@
   font-size: 12px; white-space: nowrap;
   border: 1px solid transparent; border-bottom: none;
   border-radius: 6px 6px 0 0;
-  color: var(--muted); max-width: 200px; flex: 0 0 auto;
+  /* 260 而不是 200：多出「时长 + ■」两块，200 会把名字挤没 */
+  color: var(--muted); max-width: 260px; flex: 0 0 auto;
   user-select: none;
 }
 .sess-tab:hover { background: rgba(255,255,255,.05); color: inherit; }
@@ -2536,11 +2606,32 @@
   background: var(--panel-bg); border-color: var(--line); color: inherit;
   box-shadow: inset 0 -2px 0 var(--accent);
 }
-.sess-tab .nm { overflow: hidden; text-overflow: ellipsis; }
+/* 名字是唯一可压缩的那一截：加时长和 ■ 之前没给 flex，max-width 一涨就直接溢出 */
+.sess-tab .nm { overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
+/* 已跑多久：口径照任务台左栏的 .bd-time（11px、muted、不缩） */
+.sess-tab .tm { flex: 0 0 auto; font-size: 11px; color: var(--muted); }
+/* 停止：口径照任务台左栏的 .bd-stop，只是把鼠标手型限制在符号上。
+   只停这个标签自己的会话（25-tabs.js 里 stop("tab", tt)） */
+.sess-tab .st {
+  flex: 0 0 auto; color: var(--danger); font-size: 11px; line-height: 16px;
+  padding: 0 4px; border-radius: 4px; border: 1px solid transparent;
+  cursor: pointer;
+}
+.sess-tab .st:hover { border-color: var(--danger); background: rgba(217,83,79,.12); }
 .sess-tab .x { opacity: .45; font-size: 14px; line-height: 1; border-radius: 3px; padding: 0 2px; }
 .sess-tab .x:hover { opacity: 1; background: rgba(255,255,255,.12); }
+/* 模式图标：字符来自 00-core.js 的 modeOf，和任务台左栏同一份，一眼看出这排
+   标签里哪个跑在别的模式上（以前只有任务台看得到） */
+.sess-tab .ico { font-size: 11px; opacity: .8; flex: 0 0 auto; }
+/* 「!」= 这个会话在等用户答题。任务台左栏一直有，标签栏和会话弹窗以前没有，
+   用户坐在别的会话上就只能干等到超时 —— 用红色让它在一片灰字里跳出来 */
+.sess-ask {
+  flex: 0 0 auto; min-width: 13px; height: 13px; line-height: 13px;
+  margin-right: 2px; border-radius: 7px; background: #d9534f; color: #fff;
+  font-size: 10px; font-weight: 700; text-align: center; padding: 0 2px;
+}
 
-.sess-panels { flex: 1 1 auto; min-height: 0; display: flex; }
+.sess-panels { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
 
 /* 惰性会话标签的占位。默认不拉历史（刷新时几十个会话全拉会卡很久），
    切过去只看到这一行提示，单击这里 / 右键标签 →「加载会话历史」才真加载。 */
@@ -2553,23 +2644,47 @@
 .lazy-hint:hover { border-color: var(--accent); color: var(--text); }
 .lazy-hint .dim { font-size: 12px; opacity: .75; }
 .sess-body {
-  flex: 1 1 auto; min-height: 0; min-width: 0; flex-direction: column;
-  /* 「↓ 回到底部」的定位基准（.sess-down 是 absolute）：不给 relative 的话，
-     它会一路往上层找定位祖先，按钮就飘到整个页面右下角去了。 */
-  position: relative;
-  /* 默认隐藏：switchTab 会把它设成内联 display:flex。
-     不这么写的话，首次渲染时 N 个会话面板会同时展开，
-     既叠成一团，又要同时铺 N 份历史，页面直接卡死。 */
-  display: none;
+  /* 常驻叠放、只切 z-index。
+     **绝不能 display:none**：整棵子树不在布局里，浏览器恢复布局时会把子滚动容器
+     的 scrollTop 归零 —— 那就是「点标签从第一行闪到底」。
+     visibility:hidden 也试过、仍然闪：那版行还在按需渲染（content-visibility:auto），
+     隐藏期间行被整片跳过、高度退回估高。现在按需渲染已经关掉（见 .sess-panel > .row
+     那条），但既然 z-index 叠放已经好使，就不再回头验证 visibility —— 一律用叠放。
+     任务台只有一个 #dtLog，容器从不隐藏、内部行也一直真实渲染过，所以从来不闪；
+     这里照它的口径做：N 个面板同时参与布局，靠叠放把非当前那个整个盖住。
+     代价是被盖住的那些面板都在渲染树里、行也不再按需渲染，标签很多时内存与首帧
+     略高，换来的是切标签零补偿、零闪烁。
+     position:absolute 同时是「↓ 回到底部」的定位基准（.sess-down 是 absolute）：
+     不给定位的话按钮会一路往上找祖先，飘到整个页面右下角。 */
+  position: absolute; inset: 0;
+  display: flex; flex-direction: column;
+  min-height: 0; min-width: 0;
+  /* 当前那层要完全遮住下面几层，否则会看见别人的消息透上来 */
+  background: var(--bg);
+  z-index: 0;
+  /* 被盖住那层不接鼠标（键盘焦点由 switchTab 设 inert 管）*/
+  pointer-events: none;
 }
+.sess-body.active { z-index: 1; pointer-events: auto; }
 .sess-panel {
-  flex: 1 1 auto; min-height: 0;
-  overflow-y: auto; overflow-x: hidden;
-  padding: 14px 0 6px;
+  flex: 1 1 auto;
+  overflow-x: hidden;
   display: flex; flex-direction: column; position: relative;
   /* 滚到头之后别把滚动链甩给父级：父级本来就不能滚，传上去只是白跑一遍命中测试 */
   overscroll-behavior: contain;
+  /* min-height / overflow-y / padding / scrollbar-gutter / overflow-anchor
+     与任务台 .dt-log 共用同一份，见上方 `.dt-log, .sess-panel` 那条（2026-12-10）。
+     这里只留主界面独有、任务台没有的三项：
+       · overflow-x: hidden —— 任务台日志区不会横向溢出
+       · display:flex; flex-direction:column —— .lazy-hint 靠 margin:auto 垂直居中
+       · overscroll-behavior: contain
+     overflow-anchor 为什么一定要关（共用块里统一关）：位置全由 JS 手工管
+     （setBoxTop 是唯一写入口，贴底走 scrollBoxToEnd / pinBoxBottom，「加载更早」
+     的保位由 keepTop 自己算）；浏览器那套「视口上方内容变高就自己改 scrollTop」
+     只会抢同一个值 —— 关掉行的按需渲染后每行都是真实高度，md 回包每次都改
+     scrollHeight，锚定先调一次、贴底再拽回一次，表现就是流式 / 收尾时**抖动**。 */
 }
+
 /* 主会话区的「跳到最新」：和任务台的 #bdChat > .dt-down（:2172）同一套 ——
    往上翻看历史时浮出来，贴底就藏起。
    底部不用算 composer 高度（任务台那边要 --dt-cm-h，因为输入区在同一个
@@ -2586,28 +2701,33 @@
 }
 .sess-down:hover { background: var(--hover); border-color: var(--accent); }
 .sess-down.hidden { display: none; }
-/* 消息贴底：内容不足一屏时，让空白留在上方而不是下方。
-   不能用 justify-content: flex-end —— 内容溢出时 flex 会把顶部内容
-   裁到滚动区之外，滚不回来（flex 的已知行为）。::before + margin-top:auto
-   只在有剩余空间时撑开，溢出时高度塌成 0，滚动范围不变。 */
-.sess-panel::before { content: ""; margin-top: auto; }
-/* 按需渲染（跳过屏外内容的布局与绘制）**必须落在消息行上**，不能落在滚动容器
-   自己身上 —— 容器永远在视口里，写在它上面的 content-visibility:auto 一次都
-   跳不过去，反倒把整个滚动容器 containment 化（滚动从合成层降级成主线程滚动，
-   滑起来发涩）。这里是「滑动还是卡」的根因，之前那版就写错在了上一层。
-   真正要跳过的是屏外的消息行：会话聊到几十轮以后，一行 markdown 就能拆出
-   上百个 p/li/table/pre/span 节点。
-   `auto <长度>` 里的 auto 是「记住这一行上次的实际高度」—— 滚过一次之后
-   不再按 96px 估，滚动条不会被反复校正，也不会出现滑到一半位置被顶走。 */
+/* 短会话从顶部开始（2026-12-10 删掉 `.sess-panel::before { margin-top:auto }`）：
+   那条让内容不足一屏时把空白全留在上方、内容贴着底部 —— 任务台的 .dt-log 没有
+   这个行为，两边观感不一致。删掉后 ::before 那个 flex 撑高项也没了，
+   `.sess-panel` 的 flex column 仍然要留（.lazy-hint 靠 margin:auto 垂直居中）。 */
+/* 主界面**放弃**按需渲染（2026-12-09 定案，别再打开）。
+   以前这里是 `content-visibility: auto; contain-intrinsic-size: auto 96px`：
+   没被浏览过的屏外行按 96px 估高，滚过一次之后才换成真实高度。于是
+   `scrollHeight` 在「估值」和「真实值」之间来回变 —— 贴底完整档每帧读一次
+   `scrollHeight` 再写 `scrollTop`，读到估值就追到假底部、读到真实值又追一次，
+   表现就是「切标签一帧正常一帧异常」，四次滚动码补偿全治不了，因为量到的
+   高度本身就是假的。
+   现在没这个代价了：`MSG_MAX_ROWS = 200`（30-chat.js:82）+ `trimMessages`
+   （:97）把行数压住，首屏只铺 `UI_TAIL_MESSAGES = 2`（:91）—— 当年加按需
+   渲染防的「上万行」不会出现，收益远小于假高度带来的麻烦。
+
+   写法上必须在 `.sess-panel > .row`（0,2,0）里显式写 visible/none：外壳统一
+   之后主界面行也带 `.dt-msg` 类，而 `.dt-msg`（:2134-2135）自己是 `auto`
+   + `auto 120px` —— 光删掉这条规则不够，得靠特异性压过它。
+   任务台 `.dt-log > .dt-msg` 仍是 auto（那边不闪），别一起改。 */
 .sess-panel > .row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  content-visibility: visible;
+  contain-intrinsic-size: none;
 }
-/* 正在写的那一行不参与跳过渲染：它每拍都在长高，按 contain-intrinsic-size
-   估出来的高度一定偏小，视口就会停在半路（表现：底部一大片空白、最后一行被
-   裁在下面），而且每次回填真实高度都是一次没人接管的布局变化。
-   口径对齐任务台的 .dt-msg.live。类由 02-segs-paint.js 铺实时行时加，
-   这一轮写完时摘（主界面段铺在 .inner 里，真正被估高的是外层 .row）。 */
+/* 冗余留档：主界面行现在恒 `visible`（见 .sess-panel > .row），这条不再改变
+   任何渲染行为。留着是两个用处：02-segs-paint.js 仍会给实时行加 `.live` 类；
+   将来若有人重新打开按需渲染，「正在写的那行每拍都在长高、不能按估高算」这条
+   理由仍然成立（口径对齐任务台的 .dt-msg.live）。 */
 .sess-panel > .row.live {
   content-visibility: visible;
   contain-intrinsic-size: none;
@@ -2615,16 +2735,12 @@
 /* Ctrl+F / 系统查找需要搜到屏外内容（Chrome 本就会把它临时渲染出来），
    关掉只用于对比测试。 */
 .sess-panel.cv-off > .row { content-visibility: visible; }
-/* 「加载更早」插到顶部的那批行，先按真实内容渲染一次（JS 加 300ms 后摘掉）：
-   首次出现的行没被记住高度，只能按上面那个 96px 估 —— 往回翻时内容会在
-   脚下"长出来"，把正在看的位置顶走。渲染过一次之后尺寸就记住了，
-   再交回自动跳过也不会跳。 */
+/* 以下两条是 cv-hold 的**冗余留档**：主界面行已恒 visible（见 .sess-panel > .row），
+   它们不再改变任何渲染行为，30-chat.js 也不再往行或面板上加这个类（2026-12-09
+   拆开主界面 / 任务台的贴底后，逐帧校正只剩任务台那份，它加在 `.dt-log` 上，
+   见本文件 :2142）。
+   留着是护栏：将来若重新打开按需渲染，「完整档要整层真实高度」这条理由还成立。 */
 .sess-panel > .row.cv-hold { content-visibility: visible; }
-/* 容器级那条：pinBoxBottom 的完整档（收尾重铺 / 切会话 / 首次打开）把 cv-hold
-   加在滚动容器本身（= .sess-panel）上，要的是「这一层所有屏外行都拿真实高度」，
-   逐行加做不到。口径同任务台 `.dt-log.cv-hold .dt-msg`（本文件 :2111）。
-   代价是这 300ms 内屏外行都参与布局、滑起来涩一点，所以只在那一瞬加，
-   流式仍走轻量档。 */
 .sess-panel.cv-hold > .row { content-visibility: visible; }
 
 /* ---------- 会话管理弹窗里的两个表 ---------- */
@@ -2643,3 +2759,72 @@
   font-size: 12px; color: var(--muted);
   padding: 8px 2px 12px;
 }
+
+/* ---------- ⚙ → 🧩 插件设置 ---------- */
+/* 左窄右宽：左边是插件登记出来的页列表，右边自己滚。
+   左栏写死 180px 而不是按内容撑开 —— 项都是短标题，撑开会让右边内容区
+   每次切页都横向跳一下。 */
+.prefscard, .prefsbox { width: 100%; }
+.prefsbox {
+  display: flex; align-items: stretch;
+  min-height: 340px; max-height: 68vh;
+}
+.prefsnav {
+  flex: 0 0 180px; border-right: 1px solid var(--border);
+  padding: 6px 6px 6px 0; overflow: auto;
+}
+.prefnavitem {
+  display: block; width: 100%; text-align: left;
+  background: none; border: 0; border-radius: 6px;
+  padding: 7px 10px; font-size: 13px; color: var(--text);
+}
+.prefnavitem:hover { background: var(--hover); }
+.prefnavitem.on {
+  background: var(--hover); color: var(--accent); font-weight: 600;
+}
+.prefspane {
+  flex: 1 1 auto; min-width: 0;
+  padding: 6px 0 0 14px; overflow: auto;
+}
+
+/* 搜索插件设置那一页 */
+.chipsprefs { display: flex; flex-direction: column; gap: 14px; }
+.chipsrowtitle {
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  margin-bottom: 6px; user-select: none;
+}
+/* 列表和输入框分开两行：token 多了自动换行，输入框不会被挤没 */
+.chipslist {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  margin-bottom: 8px; min-height: 22px; align-items: center;
+}
+.chipsadd {
+  width: 100%; padding: 6px 8px; font-size: 13px;
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.chipsadd:focus { outline: none; border-color: var(--accent); }
+/* 一个 token + 它后面那颗「默认」星：拆成两个按钮但视觉上要连成一组 */
+.chipstok { display: inline-flex; align-items: center; gap: 0; }
+.chipstok > .tbtn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.chipstar {
+  border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px;
+  padding: 0 6px; color: var(--muted);
+}
+.chipstar.on { color: #e0a800; }
+.chipsfoot { display: flex; justify-content: flex-end; }
+
+/* 插件页里的小标题与视图入口行 */
+.prefsviewtitle {
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  margin: 14px 0 6px; user-select: none;
+}
+.prefsviewtitle:first-child { margin-top: 2px; }
+.prefsviewrow {
+  display: block; width: 100%; text-align: left;
+  background: none; border: 1px solid var(--border); border-radius: 6px;
+  padding: 7px 10px; margin-bottom: 6px;
+  font-size: 13px; color: var(--text);
+}
+.prefsviewrow:hover { background: var(--hover); }
+.prefsviewrow.on { border-color: var(--accent); color: var(--accent); }
